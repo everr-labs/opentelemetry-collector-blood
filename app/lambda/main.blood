@@ -1,0 +1,131 @@
+/// The collector as an external extension of AWS Lambda.
+namespace otelcol.lambda
+
+const CONFIG: str = "/opt/collector-config/config.yaml"
+
+/// What Lambda needs to see the next request for an event, or the end of the process, in time.
+const MARGIN_MS: i64 = 100
+
+/// How long the first request for an event may wait for what the collector sent by itself while it started.
+const START_NS: u64 = 1_000_000_000
+
+fn tell(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+/// A time by the wall clock as one by the clock that only counts on.
+fn monotonic(unix_ms: i64) -> u64 needs { otelcol.run.Host } {
+    let left = unix_ms * 1_000_000 - otelcol.run.wall_ns()
+    std.perf.now_ns() + std.num.max(left, 0).to_u64()
+}
+
+/// Lives through the events until Lambda shuts the environment down. Gives back the time by which the
+/// extension has to be gone.
+fn follow(x: Extension, ends: Option<Ends>, service: otelcol.run.Service) -> u64 needs { otelcol.run.Sys } fails { otelcol.Failed } {
+    // The environment may freeze before the first invocation too.
+    if ends is .Some(_) { let _ = service.settle(std.perf.now_ns() + START_NS) }
+    loop {
+        if service.fault() is .Some(why) { fail otelcol.Failed { msg: why } }
+        let event = try x.next()
+        service.wake()
+        match event? {
+            .Shutdown { reason, deadline_ms } => {
+                service.say(otelcol.run.INFO, "", "Lambda shuts the environment down", service.field("reason", reason))
+                return monotonic(deadline_ms - MARGIN_MS)
+            },
+            .Invoke { request, deadline_ms } => {
+                let .Some(e) = ends else { continue }
+                let until = monotonic(deadline_ms - MARGIN_MS)
+                e.wait(request, until)
+                if !service.settle(until) {
+                    service.say(otelcol.run.WARN, "", "Telemetry is still on its way at the deadline and goes on in the next invocation", service.field("request", request))
+                }
+            },
+        }
+    }
+}
+
+/// The emulators of Lambda have no Telemetry API.
+fn listen(x: Extension) -> Option<Ends> needs { std.sys.Stdio, otelcol.run.Sys } {
+    match try Ends.open(x) {
+        .Ok(e) => .Some(move e),
+        .Err(f) => {
+            tell("Warning: no Telemetry API, so telemetry may wait for the next invocation: ${f.msg}")
+            .None
+        },
+    }
+}
+
+/// Stops the collector, which may wait for a backend longer than Lambda waits for the extension. At `until`
+/// the process ends all the same.
+fn stop(move service: otelcol.run.Service, until: u64) -> str needs { std.sys.Stdio, otelcol.run.Sys } {
+    let stopped = std.sync.Shared.new(std.sync.WaitFlag.new())
+    let guard = std.sys.Thread.spawn((stopped.share(), until)) { move a =>
+        let (stopped, until) = move a
+        if !std.sync.Shared.with(stopped, { f => f.wait_timeout(until.saturating_sub(std.perf.now_ns())) }) {
+            tell("Warning: Lambda ends the environment before the collector has stopped; telemetry that was still on its way is lost")
+            std.os.exit(0)
+        }
+        std.sync.Shared.release(move stopped)
+    }
+    let problems = otelcol.run.Service.stop(move service)
+    std.sync.Shared.with(stopped) { f => f.notify_all() }
+    match move guard { .Ok(t) => std.sys.Thread.join(move t), .Err(f) => { let std.sys.Thread.SpawnError { arg, .. } = move f; std.sync.Shared.release(move arg.0) } }
+    std.sync.Shared.release(move stopped)
+    problems
+}
+
+/// Runs the collector between registration and exit.
+fn collect(x: Extension, ends: Option<Ends>) needs { std.sys.Stdio, otelcol.conf.Sources, otelcol.run.Sys } fails { otelcol.Failed } {
+    let uri = otelcol.conf.Sources.env("OPENTELEMETRY_COLLECTOR_CONFIG_URI") ?? ""
+    let service = try { otelcol.set_up([if uri == "" { CONFIG } else { uri }], otelcol.conf.Schema.load())? } catch {
+        otelcol.Failed { msg } => {
+            x.give_up("init", "Extension.ConfigInvalid", msg)
+            fail otelcol.Failed { msg }
+        }
+    }
+    let end = try follow(x, ends, service)
+    let problems = match end {
+        .Ok(until) => stop(move service, until),
+        .Err(f) => {
+            service.say(otelcol.run.ERROR, "", "The extension cannot go on", service.field("error", f.msg))
+            x.give_up("exit", "Extension.Failed", f.msg)
+            otelcol.run.Service.stop(move service)
+        },
+    }
+    if problems != "" { tell("Error: failed to shutdown service: $problems") }
+    let _ = end?
+}
+
+fn run() needs { std.sys.Stdio, std.sys.Env, otelcol.conf.Sources, otelcol.run.Sys } fails { otelcol.Failed } {
+    let .Some(host) = otelcol.conf.Sources.env("AWS_LAMBDA_RUNTIME_API") else {
+        fail otelcol.Failed { msg: "AWS_LAMBDA_RUNTIME_API is not set; this program is an extension that AWS Lambda starts" }
+    }
+    // Lambda knows an extension by the name of its file.
+    let path = if std.sys.Env.arg0_bytes() is .Some(b) { std.text.from_utf8_lossy(b) } else { "" }
+    let parts = std.text.split(path, "/")
+    let name: view str = parts[parts.len() - 1]
+    // Environments of managed instances are never frozen.
+    let frozen = otelcol.conf.Sources.env("AWS_LAMBDA_INITIALIZATION_TYPE") != .Some("lambda-managed-instances")
+    let events: Vec<str> = []
+    if frozen { events.push("INVOKE") }
+    events.push("SHUTDOWN")
+    let x = Extension.register(host, name, events)?
+    let ends: Option<Ends> = if frozen { listen(x) } else { .None }
+    let result = try collect(x, ends)
+    match move ends { .Some(e) => Ends.close(move e), .None => () }
+    Extension.close(move x)
+    result?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Threads, std.os.Libc } {
+    provide { otelcol.conf.Sources.Live, wire.Native, otelcol.run.Host } {
+        try {
+            run()?
+            0
+        } catch {
+            otelcol.Failed { msg } => {
+                tell("Error: $msg")
+                1
+            }
+        }
+    }
+}

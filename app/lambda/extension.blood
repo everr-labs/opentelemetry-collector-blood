@@ -1,0 +1,53 @@
+/// The Extensions API.
+namespace otelcol.lambda
+
+/// This process as Lambda knows it.
+struct Extension { client: wire.HttpClient, base: str, id: str }
+
+/// Announces the extension `name`, which wants to be told about `events`.
+fn Extension.register(host: str, name: str, events: [str]) -> Extension needs { otelcol.run.Sys } fails { otelcol.Failed } {
+    // The API speaks plain HTTP, and `next` waits for as long as nothing happens.
+    let client = try { wire.HttpClient.open(wire.HttpClientConfig { tls: wire.TlsClientConfig { insecure: true } })? } catch {
+        wire.Error { text, .. } => fail otelcol.Failed { msg: text }
+    }
+    let x = Extension { client: move client, base: "http://$host", id: "" }
+    let headers: Vec<wire.Header> = [wire.Header { name: "Lambda-Extension-Name", value: name.clone() }]
+    let answer = try x.call("POST", "/2020-01-01/extension/register", headers, "{\"events\":[${std.text.join([std.json.encode(e) for e in events], ",")}]}")
+    match answer {
+        .Ok(a) => { x.id = (a.headers.get("Lambda-Extension-Identifier") ?? "").to_owned() },
+        .Err(e) => {
+            Extension.close(move x)
+            fail otelcol.Failed { msg: "cannot register the extension: ${e.msg}" }
+        },
+    }
+    x
+}
+
+fn Extension.close(move x: Extension) needs { otelcol.run.Sys } {
+    let Extension { client, .. } = move x
+    wire.HttpClient.close(move client)
+}
+
+/// One call of the API. Any status but 200 and 202 is a failure.
+fn Extension.call(x: Extension, method: str, path: str, move headers: Vec<wire.Header>, body: str) -> wire.HttpResponse needs { otelcol.run.Sys } fails { otelcol.Failed } {
+    if x.id != "" { headers.push(wire.Header { name: "Lambda-Extension-Identifier", value: x.id.clone() }) }
+    headers.push(wire.Header { name: "Content-Type", value: "application/json" })
+    let out = wire.HttpResponse.new()
+    try { x.client.send(wire.HttpRequest { method: method.clone(), url: "${x.base}$path", headers: move headers, body }, mut out)? } catch {
+        wire.Error { text, .. } => fail otelcol.Failed { msg: text }
+    }
+    if out.status != 200 && out.status != 202 { fail otelcol.Failed { msg: "$path answered ${out.status}: ${std.text.from_utf8_lossy(out.body)}" } }
+    out
+}
+
+/// Waits for the next event. When every process of the environment waits like this, Lambda freezes it.
+fn Extension.next(x: Extension) -> Event needs { otelcol.run.Sys } fails { otelcol.Failed } {
+    let answer = x.call("GET", "/2020-01-01/extension/event/next", [], "")?
+    try { Event.parse(answer.body)? } catch { std.json.Bad { .. } => fail otelcol.Failed { msg: "cannot read the event ${std.text.from_utf8_lossy(answer.body)}" } }
+}
+
+/// Tells Lambda why the extension ends: `phase` is `init` or `exit`. No other call works after it.
+fn Extension.give_up(x: Extension, phase: str, kind: str, why: str) needs { otelcol.run.Sys } {
+    let headers: Vec<wire.Header> = [wire.Header { name: "Lambda-Extension-Function-Error-Type", value: kind.clone() }]
+    let _ = try x.call("POST", "/2020-01-01/extension/$phase/error", headers, "{\"errorMessage\":${std.json.encode(why)},\"errorType\":\"$kind\",\"stackTrace\":[]}")
+}

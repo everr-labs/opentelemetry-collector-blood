@@ -42,7 +42,7 @@ fn script_of(v: otelcol.cli.Verb, plain: bool) -> str {
     }
 }
 
-priv struct Failed { msg: str }
+pub struct Failed { pub msg: str }
 
 fn sources_of(o: otelcol.cli.Options) -> Vec<str> fails { Failed } {
     let uris: Vec<str> = o.configs.clone()
@@ -198,7 +198,7 @@ fn execute(
 }
 
 /// Reads the configuration again and starts a service from it.
-fn set_up(
+pub fn set_up(
     uris: Vec<str>, s: otelcol.conf.Schema,
 ) -> otelcol.run.Service needs { otelcol.conf.Sources, otelcol.run.Sys } fails { Failed } {
     let r = try { otelcol.conf.Resolver.new(uris)? } catch {
