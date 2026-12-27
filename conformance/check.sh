@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs every comparison of the collector with the Go original and says which differ.
+# Runs every comparison of the collector with the Go original and says which differ, and the extension for AWS Lambda.
 #   tools/reference.sh        once, for the Go side
 #   conformance/check.sh      SEED=n for other random inputs; needs Python 3.14
 # The packages have their own: conformance/yaml, conformance/otlp, conformance/net.
@@ -7,7 +7,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 work="$root/.work"
 seed=${SEED:-1}
 PATH="$root/.toolchain/bin:$PATH"
-cd "$root" && blood --db "$work/db" build otelcol.main --symbols -o "$work/otelcol" || exit 1
+cd "$root" && blood --db "$work/db" build otelcol.main --symbols -o "$work/otelcol" && blood --db "$work/db" build otelcol.lambda.main -o "$work/otelcol-lambda" || exit 1
 sides="--go $work/otelcorecol --blood $work/otelcol"
 status=0
 check() {
@@ -29,4 +29,5 @@ check "compression levels" python3 -I runtime/levels.py $sides --tool "$work/otl
 if [ "$(uname)" = Darwin ]; then check "buffer sizes" python3 -I runtime/buffers.py $sides --tool "$work/otlpload"; fi
 check "large bodies" python3 -I runtime/unread.py $sides
 check "requests" python3 -I runtime/run.py $sides --tool "$work/otlpload" --seed "$seed"
+check "AWS Lambda" python3 -I lambda/run.py --extension "$work/otelcol-lambda" --tool "$work/otlpload"
 exit $status
