@@ -1,0 +1,94 @@
+namespace otelcol.conf
+
+/// A dynamic configuration value: what a Go `any` holds once YAML has been decoded.
+pub enum Any {
+    Nil,
+    Bool(bool),
+    Int(i64),
+    Int64(i64),
+    Uint64(u64),
+    Float(f64),
+    Str(str),
+    Time(Stamp),
+    Duration(i64),
+    List { nil: bool, items: Vec<Any> },
+    /// `map[string]any`. Entries stay sorted by key.
+    Map { nil: bool, items: Vec<Entry> },
+    /// `map[any]any`, which only survives until a `Conf` is built from it.
+    LooseMap { items: Vec<LooseEntry> },
+    /// A provider reference that was replaced: the parsed value and the text it came from.
+    Expanded { value: Box<Any>, original: str },
+}
+
+/// A `time.Time` read from YAML.
+@derive(Copy, Eq)
+pub struct Stamp {
+    pub sec: i64,
+    pub nsec: u32 = 0,
+    pub offset: i32 = 0,
+    pub utc: bool = true,
+}
+
+pub struct Entry { key: str, val: Any }
+pub struct LooseEntry { key: Any, val: Any }
+
+pub fn Any.empty_map() -> Any { .Map { nil: false, items: [] } }
+pub fn Any.nil_map() -> Any { .Map { nil: true, items: [] } }
+pub fn Any.list(move items: Vec<Any>) -> Any { .List { nil: false, items } }
+
+pub fn Any.is_nil(a: Any) -> bool { a is .Nil }
+
+pub fn Any.as_str(a: Any) -> Option<view str> {
+    match a {
+        .Str(s) => .Some(s),
+        _ => .None,
+    }
+}
+
+/// Position of `key`, or where it would be inserted.
+priv fn slot(items: [Entry], key: str) -> (u64, bool) {
+    loop (lo: u64 = 0, hi: u64 = items.len()) {
+        if lo >= hi { break (lo, false) }
+        let mid = lo + (hi - lo) / 2
+        match std.bytes.cmp(items[mid].key, key) {
+            .Less => continue(mid + 1, hi),
+            .Greater => continue(lo, mid),
+            .Equal => break (mid, true),
+        }
+    }
+}
+
+pub fn Entry.find(items: [Entry], key: str) -> Option<u64> {
+    let (at, hit) = slot(items, key)
+    if hit { .Some(at) } else { .None }
+}
+
+pub fn Entry.put(mut items: Vec<Entry>, move key: str, move val: Any) {
+    let (at, hit) = slot(items.view_of(), key)
+    if hit {
+        items[at].val = move val
+    } else {
+        items.insert(at, Entry { key: move key, val: move val }) ?? ()
+    }
+}
+
+/// The value under `key` when `a` is a string-keyed map.
+pub fn Any.get(a: Any, key: str) -> Option<view Any> {
+    match a {
+        .Map { items, .. } => {
+            let (at, hit) = slot(items.view_of(), key)
+            if hit { .Some(items[at].val) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+test "map entries stay sorted and replace" {
+    let items: Vec<Entry> = []
+    Entry.put(mut items, "b", .Int(1))
+    Entry.put(mut items, "a", .Int(2))
+    Entry.put(mut items, "b", .Int(3))
+    assert items.len() == 2
+    assert items[0].key == "a"
+    assert items[1].val is .Int(3)
+}

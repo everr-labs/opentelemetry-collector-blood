@@ -1,0 +1,4 @@
+Package {
+    name: "peer"
+    deps: [Dep { name: "wire", source: .Path { path: "../wire" }, allow_ffi: true }]
+}

@@ -1,0 +1,60 @@
+/// Every frame has to come back from the standard decoder as it went in, at every effort.
+namespace zstdlevel
+
+priv fn round(src: [u8], mut s: Scratch) -> [u64; 3] {
+    let sizes: [u64; 3] = [0; 3]
+    let efforts: [Effort; 3] = [.More, .High, .Best]
+    for i in 0..3u64 {
+        let out: Vec<u8> = []
+        let n = compress_into(src, efforts[i], mut s, mut out)
+        assert(n == out.len())
+        let back = try { std.compress.zstd.decompress(out, src.len + 1)? } catch { _ => { assert(false); return sizes } }
+        assert(std.bytes.eq(back, src))
+        sizes[i] = n
+    }
+    sizes
+}
+
+priv fn noise(mut x: u64) -> u64 {
+    x = x ^ (x << 13); x = x ^ (x >> 7); x = x ^ (x << 17)
+    x
+}
+
+test "small inputs of every length" {
+    let s = Scratch.new()
+    let x: u64 = 88172645463325252
+    for len in 0..600u64 {
+        let v: Vec<u8> = []
+        for i in 0..len { v.push(if len % 3 == 0 { (noise(mut x) & 7).to_u8() } else { (i % 23).to_u8() + 65 }) }
+        let _ = round(v, mut s)
+    }
+}
+
+test "blocks, windows and repeats" {
+    let s = Scratch.new()
+    let x: u64 = 1234567
+    for len in [131_071u64, 131_072, 131_073, 262_144, 700_001] {
+        for kind in 0..4u64 {
+            let v: Vec<u8> = []
+            while v.len() < len {
+                match kind {
+                    0 => v.push(noise(mut x).to_u8()),                // nothing to find
+                    1 => v.push(7u8),                                  // one byte
+                    2 => { let w = noise(mut x) % 900; v.push_str("word $w is here; ") },
+                    _ => { // copies of what came before, near and far, between noise
+                        let run = noise(mut x) % 40 + 1
+                        for _ in 0..run { v.push((noise(mut x) & 63).to_u8()) }
+                        if v.len() > 100 {
+                            let back = noise(mut x) % (v.len() - 1) + 1
+                            let n = noise(mut x) % 300 + 4
+                            for _ in 0..n { v.push(v[v.len() - back]) }
+                        }
+                    },
+                }
+            }
+            v.truncate(len)
+            let sizes = round(v, mut s)
+            if kind == 2 { assert(sizes[1] < sizes[0] && sizes[2] < sizes[1]) }
+        }
+    }
+}

@@ -1,0 +1,103 @@
+/// The metrics Go's HTTP and gRPC instrumentation keeps about requests. The collector shows them at
+/// level `detailed`.
+namespace otelcol.run
+
+/// name|shape|unit|scope|help|version|schema, like the collector's own instruments.
+const SEMANTIC: str = r##"http.client.request.body.size|plain|By|go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp|Size of HTTP client request bodies.|0.72.0|
+http.client.request.duration|seconds|s|go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp|Duration of HTTP client requests.|0.72.0|
+http.server.request.body.size|plain|By|go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp|Size of HTTP server request bodies.|0.72.0|
+http.server.request.duration|seconds|s|go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp|Duration of HTTP server requests.|0.72.0|
+http.server.response.body.size|plain|By|go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp|Size of HTTP server response bodies.|0.72.0|
+rpc.client.call.duration|seconds|s|go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc|Measures the duration of an outgoing Remote Procedure Call (RPC).|0.72.0|https://opentelemetry.io/schemas/1.43.0
+rpc.server.call.duration|seconds|s|go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc|Measures the duration of an incoming Remote Procedure Call (RPC).|0.72.0|https://opentelemetry.io/schemas/1.43.0"##
+
+const SECOND_BOUNDS: [f64; 14] = [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0]
+
+pub struct Semantic {
+    pub sent_size: u64, pub sent_time: u64, pub visit_size: u64, pub visit_time: u64, pub visit_reply: u64, pub sent_call: u64, pub call: u64,
+    /// Whether any of them is wanted.
+    pub on: bool
+}
+
+pub fn Semantic.register(mut m: Meters) -> Semantic {
+    let x = Semantic {
+        sent_size: m.named("http.client.request.body.size", []), sent_time: m.named("http.client.request.duration", []),
+        visit_size: m.named("http.server.request.body.size", []), visit_time: m.named("http.server.request.duration", []),
+        visit_reply: m.named("http.server.response.body.size", []), sent_call: m.named("rpc.client.call.duration", []),
+        call: m.named("rpc.server.call.duration", []), on: false,
+    }
+    x.on = [x.sent_size, x.sent_time, x.visit_size, x.visit_time, x.visit_reply, x.sent_call, x.call].any({ i => i != NO_METER })
+    x
+}
+
+/// Whether requests need to be looked at more closely, for spans or for metrics.
+pub fn World.watched(w: World) -> bool { w.traced() || w.semantic.on }
+
+fn since(start: u64) -> i64 { (std.perf.now_ns() - start).to_i64() }
+
+/// Bytes of a request's body that were read before the answer.
+fn read_size(req: wire.Request, reply: wire.Reply) -> u64 {
+    // The body stays unread when the answer does not depend on it.
+    let read = !(req.phase is .Head) && ![307u32, 404, 405, 415].any({ s => s == reply.status })
+    if read { req.raw_size } else { 0 }
+}
+
+/// Counts a request that an HTTP server answered. `route` is empty for a path nobody serves.
+pub fn World.count_visit(w: World, endpoint: str, route: str, req: wire.Request, reply: wire.Reply, start: u64) needs { Sys } {
+    if !w.semantic.on { return }
+    let secure = req.peer.tls.is_some()
+    let (host, port) = server_of(endpoint, req)
+    let labels: Vec<(str, str)> = [
+        ("http.request.method", method_word(req.method.to_owned(), "_OTHER")), ("url.scheme", if secure { "https" } else { "http" }), ("server.address", host),
+        ("network.protocol.name", "http"), ("network.protocol.version", if req.proto is .Http2 { "2.0" } else { "1.1" }), ("http.response.status_code", "${reply.status}"),
+    ]
+    if odd_port(port, secure) { labels.push(("server.port", "$port")) }
+    if route != "" { labels.push(("http.route", route.clone())) }
+    w.measure_with(w.semantic.visit_size, labels, read_size(req, reply).to_i64())
+    w.measure_with(w.semantic.visit_reply, labels, reply.body.len().to_i64())
+    w.measure_with(w.semantic.visit_time, labels, since(start))
+}
+
+/// Counts a request to another HTTP server, of which `size` bytes were read. What compresses it
+/// reads it all before there is a connection.
+pub fn World.count_sent(w: World, url: str, size: u64, out: wire.HttpResponse, error: Option<str>, start: u64) needs { Sys } {
+    if !w.semantic.on { return }
+    let u = match try otelcol.conf.parse_url(url) { .Ok(u) => u, .Err(_) => otelcol.conf.Url {} }
+    let (host, port) = host_port(u.host)
+    let labels: Vec<(str, str)> = [("http.request.method", "POST"), ("server.address", host), ("url.scheme", u.scheme.clone()), ("network.protocol.name", "http")]
+    if odd_port(port, u.scheme == "https") { labels.push(("server.port", "$port")) }
+    if error is .Some(e) {
+        labels.push(("network.protocol.version", "1.1"))
+        let kind = std.text.trim_matches(error_kind(inner_text(url, e)), "*")
+        labels.push(("error.type", if kind.starts_with("tls.") { "crypto/$kind" } else { kind }))
+    } else {
+        labels.push(("network.protocol.version", if out.proto.starts_with("HTTP/") { otelcol.conf.cut(out.proto, 5, out.proto.len()) } else { "1.1" }))
+        labels.push(("http.response.status_code", "${out.status}"))
+    }
+    w.measure_with(w.semantic.sent_size, labels, size.to_i64())
+    w.measure_with(w.semantic.sent_time, labels, since(start))
+}
+
+fn World.count_rpc(w: World, id: u64, path: str, address: str, code: u32, failed: bool, start: u64) needs { Sys } {
+    let labels: Vec<(str, str)> = [
+        ("rpc.method", if path.starts_with("/") { otelcol.conf.cut(path, 1, path.len()) } else { path.clone() }), ("rpc.system.name", "grpc"),
+        ("rpc.response.status_code", canonical_code(code)),
+    ]
+    if address != "" {
+        let (host, port) = otelcol.conf.split_host(address) ?? (address.clone(), "")
+        labels.push(("server.address", host))
+        if port != "" && digits(port, 0, port.len()) is .Some(_) { labels.push(("server.port", port)) }
+    }
+    if failed { labels.push(("error.type", canonical_code(code))) }
+    w.measure_with(id, labels, since(start))
+}
+
+/// Counts a gRPC call that came in.
+pub fn World.count_call(w: World, req: wire.Request, reply: wire.Reply, start: u64) needs { Sys } {
+    if w.semantic.on { w.count_rpc(w.semantic.call, req.path.to_owned(), "", reply.code, server_fault(reply.code), start) }
+}
+
+/// Counts a gRPC call to another server.
+pub fn World.count_sent_call(w: World, path: str, out: wire.CallResult, start: u64) needs { Sys } {
+    if w.semantic.on { w.count_rpc(w.semantic.sent_call, path, out.peer, out.code, out.code != 0, start) }
+}

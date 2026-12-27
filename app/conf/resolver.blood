@@ -1,0 +1,312 @@
+/// Fetching configuration sources, merging them and expanding `${scheme:value}` references.
+namespace otelcol.conf
+
+pub struct SourceErr { pub msg: str }
+
+/// Where configuration text comes from.
+pub service Sources {
+    /// The variable's value, or nothing when it is unset.
+    fn env(name: str) -> Option<str>;
+    /// The file's text; the failure is Go's `os.ReadFile` error text.
+    fn file(path: str) -> str fails { SourceErr };
+    /// The body behind an `http:` or `https:` URI.
+    fn fetch(uri: str) -> str fails { SourceErr };
+}
+
+/// Something worth logging that was noticed before there was a logger.
+pub struct Note { pub warning: bool, pub msg: str, pub name: str }
+
+pub struct Location { pub scheme: str, pub value: str }
+
+pub struct Resolver {
+    pub uris: Vec<Location>
+    pub notes: Vec<Note> = []
+    /// The merged configuration before references were expanded.
+    pub raw: Any = Any.Nil
+}
+
+priv struct Retrieved {
+    raw: Any
+    hint: str = ""
+    text: Option<str> = .None
+}
+
+const SCHEMES: [str; 5] = ["env", "file", "http", "https", "yaml"]
+const DEFAULT_SCHEME: str = "env"
+const MAX_EXPANSIONS: u64 = 1000
+
+fn Location.uri(l: Location) -> str { "${l.scheme}:${l.value}" }
+
+fn parse_location(uri: str) -> Location fails { ConfErr } {
+    let colon = uri.find(":") ?? 0
+    let ok = colon >= 2 && std.text.is_ascii_alpha(uri.byte(0))
+    for i in 0..colon {
+        let c = uri.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '+' && c != '.' && c != '-' { ok = false }
+    }
+    if !ok { fail bad("invalid uri: ${quote(uri)}") }
+    Location { scheme: cut(uri, 0, colon), value: cut(uri, colon + 1, uri.len()) }
+}
+
+/// A resolver over `uris`; one without a scheme names a file.
+pub fn Resolver.new(uris: Vec<str>) -> Resolver fails { ConfErr } {
+    let out: Vec<Location> = []
+    for uri in uris {
+        let drive = uri.len() >= 2 && uri.byte(1) == ':' && std.text.is_ascii_alpha(uri.byte(0))
+        if drive || !uri.contains(":") {
+            out.push(Location { scheme: "file", value: uri.clone() })
+            continue
+        }
+        let l = parse_location(uri)?
+        if !listed(SCHEMES, l.scheme) { fail bad("unsupported scheme on URI ${quote(uri)}") }
+        out.push(move l)
+    }
+    Resolver { uris: move out }
+}
+
+fn retrieved_yaml(text: str) -> Retrieved fails { ConfErr } {
+    match move (try load_yaml(text)) {
+        .Err(e) => Retrieved {
+            raw: .Str(text.clone()),
+            hint: "assuming string type since contents are not valid YAML: ${e.msg}",
+            text: .Some(text.clone()),
+        },
+        .Ok(v) => match v {
+            .Str(_) => Retrieved { raw: .Str(text.clone()), text: .Some(text.clone()) },
+            .LooseMap { .. } | .Uint64(_) => fail bad(
+                "unsupported type=${v.type_name()} for retrieved config, ensure that values are wrapped in quotes"),
+            _ => Retrieved { raw: move v, text: .Some(text.clone()) },
+        },
+    }
+}
+
+fn is_env_name(s: str) -> bool {
+    if s == "" || std.text.is_ascii_digit(s.byte(0)) { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '_' { return false }
+    }
+    true
+}
+
+fn retrieve_env(mut notes: Vec<Note>, value: str) -> Retrieved needs { Sources } fails { ConfErr } {
+    let (name, fallback, has_fallback) = before(value, ":-")
+    if !is_env_name(name) {
+        fail bad("environment variable ${quote(name)} has invalid name: must match regex ^[a-zA-Z_][a-zA-Z0-9_]*$$")
+    }
+    match Sources.env(name) {
+        .Some(v) => {
+            if v == "" {
+                notes.push(Note { warning: false, msg: "Configuration references empty environment variable", name })
+            }
+            retrieved_yaml(v)?
+        },
+        .None => {
+            if has_fallback {
+                if fallback == "" { return Retrieved { raw: .Str("") } }
+                return retrieved_yaml(fallback)?
+            }
+            notes.push(Note { warning: true, msg: "Configuration references unset environment variable", name })
+            retrieved_yaml("")?
+        },
+    }
+}
+
+fn retrieve(mut notes: Vec<Note>, l: Location) -> Retrieved needs { Sources } fails { ConfErr } {
+    match l.scheme {
+        "env" => retrieve_env(mut notes, l.value)?,
+        "yaml" => retrieved_yaml(l.value)?,
+        "file" => {
+            let text = try { Sources.file(clean_path(l.value))? } catch {
+                SourceErr { msg } => fail bad("unable to read the file ${l.uri()}: $msg"),
+            }
+            retrieved_yaml(text)?
+        },
+        "http" | "https" => {
+            let text = try { Sources.fetch(l.uri())? } catch { SourceErr { msg } => fail bad(move msg) }
+            retrieved_yaml(text)?
+        },
+        _ => fail bad("scheme ${quote(l.scheme)} is not supported for uri ${quote(l.uri())}"),
+    }
+}
+
+/// `filepath.Clean`.
+pub fn clean_path(p: str) -> str {
+    let rooted = p.starts_with("/")
+    let parts: Vec<str> = []
+    for part in p.split("/") {
+        if part == "" || part == "." { continue }
+        if part == ".." {
+            if parts.len() > 0 && parts[parts.len() - 1] != ".." {
+                parts.truncate(parts.len() - 1)
+                continue
+            }
+            if rooted { continue }
+        }
+        parts.push(part.clone())
+    }
+    let body = std.text.join(parts, "/")
+    if rooted { "/$body" } else if body == "" { "." } else { body }
+}
+
+/// The first `${..}` to expand, or an empty string. An odd run of `$` in front escapes it.
+fn find_reference(input: str) -> str {
+    let from: u64 = 0
+    while from < input.len() {
+        let rest: view str = input[from..]
+        if !rest.contains("}") { return "" }
+        let close = rest.find("}") ?? 0
+        let head: view str = rest[..close + 1]
+        if head.contains("$${") {
+            let open = head.rfind("$${") ?? 0
+            let run: u64 = 0
+            while run < open && head.byte(open - 1 - run) == '$' { run += 1 }
+            if run % 2 == 0 { return cut(head, open, close + 1) }
+        }
+        from += close + 1
+    }
+    ""
+}
+
+fn expand_reference(mut notes: Vec<Note>, reference: str) -> Retrieved needs { Sources } fails { ConfErr } {
+    let inner = cut(reference, 2, reference.len() - 1)
+    let uri = if inner.contains(":") { move inner } else { "$DEFAULT_SCHEME:$inner" }
+    let l = parse_location(uri)?
+    if l.value.contains("$$") {
+        fail bad("the uri ${quote(l.uri())} contains unsupported characters ('$$')")
+    }
+    retrieve(mut notes, l)?
+}
+
+/// Expands one layer of references in `v`; the flag tells whether anything changed.
+fn expand(mut notes: Vec<Note>, v: Any) -> (Any, bool) needs { Sources } fails { ConfErr } {
+    match v {
+        .Expanded { value, original } => {
+            let (inner, changed) = expand(mut notes, value.view())?
+            if inner is .Expanded { .. } | .Str(_) { return (move inner, changed) }
+            match move (try expand(mut notes, .Str(original.clone()))) {
+                .Ok(pair) => {
+                    let (text, more) = move pair
+                    match move text {
+                        .Str(t) => (Any.Expanded { value: Box.new(move inner), original: move t }, changed || more),
+                        _ => (move inner, changed),
+                    }
+                },
+                .Err(_) => (move inner, changed),
+            }
+        },
+        .Str(s) => {
+            if !s.contains("$${") || !s.contains("}") { return (.Str(s.clone()), false) }
+            let reference = find_reference(s)
+            if reference == "" { return (.Str(s.clone()), false) }
+            let got = expand_reference(mut notes, reference)?
+            let text = match got.text {
+                .Some(t) => t.clone(),
+                .None => if got.raw is .Str(t) { t.clone() } else { "" },
+            }
+            if reference == s {
+                return (Any.Expanded { value: Box.new(got.raw.clone()), original: move text }, true)
+            }
+            (.Str(s.replace(reference, text)), true)
+        },
+        .List { nil, items } => {
+            let out: Vec<Any> = []
+            let any_changed = false
+            for item in items {
+                let (x, changed) = expand(mut notes, item)?
+                out.push(move x)
+                any_changed = any_changed || changed
+            }
+            (.List { nil: nil && out.len() == 0, items: move out }, any_changed)
+        },
+        .Map { items, .. } => {
+            let out: Vec<Entry> = []
+            let any_changed = false
+            for e in items {
+                let (x, changed) = expand(mut notes, e.val)?
+                out.push(Entry { key: e.key.clone(), val: move x })
+                any_changed = any_changed || changed
+            }
+            (.Map { nil: false, items: move out }, any_changed)
+        },
+        _ => (v.clone(), false),
+    }
+}
+
+fn expand_fully(mut notes: Vec<Note>, v: Any) -> Any needs { Sources } fails { ConfErr } {
+    let current = v.clone()
+    for _ in 0..MAX_EXPANSIONS {
+        let (next, changed) = expand(mut notes, current)?
+        current = move next
+        if !changed { return current }
+    }
+    fail bad("too many recursive expansions")
+}
+
+/// `$$` stands for a literal dollar once expansion is over.
+fn unescape_dollars(move v: Any) -> Any {
+    match move v {
+        .Str(s) => .Str(if s.contains("$$$$") { s.replace("$$$$", "$$") } else { move s }),
+        .Expanded { value, original } => {
+            let inner = value.take()
+            .Expanded { value: Box.new(unescape_dollars(move inner)), original: original.replace("$$$$", "$$") }
+        },
+        .List { nil, items } => {
+            let out: Vec<Any> = []
+            for x in move items { out.push(unescape_dollars(move x)) }
+            .List { nil, items: move out }
+        },
+        .Map { nil, items } => {
+            let out: Vec<Entry> = []
+            for e in move items {
+                let Entry { key, val } = move e
+                out.push(Entry { key: move key, val: unescape_dollars(move val) })
+            }
+            .Map { nil, items: move out }
+        },
+        other => other,
+    }
+}
+
+/// Retrieves every source, merges them in order and expands the result.
+pub fn Resolver.resolve(mut r: Resolver, append_lists: bool) -> Conf needs { Sources } fails { ConfErr } {
+    let merged = Conf.new()
+    for i in 0..r.uris.len() {
+        let got = try { retrieve(mut r.notes, r.uris[i])? } catch {
+            ConfErr { msg, .. } => fail bad("cannot retrieve the configuration: $msg"),
+        }
+        let part = match got.raw {
+            .Nil => Conf.new(),
+            .Map { .. } => Conf.from_map(got.raw),
+            _ => {
+                let kind = got.raw.type_name()
+                let why = if got.hint == "" { "" } else { ": ${got.hint}" }
+                fail bad("retrieved value (type=$kind) cannot be used as a Conf$why")
+            },
+        }
+        if append_lists { merged.merge_append(move part) } else { merged.merge(move part) }
+    }
+    r.raw = sanitize(merged.to_any())
+    let flat: Vec<Entry> = []
+    for key in merged.keys() {
+        let .Some(v) = merged.get(key) else { continue }
+        let done = expand_fully(mut r.notes, v)?
+        Entry.put(mut flat, key.clone(), unescape_dollars(move done))
+    }
+    Conf.from_entries(move flat)
+}
+
+test "references are found outside escapes" {
+    assert find_reference("a $${env:X} b") == "$${env:X}"
+    assert find_reference("a $$$${env:X} b") == ""
+    assert find_reference("$$$$$${env:X}") == "$${env:X}"
+    assert find_reference("$${a$${b}}") == "$${b}"
+    assert find_reference("} $${x}") == "$${x}"
+}
+
+test "paths clean like filepath.Clean" {
+    assert clean_path("") == "."
+    assert clean_path("a//b/./c/..") == "a/b"
+    assert clean_path("/../a") == "/a"
+    assert clean_path("../a/../..") == "../.."
+}

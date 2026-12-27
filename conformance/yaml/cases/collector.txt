@@ -1,0 +1,81 @@
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: ${env:HOST:-0.0.0.0}:4317
+      http:
+  prometheus/2:
+    config:
+      scrape_configs:
+        - job_name: otel
+          scrape_interval: 10s
+          static_configs: [{targets: ['0.0.0.0:8888']}]
+processors:
+  batch:
+  memory_limiter: {check_interval: 1s, limit_mib: 4_000, spike_limit_percentage: 15.5}
+exporters:
+  debug: {verbosity: detailed}
+  otlp/x:
+    endpoint: "https://a.b:443"
+    headers:
+      authorization: "Bearer ${file:/x}"
+      x-id: 0123
+extensions: [health_check, zpages]
+service:
+  telemetry: &t
+    logs: {level: INFO}
+  pipelines:
+    traces: {receivers: [otlp], processors: [batch], exporters: [debug, otlp/x]}
+    metrics/a:
+      receivers:
+      - otlp
+      - prometheus/2
+      exporters: [debug]
+  extra:
+    <<: *t
+    on: yes
+=====
+a: ${env:X}
+=====
+a: ${X}
+=====
+a: $${X}
+=====
+${a}: b
+=====
+a: {b: ${env:X}}
+=====
+a: [${env:X}, b]
+=====
+a: ${env:X:-{}}
+=====
+${env:X}
+=====
+a: $
+=====
+processors::batch::timeout: 5s
+=====
+a::b: 1
+=====
+processors: {batch: {timeout: 2s}}
+=====
+{"yaml:a": 1}
+=====
+0xdeadbeef
+=====
+1s
+=====
+t: 1h30m
+=====
+k: 0777
+=====
+k: 1e1000
+=====
+k: 12:30
+=====
+a: !!binary /w==
+!!binary /w==: b
+=====
+k: [1, 'a', 2.0, null, true, 2001-01-01, {}, []]
+=====
+{1: a, b: c, 2.5: d, null: e, true: f, 18446744073709551615: g, 2001-01-01: h}

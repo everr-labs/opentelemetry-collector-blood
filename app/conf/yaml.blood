@@ -1,0 +1,68 @@
+/// Between YAML documents and [[otelcol.conf.Any]].
+namespace otelcol.conf
+
+/// `yaml.Unmarshal` of the first document into an `any`.
+pub fn load_yaml(text: str) -> Any fails { ConfErr } {
+    let v = try { yamlv4.load(text)? } catch { yamlv4.LoadError { msg } => fail bad(move msg) }
+    from_yaml(v)
+}
+
+fn from_yaml(v: yamlv4.Value) -> Any {
+    match v {
+        .Null => .Nil,
+        .Bool(b) => .Bool(b),
+        .Int(n) => .Int(n),
+        .Int64(n) => .Int64(n),
+        .Uint64(n) => .Uint64(n),
+        .Float(x) => .Float(x),
+        .Str(s) => .Str(s.clone()),
+        .RawStr(b) => .Str(std.text.from_utf8_lossy(b)),
+        .Time(t) => .Time(Stamp { sec: t.sec, nsec: t.nsec, offset: t.offset, utc: !(t.zone is .Fixed) }),
+        .Duration(d) => .Duration(d),
+        .NilList => .List { nil: true, items: [] },
+        .List(items) => .List { nil: false, items: [from_yaml(x) for x in items] },
+        .Map(m) => {
+            let keys = m.keys()
+            let values = m.values()
+            if m.is_general() {
+                let items: Vec<LooseEntry> = []
+                for i in 0..keys.len() {
+                    items.push(LooseEntry { key: from_yaml(keys[i]), val: from_yaml(values[i]) })
+                }
+                return .LooseMap { items: move items }
+            }
+            let items: Vec<Entry> = []
+            for i in 0..keys.len() { Entry.put(mut items, m.key_str(i).to_owned(), from_yaml(values[i])) }
+            .Map { nil: m.is_nil(), items: move items }
+        },
+    }
+}
+
+/// `yaml.Marshal`.
+pub fn to_yaml(a: Any) -> str { yamlv4.marshal(into_yaml(a)) }
+
+fn into_yaml(a: Any) -> yamlv4.Value {
+    match a {
+        .Nil => .Null,
+        .Bool(b) => .Bool(b),
+        .Int(n) => .Int(n),
+        .Int64(n) => .Int64(n),
+        .Uint64(n) => .Uint64(n),
+        .Float(x) => .Float(x),
+        .Str(s) => .Str(s.clone()),
+        .Time(t) => .Time(yamlv4.Timestamp { sec: t.sec, nsec: t.nsec, offset: t.offset, zone: if t.utc { .Utc } else { .Fixed } }),
+        .Duration(d) => .Duration(d),
+        .List { nil, items } => if nil { .NilList } else { .List([into_yaml(x) for x in items]) },
+        .Map { nil, items } => {
+            let m = if nil { yamlv4.Mapping.new_nil(false) } else { yamlv4.Mapping.new() }
+            for e in items { m.insert(e.key.clone(), into_yaml(e.val)) }
+            .Map(move m)
+        },
+        .LooseMap { items } => {
+            let m = yamlv4.Mapping.new_general()
+            for e in items { m.insert_key(into_yaml(e.key), into_yaml(e.val)) }
+            .Map(move m)
+        },
+        .Expanded { value, .. } => into_yaml(value.view()),
+    }
+}

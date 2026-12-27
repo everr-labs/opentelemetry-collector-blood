@@ -1,0 +1,118 @@
+/// The metrics endpoint and its content negotiation, after Prometheus's `promhttp` and `expfmt`.
+namespace otelcol.run
+
+/// One clause of an `Accept` header, as far as the text formats need it.
+priv struct Clause { kind: str, sub: str, q: f64, version: str, escaping: str }
+
+fn Clause.looseness(c: Clause) -> i64 { if c.kind == "*" { 2 } else if c.sub == "*" { 1 } else { 0 } }
+
+fn trim_spaces(s: str) -> str { std.text.trim_matches(s, " ") }
+
+fn clauses_of(accept: str) -> Vec<Clause> {
+    let out: Vec<Clause> = []
+    for part in std.text.split(accept, ",") {
+        let pieces: Vec<str> = [p.clone() for p in std.text.split(part, ";")]
+        let names: Vec<str> = [trim_spaces(p) for p in std.text.split(pieces[0], "/")]
+        if names.len() > 2 || names.len() == 1 && names[0] != "*" { continue }
+        let c = Clause { kind: names[0].clone(), sub: if names.len() == 2 { names[1].clone() } else { "*" }, q: 1.0, version: "", escaping: "" }
+        for i in 1..pieces.len() {
+            let pair: Vec<str> = [trim_spaces(p) for p in std.text.split(pieces[i], "=")]
+            if pair.len() != 2 || pair[1] == "" { continue }
+            match pair[0] {
+                "q" => { c.q = std.num.parse_f64(pair[1]) ?? 0.0 },
+                "version" => { c.version = pair[1].clone() },
+                "escaping" => { c.escaping = pair[1].clone() },
+                _ => (),
+            }
+        }
+        out.push(move c)
+    }
+    // Clauses with wildcards come after exact ones of the same weight.
+    out.sort_by({ a, b => if a.q != b.q { if a.q > b.q { .Less } else { .Greater } } else { a.looseness().cmp(b.looseness()) } })
+    out
+}
+
+/// The version of the text format and the escaping a scraper asks for. This endpoint does not write
+/// Prometheus's protobuf format, so clauses that ask for it are passed over.
+fn negotiate(accept: str) -> (str, str) {
+    for c in clauses_of(accept) {
+        if c.kind != "*" && c.kind != "text" || c.sub != "*" && c.sub != "plain" { continue }
+        let version = if c.version == "" && c.kind == "text" && c.sub == "plain" { "0.0.4" } else { c.version.clone() }
+        if version != "0.0.4" && version != "1.0.0" { continue }
+        let known = ["allow-utf-8", "underscores", "dots", "values"].any({ x => x == c.escaping })
+        return (move version, if known { c.escaping.clone() } else { "underscores" })
+    }
+    ("0.0.4", "underscores")
+}
+
+/// Whether gzip suits the client better than no compression.
+fn wants_gzip(header: str) -> bool {
+    let best: f64 = -1.0
+    let gzip = false
+    for offer in ["identity", "gzip"] {
+        for part in std.text.split(header, ",") {
+            let pieces: Vec<str> = [trim_spaces(p) for p in std.text.split(part, ";")]
+            let q: f64 = 1.0
+            if pieces.len() > 1 {
+                if !pieces[1].starts_with("q=") { break }
+                q = std.num.parse_f64(otelcol.conf.cut(pieces[1], 2, pieces[1].len())) ?? -1.0
+                if q < 0.0 { break }
+            }
+            if q > best && (pieces[0] == "*" || pieces[0] == offer) {
+                best = q
+                gzip = offer == "gzip"
+            }
+        }
+    }
+    gzip && best > 0.0
+}
+
+/// Answers Prometheus.
+pub fn World.serve_metrics(w: World, i: u64, req: wire.Request, mut reply: wire.Reply) -> wire.Verdict needs { Sys } {
+    if req.path != "/metrics" {
+        unrouted(req, mut reply)
+        return .Done
+    }
+    let lane = w.proms[i].lane
+    w.refresh(lane, false)
+    let why = w.meters.unfit(w.proms[i].style, lane)
+    if why != "" {
+        reply.status = 500
+        reply.headers.set("Content-Type", "text/plain; charset=utf-8")
+        reply.headers.set("X-Content-Type-Options", "nosniff")
+        reply.body.push_str("An error has occurred while serving metrics:\n\n$why\n")
+        return .Done
+    }
+    let (version, escaping) = negotiate((req.header("Accept") ?? "").to_owned())
+    let only: Vec<str> = []
+    for pair in std.text.split(req.query.to_owned(), "&") {
+        let name = query_value(pair, "name[]")
+        if name != "" { only.push(move name) }
+    }
+    reply.headers.set("Content-Type", "text/plain; version=$version; charset=utf-8; escaping=$escaping")
+    reply.headers.add("Vary", "Accept")
+    reply.headers.add("Vary", "Accept-Encoding")
+    let how: Escaping = match escaping { "allow-utf-8" => .None, "dots" => .Dots, "values" => .Values, _ => .Underscores }
+    let text = w.meters.expose(w.proms[i].style, lane, w.resource, how, only)
+    if wants_gzip((req.header("Accept-Encoding") ?? "").to_owned()) {
+        reply.headers.set("Content-Encoding", "gzip")
+        reply.body.push_bytes(std.compress.gzip.compress(text))
+    } else {
+        reply.body.push_str(text)
+    }
+    .Done
+}
+
+test "the text format follows the Accept header" {
+    assert negotiate("") == ("0.0.4", "underscores")
+    assert negotiate("*/*") == ("0.0.4", "underscores")
+    assert negotiate("text/plain;version=1.0.0;escaping=allow-utf-8") == ("1.0.0", "allow-utf-8")
+    assert negotiate(
+        "application/openmetrics-text;version=1.0.0;escaping=allow-utf-8;q=0.6,text/plain;version=1.0.0;escaping=allow-utf-8;q=0.4,text/plain;version=0.0.4;q=0.3,*/*;q=0.2",
+    ) == ("1.0.0", "allow-utf-8")
+}
+
+test "gzip is used when asked for" {
+    assert wants_gzip("gzip") && wants_gzip("deflate, gzip;q=0.5")
+    assert !wants_gzip("") && !wants_gzip("*") && !wants_gzip("gzip, identity") && !wants_gzip("gzip;q=0")
+}

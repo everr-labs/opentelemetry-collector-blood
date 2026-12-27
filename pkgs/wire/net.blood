@@ -1,0 +1,494 @@
+/// `net.Listen` and `net.Dialer` as the collector uses them: address rules, resolution order,
+/// racing of address families, and error text.
+namespace wire
+
+@derive(Copy)
+priv struct HostPort { host_from: u64, host_to: u64, port_from: u64 }
+
+/// `net.SplitHostPort`. The failure text is that of `net.AddrError`.
+priv fn split_host_port(s: str) -> HostPort fails { Error } {
+    let b: [u8] = s
+    let last: Option<u64> = b.rfind_byte(':')
+    let .Some(colon) = last else { fail addr_error("missing port in address", s) }
+    if b[0] == '[' {
+        let end = b.find_byte(0, b.len(), ']')
+        if end == b.len() { fail addr_error("missing ']' in address", s) }
+        if end + 1 == b.len() { fail addr_error("missing port in address", s) }
+        if end + 1 != colon {
+            fail addr_error(if b[end + 1] == ':' { "too many colons in address" } else { "missing port in address" }, s)
+        }
+        if b.find_byte(1, b.len(), '[') != b.len() { fail addr_error("unexpected '[' in address", s) }
+        if b.find_byte(end + 1, b.len(), ']') != b.len() { fail addr_error("unexpected ']' in address", s) }
+        return HostPort { host_from: 1, host_to: end, port_from: colon + 1 }
+    }
+    if b.find_byte(0, colon, ':') != colon { fail addr_error("too many colons in address", s) }
+    if b.find_byte(0, b.len(), '[') != b.len() { fail addr_error("unexpected '[' in address", s) }
+    if b.find_byte(0, b.len(), ']') != b.len() { fail addr_error("unexpected ']' in address", s) }
+    HostPort { host_from: 0, host_to: colon, port_from: colon + 1 }
+}
+
+priv fn addr_error(what: str, addr: str) -> Error {
+    Error { kind: .Resolve, text: if addr.is_empty() { what.clone() } else { "address $addr: $what" } }
+}
+
+/// `net.JoinHostPort`.
+priv fn join_host_port(host: str, port: str) -> str {
+    if host.contains(":") { "[$host]:$port" } else { "$host:$port" }
+}
+
+priv fn lookup_port(service: str, network: str) -> u16 needs { Sys } fails { Error } {
+    let b: [u8] = service
+    if b.len() == 0 { return 0 }
+    let neg = b[0] == '-'
+    let digits = b[(if neg || b[0] == '+' { 1u64 } else { 0u64 })..b.len()]
+    for c in digits {
+        if c >= '0' && c <= '9' { continue }
+        let .Some(port) = named_port(std.text.ascii_lower_str(service), network) else { fail Error { kind: .Resolve, text: "lookup $network/$service: unknown port" } }
+        return port
+    }
+    if digits.len() == 0 { return 0 }
+    let n: u64 = parse_decimal(digits) ?? 1_000_000
+    if n > 65535 || (neg && n != 0) { fail Error { kind: .Resolve, text: "address $service: invalid port" } }
+    n.to_u16()
+}
+
+/// What `getaddrinfo` should look for: the family comes from the last digit of `network`.
+priv fn lookup_hints(network: str) -> std.sys.CAddrInfo {
+    let family = if network.ends_with("4") { AF_INET } else if network.ends_with("6") { AF_INET6 } else { 0 }
+    let udp = network.starts_with("udp")
+    std.sys.CAddrInfo {
+        flags: 0, family, socktype: if udp { SOCK_DGRAM } else { SOCK_STREAM }, protocol: if udp { IPPROTO_UDP } else { IPPROTO_TCP },
+        addrlen: 0, pad: 0, ptr_24: 0, ptr_32: 0, next: 0,
+    }
+}
+
+/// The port of a service such as `https`. Go knows the usual ones by itself, for hosts without a list.
+priv fn named_port(service: str, network: str) -> Option<u16> needs { Sys } {
+    let b: [u8] = service
+    if b.find_byte(0, b.len(), 0) != b.len() { return .None }
+    let hints = lookup_hints(network)
+    let list: Option<std.ffi.Ptr<std.sys.CAddrInfo>> = .None
+    if Sys.getaddrinfo_port(.None, c_text(b), hints, mut list) != 0 {
+        if network.starts_with("udp") { return if service == "domain" { Option.Some(53) } else { .None } }
+        return match service {
+            "ftp" => .Some(21), "ftps" => .Some(990), "gopher" => .Some(70), "http" => .Some(80), "https" => .Some(443),
+            "imap2" => .Some(143), "imap3" => .Some(220), "imaps" => .Some(993), "pop3" => .Some(110), "pop3s" => .Some(995),
+            "smtp" => .Some(25), "submissions" => .Some(465), "ssh" => .Some(22), "telnet" => .Some(23),
+            _ => .None,
+        }
+    }
+    let .Some(head) = list else { return .None }
+    let ai = hints
+    Sys.peek_addrinfo(mut ai, head.raw(), 48)
+    let sa = if DARWIN { ai.ptr_32 } else { ai.ptr_24 }
+    let raw: [u8; 4] = [0; 4]
+    if sa != 0 && ai.addrlen >= 4 { Sys.peek(mut raw, sa, 4) }
+    Sys.freeaddrinfo(head)
+    .Some((raw[2].to_u16() << 8) | raw[3].to_u16())
+}
+
+@derive(Copy)
+priv struct IpLiteral { v4: bool, octets: [u8; 16], scope_id: u32 }
+
+/// A literal address, with an optional IPv6 zone.
+priv fn parse_ip(host: str) -> Option<IpLiteral> needs { Sys } {
+    let v4: Option<std.sys.Ipv4Addr> = try { Option.Some(std.sys.Ipv4Addr.parse(host)?) } catch { std.Malformed { .. } => .None }
+    if v4 is .Some(ip) {
+        let o = ip.octets()
+        let all: [u8; 16] = [0; 16]
+        for i: u64 in 0..4 { all[i] = o[i] }
+        return .Some(IpLiteral { v4: true, octets: all, scope_id: 0 })
+    }
+    let b: [u8] = host
+    let cut = b.find_byte(0, b.len(), '%')
+    let v6: Option<std.sys.Ipv6Addr> = try { Option.Some(std.sys.Ipv6Addr.parse_bytes(b[0..cut])?) } catch { std.Malformed { .. } => .None }
+    let .Some(ip) = v6 else { return .None }
+    let scope_id: u32 = 0
+    if cut < b.len() {
+        if cut + 1 == b.len() { return .None }
+        if parse_decimal(b[cut + 1..b.len()]) is .Some(n) {
+            scope_id = (n & 0xffff_ffff).to_u32()
+        } else {
+            let name = c_text(b[cut + 1..b.len()])
+            scope_id = Sys.if_nametoindex(name)
+        }
+    }
+    .Some(IpLiteral { v4: false, octets: ip.octets(), scope_id })
+}
+
+priv fn c_text(b: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len() + 1)
+    out.push_bytes(b)
+    out.push_byte(0)
+    out
+}
+
+priv fn IpLiteral.endpoint(ip: IpLiteral, port: u16) -> Endpoint {
+    if ip.v4 { return endpoint_ip4([ip.octets[0], ip.octets[1], ip.octets[2], ip.octets[3]], port) }
+    let mapped = ip.octets[10] == 0xff && ip.octets[11] == 0xff
+    for i: u64 in 0..10 { if ip.octets[i] != 0 { mapped = false } }
+    if mapped { return endpoint_ip4([ip.octets[12], ip.octets[13], ip.octets[14], ip.octets[15]], port) }
+    endpoint_ip6(ip.octets, port, ip.scope_id)
+}
+
+/// Every address of `host`, in the resolver's order, filtered to what `network` allows.
+priv fn resolve_host(host: str, port: u16, network: str) -> Vec<Endpoint> needs { Sys } fails { Error } {
+    let all: Vec<Endpoint> = Vec.new()
+    if parse_ip(host) is .Some(ip) {
+        all.push(ip.endpoint(port))
+    } else {
+        lookup_host(host, port, network, mut all)?
+    }
+    let out: Vec<Endpoint> = Vec.new()
+    for e in all {
+        if network.ends_with("4") && e.family != AF_INET { continue }
+        if network.ends_with("6") && e.family != AF_INET6 { continue }
+        out.push(e)
+    }
+    if out.is_empty() { fail addr_error("no suitable address found", host) }
+    out
+}
+
+priv fn lookup_host(host: str, port: u16, network: str, mut out: Vec<Endpoint>) needs { Sys } fails { Error } {
+    let b: [u8] = host
+    if b.len() == 0 || b.find_byte(0, b.len(), 0) != b.len() {
+        fail Error { kind: .Resolve, text: "lookup $host: no such host" }
+    }
+    let name = c_text(b)
+    let hints = lookup_hints(network)
+    // Go's flags: AI_CANONNAME, and on Linux AI_V4MAPPED and AI_ALL. Without any, Darwin finds IPv4 for tcp6.
+    hints.flags = if DARWIN { 2 } else { 0x1a }
+    hints.socktype = SOCK_STREAM
+    hints.protocol = 0
+    let list: Option<std.ffi.Ptr<std.sys.CAddrInfo>> = .None
+    let rc = Sys.getaddrinfo(name, .None, hints, mut list)
+    if rc != 0 {
+        let unknown = if DARWIN { rc == 8 || rc == 7 } else { rc == -2 || rc == -5 }
+        let why = if unknown { "no such host" } else { Sys.gai_strerror(rc).to_str() catch { std.Malformed { .. } => "lookup failed" } }
+        fail Error { kind: .Resolve, text: "lookup $host: $why" }
+    }
+    let .Some(head) = list else { fail Error { kind: .Resolve, text: "lookup $host: no such host" } }
+    let at = head.raw()
+    while at != 0 {
+        let ai = hints
+        Sys.peek_addrinfo(mut ai, at, 48)
+        let sa = if DARWIN { ai.ptr_32 } else { ai.ptr_24 }
+        let raw: [u8; 28] = [0; 28]
+        if sa != 0 && ai.family == AF_INET && ai.addrlen >= 16 {
+            Sys.peek(mut raw, sa, 16)
+            out.push(endpoint_ip4([raw[4], raw[5], raw[6], raw[7]], port))
+        }
+        if sa != 0 && ai.family == AF_INET6 && ai.addrlen >= 28 {
+            Sys.peek(mut raw, sa, 28)
+            let o: [u8; 16] = [0; 16]
+            for i: u64 in 0..16 { o[i] = raw[8 + i] }
+            out.push(endpoint_ip6(o, port, std.bytes.load_u32_le(raw, 24)))
+        }
+        at = ai.next
+    }
+    Sys.freeaddrinfo(head)
+}
+
+/// Resolves `host:port` the way `Resolver.internetAddrList` does.
+priv fn resolve_addr(addr: str, network: str) -> Vec<Endpoint> needs { Sys } fails { Error } {
+    let hp = split_host_port(addr)?
+    let port = lookup_port(addr[hp.port_from..addr.len()].clone(), network)?
+    let host = addr[hp.host_from..hp.host_to].clone()
+    if host.is_empty() { return [any_host(port, network)] }
+    resolve_host(host, port, network)?
+}
+
+priv fn any_host(port: u16, network: str) -> Endpoint {
+    if network.ends_with("4") { endpoint_ip4([0; 4], port) } else { endpoint_ip6([0; 16], port, 0) }
+}
+
+// ---- listen ----
+
+/// `broken`: why it can never take a connection, as Go's `Accept` says it.
+priv struct Listener { fd: i32, addr: str, unix_path: str, broken: str }
+
+priv fn listen_on(cfg: AddrConfig) -> Listener needs { Sys } fails { Error } {
+    let network = if cfg.transport.is_empty() { "tcp" } else { cfg.transport.clone() }
+    match network {
+        "tcp" | "tcp4" | "tcp6" | "udp" | "udp4" | "udp6" => (),
+        "unix" => return listen_unix(cfg.endpoint, network, SOCK_STREAM)?,
+        "unixgram" => return listen_unix(cfg.endpoint, network, SOCK_DGRAM)?,
+        "unixpacket" => return listen_unix(cfg.endpoint, network, SOCK_SEQPACKET)?,
+        "npipe" => fail Error { kind: .Listen, text: "npipe transport is only supported on Windows" },
+        "vsock" => fail Error { kind: .Listen, text: "vsock transport is only supported on Linux" },
+        _ => fail Error { kind: .Listen, text: "listen $network: unknown network $network" },
+    }
+    let found: Vec<Endpoint> = if cfg.endpoint.is_empty() { [any_host(0, network)] } else {
+        try { resolve_addr(cfg.endpoint, network)? } catch {
+            Error { text, .. } => fail Error { kind: .Listen, text: "listen $network: $text" }
+        }
+    }
+    let pick: u64 = 0
+    for i in 0..found.len() {
+        if found[i].family == AF_INET { pick = i; break }
+    }
+    let ep = found[pick]
+    let shown = sockaddr_text(ep.sa, ep.len)
+    let label = if cfg.endpoint.is_empty() || cfg.endpoint.starts_with(":") { ":${shown.port}" } else { shown.text.clone() }
+    if network.starts_with("udp") {
+        // An address for packets where connections are wanted.
+        let at = if cfg.endpoint.is_empty() { "" } else { "address ${cfg.endpoint}: " }
+        fail Error { kind: .Listen, text: "listen $network $label: ${at}unexpected address type" }
+    }
+    let wildcard = shown.ip == "0.0.0.0" || shown.ip == "::"
+    let dual = wildcard && network == "tcp"
+    if dual && ep.family == AF_INET { ep = endpoint_ip6([0; 16], shown.port, 0) }
+    let fd: i32 = -1
+    try {
+        open_socket(ep.family, SOCK_STREAM, mut fd)?
+    } catch {
+        std.os.Errno { code } => {
+            if fd >= 0 { let _ = Sys.close(fd) }
+            fail Error { kind: .Listen, text: "listen $network $label: socket: ${sys_error_text(code)}" }
+        }
+    }
+    if ep.family == AF_INET6 { set_option(fd, IPPROTO_IPV6, IPV6_V6ONLY, if dual { 0 } else { 1 }) }
+    set_option(fd, SOL_SOCKET, SO_REUSEADDR, 1)
+    bind_socket(fd, ep, network, label)?
+    start_listening(fd, network, label)?
+    let at = local_addr(fd)
+    Listener { fd, addr: at.text.clone(), unix_path: "", broken: "" }
+}
+
+priv fn listen_unix(path: str, network: str, kind: i32) -> Listener needs { Sys } fails { Error } {
+    let fd: i32 = -1
+    try {
+        open_socket(AF_UNIX, kind, mut fd)?
+    } catch {
+        std.os.Errno { code } => {
+            if fd >= 0 { let _ = Sys.close(fd) }
+            fail Error { kind: .Listen, text: "listen $network $path: socket: ${sys_error_text(code)}" }
+        }
+    }
+    let place = endpoint_unix(path)
+    if path.is_empty() { place = .None }
+    let .Some(ep) = place else {
+        let _ = Sys.close(fd)
+        fail Error { kind: .Listen, text: "listen $network $path: bind: invalid argument" }
+    }
+    bind_socket(fd, ep, network, path)?
+    let broken = ""
+    if kind == SOCK_DGRAM {
+        // There are no connections to take from it. Go finds out when it asks for the first.
+        let _ = try { let _ = accept_one(fd, true)?; () } catch {
+            std.os.Errno { code } => broken = "accept $network $path: accept: ${sys_error_text(code)}"
+        }
+    } else { start_listening(fd, network, path)? }
+    Listener { fd, addr: path.clone(), unix_path: path.clone(), broken }
+}
+
+priv fn bind_socket(fd: i32, ep: Endpoint, network: str, label: str) needs { Sys } fails { Error } {
+    try { let _ = Sys.bind(fd, ep.sa, ep.len)? } catch {
+        std.os.Errno { code } => {
+            let _ = Sys.close(fd)
+            fail Error { kind: .Listen, text: "listen $network $label: bind: ${sys_error_text(code)}" }
+        }
+    }
+}
+
+priv fn start_listening(fd: i32, network: str, label: str) needs { Sys } fails { Error } {
+    try { let _ = Sys.listen(fd, 4096)? } catch {
+        std.os.Errno { code } => {
+            let _ = Sys.close(fd)
+            fail Error { kind: .Listen, text: "listen $network $label: listen: ${sys_error_text(code)}" }
+        }
+    }
+}
+
+pub fn Listener.close(l: Listener) needs { Sys } {
+    if !l.unix_path.is_empty() && !l.unix_path.starts_with("@") {
+        let p = c_text(l.unix_path)
+        let _ = Sys.unlink(p)
+    }
+    let _ = Sys.close(l.fd)
+}
+
+priv fn local_addr(fd: i32) -> AddrText needs { Sys } {
+    let sa = SockAddr { b: [0; 128] }
+    let len = CLen { n: 128 }
+    let _ = Sys.getsockname(fd, mut sa, mut len) catch { _ => -1 }
+    sockaddr_text(sa, len.n)
+}
+
+priv fn remote_addr(fd: i32) -> AddrText needs { Sys } {
+    let sa = SockAddr { b: [0; 128] }
+    let len = CLen { n: 128 }
+    let _ = Sys.getpeername(fd, mut sa, mut len) catch { _ => -1 }
+    sockaddr_text(sa, len.n)
+}
+
+/// Takes one pending connection. `.None` when the backlog is empty.
+priv fn accept_one(fd: i32, unix: bool) -> Option<(i32, AddrText)> needs { Sys } fails { std.os.Errno } {
+    let sa = SockAddr { b: [0; 128] }
+    let len = CLen { n: 128 }
+    let got: i32 = try { Sys.accept(fd, mut sa, mut len)? } catch {
+        std.os.Errno { code } => {
+            // A peer that left between SYN and accept is not an error of the listener.
+            if code == std.os.EAGAIN || code == std.os.EINTR || code == (if DARWIN { 53 } else { 103 }) { return .None }
+            fail std.os.Errno { code }
+        }
+    }
+    try { set_nonblocking(got)? } catch { std.os.Errno { .. } => { let _ = Sys.close(got); return .None } }
+    stream_defaults(got, unix)
+    .Some((got, if unix { AddrText { text: "@", ip: "", port: 0, network: "unix" } } else { sockaddr_text(sa, len.n) }))
+}
+
+// ---- dial ----
+
+/// A connected socket. `addr` is the remote address as Go prints it.
+priv struct Dialed { fd: i32, addr: str }
+
+priv fn dial_error(network: str, addr: str, why: str, timeout: bool) -> Error {
+    Error {
+        kind: if timeout { .Timeout } else { .Dial },
+        text: if addr.is_empty() { "dial $network: $why" } else { "dial $network $addr: $why" },
+    }
+}
+
+priv fn dial_unix(path: str, deadline: u64) -> Dialed needs { Sys } fails { Error } {
+    let .Some(ep) = endpoint_unix(path) else { fail dial_error("unix", path, "connect: invalid argument", false) }
+    let r = Racer { fd: -1, at: 0, limit: 0, list: [ep], names: [sockaddr_text(ep.sa, ep.len).text], first: .None, done: false }
+    r.start("unix", deadline)
+    race(mut r, .None, "unix", deadline)?
+}
+
+/// One family's sequential connection attempts, as in `sysDialer.dialSerial`.
+priv struct Racer { fd: i32, at: u64, limit: u64, list: Vec<Endpoint>, names: Vec<str>, first: Option<Error>, done: bool }
+
+priv fn Racer.fail_with(mut r: Racer, move e: Error) {
+    if r.first is .None { r.first = .Some(move e) }
+}
+
+/// Starts the next attempt that does not fail at once.
+priv fn Racer.start(mut r: Racer, network: str, deadline: u64) needs { Sys } {
+    while r.at < r.list.len() {
+        let ep = r.list[r.at]
+        let label = r.names[r.at].clone()
+        r.at += 1
+        let now = now_ns()
+        if now >= deadline {
+            r.fail_with(dial_error(network, label, "i/o timeout", true))
+            break
+        }
+        // partialDeadline: share what is left between the addresses, at least two seconds each.
+        r.limit = deadline
+        if deadline != NEVER {
+            let left = deadline - now
+            let share = left / (r.list.len() - r.at + 1)
+            if share < 2_000_000_000 { share = std.num.min<u64>(left, 2_000_000_000) }
+            r.limit = now + share
+        }
+        let fd: i32 = -1
+        try {
+            open_socket(ep.family, SOCK_STREAM, mut fd)?
+        } catch {
+            std.os.Errno { code } => {
+                if fd >= 0 { let _ = Sys.close(fd) }
+                r.fail_with(dial_error(network, label, "socket: ${sys_error_text(code)}", false))
+                continue
+            }
+        }
+        let code: i32 = try { let _ = Sys.connect(fd, ep.sa, ep.len)?; 0 } catch { std.os.Errno { code } => code }
+        if code == 0 || code == std.os.EINPROGRESS || code == std.os.EINTR {
+            r.fd = fd
+            return
+        }
+        let _ = Sys.close(fd)
+        r.fail_with(dial_error(network, label, "connect: ${sys_error_text(code)}", false))
+    }
+    r.done = true
+}
+
+/// Looks at a pending attempt. True when it is connected.
+priv fn Racer.check(mut r: Racer, ready: bool, network: str, deadline: u64) -> bool needs { Sys } {
+    if r.fd < 0 { return false }
+    let label = r.names[r.at - 1].clone()
+    if !ready {
+        if now_ns() < r.limit { return false }
+        let _ = Sys.close(r.fd)
+        r.fd = -1
+        r.fail_with(dial_error(network, label, "i/o timeout", true))
+        r.start(network, deadline)
+        return false
+    }
+    let v = CInt { n: 0 }
+    let len = CLen { n: 4 }
+    let _: i32 = Sys.getsockopt(r.fd, SOL_SOCKET, SO_ERROR, mut v, mut len) catch { std.os.Errno { code } => { v.n = code; -1 } }
+    if v.n == 0 { return true }
+    let _ = Sys.close(r.fd)
+    r.fd = -1
+    r.fail_with(dial_error(network, label, "connect: ${sys_error_text(v.n)}", false))
+    r.start(network, deadline)
+    false
+}
+
+priv fn race(mut a: Racer, move b: Option<Racer>, network: str, deadline: u64) -> Dialed needs { Sys } fails { Error } {
+    let second = b ?? Racer { fd: -1, at: 0, limit: 0, list: [], names: [], first: .None, done: true }
+    let started = second.done
+    let start_at = now_ns() + 300_000_000
+    loop {
+        if !started && (now_ns() >= start_at || a.done) {
+            started = true
+            second.start(network, deadline)
+        }
+        if a.done && second.done { break }
+        let p: [PollFd; 2] = [PollFd { fd: a.fd, events: 4, revents: 0 }, PollFd { fd: second.fd, events: 4, revents: 0 }]
+        let now = now_ns()
+        let until = deadline
+        if a.fd >= 0 { until = std.num.min(until, a.limit) }
+        if second.fd >= 0 { until = std.num.min(until, second.limit) }
+        if !started { until = std.num.min(until, start_at) }
+        let ms: u64 = if until <= now { 0 } else { std.num.min<u64>((until - now) / 1_000_000 + 1, 60_000) }
+        let _ = Sys.poll(mut p, 2, ms.to_i32()) catch { _ => 0 }
+        if a.check(p[0].revents != 0, network, deadline) {
+            if second.fd >= 0 { let _ = Sys.close(second.fd) }
+            return finish_dial(a.fd, network)
+        }
+        if second.check(p[1].revents != 0, network, deadline) {
+            if a.fd >= 0 { let _ = Sys.close(a.fd) }
+            return finish_dial(second.fd, network)
+        }
+        continue
+    }
+    if a.first is .Some(e) { fail Error { kind: e.kind, text: e.text.clone() } }
+    if second.first is .Some(e) { fail Error { kind: e.kind, text: e.text.clone() } }
+    fail dial_error(network, "", "missing address", false)
+}
+
+priv fn finish_dial(fd: i32, network: str) -> Dialed needs { Sys } {
+    stream_defaults(fd, network == "unix")
+    Dialed { fd, addr: remote_addr(fd).text.clone() }
+}
+
+/// `net.Dialer.DialContext`. `deadline` is absolute, `NEVER` for none.
+priv fn dial(network: str, addr: str, deadline: u64) -> Dialed needs { Sys } fails { Error } {
+    if network == "unix" { return dial_unix(addr, deadline)? }
+    let found: Vec<Endpoint> = try { resolve_addr(addr, network)? } catch {
+        Error { text, .. } => fail dial_error(network, "", text, false)
+    }
+    dial_endpoints(found, network, addr.starts_with(":"), deadline)?
+}
+
+/// `nameless`: the address had no host.
+priv fn dial_endpoints(found: Vec<Endpoint>, network: str, nameless: bool, deadline: u64) -> Dialed needs { Sys } fails { Error } {
+    let a = Racer { fd: -1, at: 0, limit: 0, list: [], names: [], first: .None, done: false }
+    let b = Racer { fd: -1, at: 0, limit: 0, list: [], names: [], first: .None, done: false }
+    for e in found {
+        // Connecting to the wildcard address means this machine.
+        let to = e
+        let t = sockaddr_text(e.sa, e.len)
+        if t.ip == "0.0.0.0" || t.ip == "::" {
+            to = if network == "tcp6" { endpoint_ip6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], t.port, 0) } else { endpoint_ip4([127, 0, 0, 1], t.port) }
+        }
+        let name = if nameless { ":${t.port}" } else { t.text.clone() }
+        if network == "tcp" && e.family != found[0].family { b.list.push(to); b.names.push(name) } else { a.list.push(to); a.names.push(name) }
+    }
+    a.start(network, deadline)
+    let other: Option<Racer> = if b.list.is_empty() { .None } else { .Some(move b) }
+    race(mut a, move other, network, deadline)?
+}

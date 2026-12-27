@@ -1,0 +1,611 @@
+/// One unary gRPC call: request headers and framing on the calling thread, and what the I/O thread
+/// makes of the answer, after grpc-go v1.85's `NewStream`, `operateHeaders` and `recvMsg`.
+namespace wire
+
+// ---- answers, on the I/O thread ----
+
+/// `http2ErrConvTab`.
+priv fn grpc_reset_code(code: u32) -> u32 {
+    match code {
+        3 | 11 => GRPC_EXHAUSTED,
+        7 => GRPC_UNAVAILABLE,
+        8 => GRPC_CANCELLED,
+        12 => 7,
+        0 | 1 | 2 | 4 | 5 | 6 | 9 | 10 | 13 => GRPC_INTERNAL,
+        _ => GRPC_UNKNOWN,
+    }
+}
+
+/// `HTTPStatusConvTab`.
+priv fn grpc_http_code(status: i64) -> u32 {
+    match status {
+        400 => GRPC_INTERNAL, 401 => 16, 403 => 7, 404 => GRPC_UNIMPLEMENTED,
+        429 | 502 | 503 | 504 => GRPC_UNAVAILABLE,
+        _ => GRPC_UNKNOWN,
+    }
+}
+
+priv const ODD_MAX: u64 = 1024
+
+/// `strconv.ParseInt` with the error text, for 32 bits.
+priv fn parse_i32(v: [u8]) -> Result<i64, str> {
+    let neg = v.len() > 0 && v[0] == '-'
+    let from: u64 = if neg || (v.len() > 0 && v[0] == '+') { 1 } else { 0 }
+    let bad = v.len() == from
+    for c in v[from..v.len()] { if c < '0' || c > '9' { bad = true } }
+    if bad { return .Err("parsing ${quote(v)}: invalid syntax") }
+    let n = parse_decimal(v[from..v.len()]) ?? 0xffff_ffff_ffff
+    if n > (if neg { 0x8000_0000 } else { 0x7fff_ffff }) { return .Err("parsing ${quote(v)}: value out of range") }
+    .Ok(if neg { 0 - n.to_i64() } else { n.to_i64() })
+}
+
+priv fn grpc_on_head(mut st: LinkSt, s: u64, mut f: FrameIn, end: bool, gate: std.sync.Semaphore) {
+    if st.calls[s].got_head && !end { call_abort(mut st, s, H2_PROTOCOL, GRPC_INTERNAL, "a HEADERS frame cannot appear in the middle of a stream", gate); return }
+    if f.fields.truncated { call_abort(mut st, s, H2_FRAME_SIZE, GRPC_INTERNAL, "peer header list size exceeded limit", gate); return }
+    if st.calls[s].odd { if end { odd_finish(mut st, s, gate) }; return }
+    let ours = st.calls[s].got_head
+    let type_error = "malformed header: missing HTTP content-type"
+    let header_error = ""
+    let status = ""
+    for i in 0..f.fields.items.len() {
+        let name = field_name(f.fields, i)
+        let v = field_value(f.fields, i)
+        if std.bytes.eq(name, "content-type") {
+            if grpc_subtype(v) is .Some(_) { type_error = ""; ours = true } else { type_error = "transport: received unexpected content-type ${quote(v)}" }
+        } else if std.bytes.eq(name, ":status") {
+            status = owned(v)
+        } else if std.bytes.eq(name, "grpc-status") {
+            if parse_i32(v) is .Err(why) {
+                call_abort(mut st, s, H2_PROTOCOL, GRPC_UNKNOWN, "transport: malformed grpc-status: strconv.ParseInt: $why", gate)
+                return
+            }
+        } else if name.len() > 4 && std.bytes.eq(name[name.len() - 4..name.len()], "-bin") {
+            if decode_bin_header(v) is .Err(bad) { header_error = "transport: malformed ${owned(name)}: illegal base64 data at input byte $bad" }
+        }
+    }
+    if !ours {
+        let code = GRPC_INTERNAL
+        let text = "malformed header: missing HTTP status"
+        if !status.is_empty() {
+            let n: i64 = match parse_i32(status) {
+                .Ok(n) => n,
+                .Err(why) => { call_abort(mut st, s, H2_PROTOCOL, GRPC_INTERNAL, "transport: malformed http-status: strconv.Atoi: $why", gate); return },
+            }
+            if n >= 100 && n < 200 {
+                if end { call_abort(mut st, s, H2_PROTOCOL, GRPC_INTERNAL, "protocol error: informational header with status code $n must not have END_STREAM set", gate) }
+                return
+            }
+            code = grpc_http_code(n)
+            text = "unexpected HTTP status code received from server: $n (${if n >= 0 && n < 1000 { status_text(n.to_u32()) } else { "" }})"
+        }
+        if !type_error.is_empty() { text.push("; $type_error") }
+        if end { call_abort(mut st, s, H2_PROTOCOL, code, text, gate); return }
+        st.calls[s].odd = true
+        st.calls[s].code = code
+        st.calls[s].text = text
+        return
+    }
+    if !header_error.is_empty() { call_abort(mut st, s, H2_PROTOCOL, GRPC_INTERNAL, header_error, gate); return }
+    if !end {
+        std.mem.swap(mut st.calls[s].head, mut f.fields)
+        st.calls[s].got_head = true
+        return
+    }
+    std.mem.swap(mut st.calls[s].tail, mut f.fields)
+    st.calls[s].status = 1
+    if !st.calls[s].sent_all { put_rst(mut st.tx, st.calls[s].id, H2_NO_ERROR) }
+    call_done(mut st, s, gate)
+}
+
+/// Ends a call whose answer was not gRPC, quoting the start of the answer.
+priv fn odd_finish(mut st: LinkSt, s: u64, gate: std.sync.Semaphore) {
+    let text = "${st.calls[s].text}\ndata: ${quote(st.calls[s].body.view_of())}"
+    st.calls[s].body.clear()
+    call_abort(mut st, s, H2_PROTOCOL, st.calls[s].code, text, gate)
+}
+
+priv fn grpc_on_data(mut st: LinkSt, s: u64, data: [u8], end: bool, gate: std.sync.Semaphore) {
+    if st.calls[s].odd {
+        let n = std.num.min<u64>(data.len(), ODD_MAX - st.calls[s].body.len())
+        st.calls[s].body.push_bytes(data[0..n])
+        if st.calls[s].body.len() >= ODD_MAX || end { odd_finish(mut st, s, gate) }
+        return
+    }
+    st.calls[s].body.push_bytes(data)
+    // Nothing after a second message, or a first one that cannot be read, changes the outcome;
+    // `grpc_answer` finds it in the bytes so far.
+    let at: u64 = 0
+    for nth in 0..2 {
+        let have = st.calls[s].body.len() - at
+        if have < 5 { break }
+        let len = std.bytes.load_u32_be(st.calls[s].body.view_of(), at + 1).to_u64()
+        let whole = have >= 5 + len
+        if len > st.calls[s].limit || (whole && (nth == 1 || st.calls[s].body.byte(at) > 1)) { call_abort(mut st, s, H2_CANCEL, GRPC_INTERNAL, "", gate); return }
+        if !whole { break }
+        at += 5 + len
+    }
+    if end {
+        st.calls[s].code = GRPC_INTERNAL
+        st.calls[s].text = "server closed the stream without sending trailers"
+        if !st.calls[s].sent_all { put_rst(mut st.tx, st.calls[s].id, H2_NO_ERROR) }
+        call_done(mut st, s, gate)
+    }
+}
+
+priv fn grpc_on_reset(mut st: LinkSt, s: u64, code: u32, gate: std.sync.Semaphore) {
+    if code == H2_REFUSED { st.calls[s].unprocessed = true }
+    call_fail(mut st, s, grpc_reset_code(code), "stream terminated by RST_STREAM with error code: ${h2_code_name(code)}", gate)
+}
+
+// ---- calls ----
+
+/// `grpcutil.EncodeDuration`.
+priv fn encode_timeout(ns: u64) -> str {
+    let units: [u64; 5] = [1, 1_000, 1_000_000, 1_000_000_000, 60_000_000_000]
+    let names: [str; 5] = ["n", "u", "m", "S", "M"]
+    for i: u64 in 0..5 {
+        let d = (ns + units[i] - 1) / units[i]
+        if d <= 99_999_999 { return "$d${names[i]}" }
+    }
+    "${(ns + 3_599_999_999_999) / 3_600_000_000_000}H"
+}
+
+priv const GRPC_CLOSING: str = "grpc: the client connection is closing"
+
+/// `imetadata.ValidatePair`, or `""`.
+priv fn metadata_fault(name: str, value: str) -> str {
+    if name.is_empty() { return "there is an empty key in the header" }
+    if name.starts_with(":") { return "" }
+    for c in std.bytes.of_str(name) {
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_') {
+            return "header key ${quote(name)} contains illegal characters not in [0-9a-z-_.]"
+        }
+    }
+    if name.ends_with("-bin") { return "" }
+    let v: [u8] = value
+    for c in v { if c < 0x20 || c > 0x7e { return "header key ${quote(name)} contains value with non-printable ASCII characters" } }
+    ""
+}
+
+/// A request as the connection layer sends it.
+priv struct Outgoing { method: str, headers: Vec<Header>, coding: str, prefix: [u8; 5], deadline: u64, wait: bool }
+
+@derive(Copy, Eq)
+priv enum CallEnd { Over, NotSent, Unprocessed }
+
+/// One unary call. Blocks the calling thread; any number of threads may call at once.
+pub fn GrpcClient.call(c: GrpcClient, method: str, request: [u8], opts: CallOptions, mut out: CallResult) needs { Host } {
+    std.sync.Shared.with(c.core) { k => grpc_call(k, method, request, opts, mut out) }
+}
+
+priv fn grpc_call(c: GrpcCore, method: str, request: [u8], opts: CallOptions, mut out: CallResult) needs { Host } {
+    result_clear(mut out)
+    let o = Outgoing {
+        method: method.clone(), headers: Vec.with_capacity(c.headers.len() + opts.headers.len()), coding: "", prefix: [0; 5],
+        deadline: if opts.timeout_ns == 0 { NEVER } else { after(now_ns(), std.num.max<i64>(opts.timeout_ns, 1)) },
+        wait: opts.wait_for_ready ?? c.cfg.wait_for_ready,
+    }
+    for h in opts.headers { o.headers.push(Header { name: std.text.ascii_lower_str(h.name), value: h.value.clone() }) }
+    let own = o.headers.len()
+    for h in c.headers {
+        let set = false
+        for i in 0..own { if o.headers[i].name == h.name { set = true } }
+        if !set { o.headers.push(h.clone()) }
+    }
+    for h in o.headers {
+        let why = metadata_fault(h.name, h.value)
+        if !why.is_empty() { result_set(mut out, GRPC_INTERNAL, why); return }
+    }
+    o.coding = match opts.compression { .Some(x) => if x == "none" { "" } else { x.clone() }, .None => c.coding.clone() }
+    let packed: Vec<u8> = []
+    let coding: Coding = .Identity
+    if !o.coding.is_empty() {
+        let .Some(k) = grpc_coding(o.coding) else {
+            result_set(mut out, GRPC_INTERNAL, "grpc: Compressor is not installed for requested grpc-encoding ${quote(o.coding)}")
+            return
+        }
+        coding = k
+        if request.len() > 0 {
+            let s = scratch_take(c.scratch)
+            encode_body(coding, 0, request, mut s, mut packed)
+            scratch_give(c.scratch, move s)
+            o.prefix[0] = 1
+        }
+    }
+    let n = if o.prefix[0] == 1 { packed.len() } else { request.len() }
+    if n > 0xffff_ffff { result_set(mut out, GRPC_EXHAUSTED, "grpc: message too large (${request.len()} bytes)"); return }
+    for i: u64 in 0..4 { o.prefix[1 + i] = ((n >> (24 - 8 * i).to_u32()) & 0xff).to_u8() }
+    let first = true
+    loop {
+        let link: Option<std.sync.Shared<Link>> = grpc_pick(c, o, mut out)
+        let end: CallEnd = match move link {
+            .None => .Over,
+            .Some(l) => {
+                let e = std.sync.Shared.with(l) { k => if o.prefix[0] == 1 { grpc_exchange(k, c, o, packed, mut out) } else { grpc_exchange(k, c, o, request, mut out) } }
+                link_release(move l)
+                e
+            },
+        }
+        if end == .NotSent { result_clear(mut out); continue }
+        if end == .Unprocessed && first { first = false; result_clear(mut out); continue }
+        break
+    }
+}
+
+priv fn result_clear(mut out: CallResult) {
+    out.code = 0
+    out.message = ""
+    out.details.clear()
+    out.headers.clear()
+    out.trailers.clear()
+    out.body.clear()
+    out.peer.clear()
+}
+
+priv fn scratch_take(pool: std.sync.Mutex<Vec<Scratch>>) -> Scratch {
+    let got = std.sync.Mutex.with(pool) { mut v => v.try_pop() }
+    match move got { .Some(s) => s, .None => scratch_new() }
+}
+
+priv fn scratch_give(pool: std.sync.Mutex<Vec<Scratch>>, move s: Scratch) {
+    std.sync.Mutex.with(pool) { mut v => if v.len() < 32 { v.push(move s) } }
+}
+
+/// Sleeps on a semaphore until `deadline`. False when the time is up.
+priv fn sleep_on(s: std.sync.Semaphore, deadline: u64) -> bool {
+    let now = now_ns()
+    if now >= deadline { return s.try_acquire(1) }
+    s.acquire_timeout(1, std.time.Duration { ns: std.num.min<u64>(deadline - now, 3_600_000_000_000).to_i64() })
+}
+
+@derive(Copy, Eq)
+priv enum PickEnd { Take, Wait, Fail, Closed }
+
+/// `pickerWrapper.pick`: a connection that is ready, or the answer in `out`.
+priv fn grpc_pick(c: GrpcCore, o: Outgoing, mut out: CallResult) -> Option<std.sync.Shared<Link>> needs { Sys, Ossl } {
+    let last = ""
+    let resolving = false
+    loop {
+        let why: PickEnd = .Wait
+        let poke = false
+        let late = now_ns() >= o.deadline
+        let got: Option<std.sync.Shared<Link>> = std.sync.Mutex.with(c.st) { mut st =>
+            resolving = st.mode == .Resolving
+            if st.closed { why = .Closed; .None } else if st.ready.len() > 0 && !late {
+                st.turn = (st.turn + 1) % st.ready.len()
+                why = .Take
+                .Some(st.ready[st.turn].share())
+            } else {
+                if st.mode == .Failure {
+                    st.turn = (st.turn + 1) % st.errors.len()
+                    last = st.errors[st.turn].clone()
+                    if !o.wait { why = .Fail }
+                }
+                if st.mode == .Idle { st.poke = true; poke = true }
+                if why == .Wait && !late { st.waiting += 1 }
+                .None
+            }
+        }
+        if why == .Take { return got }
+        discard_link(move got)
+        if poke { Waker.wake(Queue.waker(c.q)) }
+        if why == .Closed { result_set(mut out, GRPC_CANCELLED, GRPC_CLOSING); return .None }
+        if why == .Fail { result_set(mut out, GRPC_UNAVAILABLE, last); return .None }
+        if late || !sleep_on(c.gate, o.deadline) {
+            if !late { std.sync.Mutex.with(c.st) { mut st => if st.waiting > 0 { st.waiting -= 1 } } }
+            result_set(mut out, GRPC_DEADLINE, if !last.is_empty() { "latest balancer error: $last" } else if resolving { "context deadline exceeded" } else { "context deadline exceeded while waiting for connections to become ready" })
+            return .None
+        }
+        continue
+    }
+}
+
+priv fn discard_link(move l: Option<std.sync.Shared<Link>>) needs { Ossl } { if move l is .Some(x) { link_release(move x) } }
+
+@derive(Copy, Eq)
+priv enum OpenEnd { Sent, Full, Gone, TooLong }
+
+priv struct Opened { end: OpenEnd, slot: u64, max: u64, mine: bool, rouse: bool, bell: Option<std.sync.Shared<std.sync.Semaphore>> }
+
+/// Sends the request on `l` and waits for the answer.
+priv fn grpc_exchange(l: Link, c: GrpcCore, o: Outgoing, body: [u8], mut out: CallResult) -> CallEnd needs { Sys, Ossl } {
+    loop {
+        let now = now_ns()
+        if now >= o.deadline { result_set(mut out, GRPC_DEADLINE, "context deadline exceeded"); return .Over }
+        let opened = std.sync.Mutex.with(l.st) { mut st => grpc_send(mut st, c, o, body, now, l.https) }
+        let Opened { end, slot, max, mine, rouse, bell } = move opened
+        if move bell is .Some(b) {
+            out.peer.push(l.label)
+            if mine { link_flush(l) }
+            if rouse { Waker.wake(l.waker) }
+            let r = std.sync.Shared.with(b) { k => grpc_wait(l, c, o, slot, body, k, mut out) }
+            std.sync.Shared.release(move b)
+            return r
+        }
+        if end == .Gone { return .NotSent }
+        if end == .TooLong { result_set(mut out, GRPC_INTERNAL, "header list size to send violates the maximum size ($max bytes) set by server"); return .Over }
+        if !sleep_on(l.gate, o.deadline) {
+            std.sync.Mutex.with(l.st) { mut st => if st.waiting > 0 { st.waiting -= 1 } }
+            result_set(mut out, GRPC_DEADLINE, "context deadline exceeded")
+            return .Over
+        }
+        continue
+    }
+}
+
+/// Calls `emit` with every request header in grpc-go's order.
+priv fn grpc_fields(c: GrpcCore, o: Outgoing, timeout: str, https: bool, emit: ([u8], [u8], bool) -> ()) {
+    emit(":method", "POST", true)
+    emit(":scheme", if https { "https" } else { "http" }, true)
+    emit(":path", o.method, true)
+    emit(":authority", c.authority, true)
+    emit("content-type", "application/grpc", true)
+    emit("user-agent", c.user_agent, true)
+    emit("te", "trailers", true)
+    if !o.coding.is_empty() { emit("grpc-encoding", o.coding, true) }
+    emit("grpc-accept-encoding", "snappy,zstd,gzip", true)
+    if !timeout.is_empty() { emit("grpc-timeout", timeout, false) }
+    for h in o.headers {
+        if grpc_reserved(h.name) { continue }
+        if h.name.ends_with("-bin") { let v = encode_bin_header(h.value); emit(h.name, v, false) } else { emit(h.name, h.value, true) }
+    }
+}
+
+priv fn grpc_send(mut st: LinkSt, c: GrpcCore, o: Outgoing, body: [u8], now: u64, https: bool) -> Opened {
+    if st.phase != .Open { return not_opened(.Gone, 0) }
+    let timeout = if o.deadline == NEVER { "" } else { encode_timeout(o.deadline - now) }
+    if st.peer_list != std.u64.MAX {
+        let size: u64 = 0
+        grpc_fields(c, o, timeout, https) { name, value, _ => size += name.len() + value.len() + 32 }
+        if size > st.peer_list { return not_opened(.TooLong, st.peer_list) }
+    }
+    if !call_fits(st) { st.waiting += 1; return not_opened(.Full, 0) }
+    let slot = call_open(mut st, c.max_recv)
+    let rouse = st.dormant
+    // Ids run out after a billion calls; the channel then moves to a new connection.
+    if st.next_id > 0x5fff_ffff { st.phase = .Draining; rouse = true }
+    let start = open_headers(mut st.tx)
+    hpack_begin(mut st.enc, mut st.tx)
+    grpc_fields(c, o, timeout, https) { name, value, index => hpack_put(mut st.enc, mut st.tx, name, value, index) }
+    seal_headers(mut st.tx, start, st.calls[slot].id, false, FRAME_MAX)
+    put_body(mut st, slot, o.prefix, body)
+    let mine = claim_flush(mut st)
+    Opened { end: .Sent, slot, max: 0, mine, rouse, bell: .Some(st.bells[slot].share()) }
+}
+
+priv fn not_opened(end: OpenEnd, max: u64) -> Opened { Opened { end, slot: 0, max, mine: false, rouse: false, bell: .None } }
+
+/// Waits for the answer, sending the rest of the request as room appears.
+priv fn grpc_wait(l: Link, c: GrpcCore, o: Outgoing, slot: u64, body: [u8], bell: std.sync.Semaphore, mut out: CallResult) -> CallEnd needs { Sys, Ossl } {
+    loop {
+        let _ = sleep_on(bell, o.deadline)
+        let late = now_ns() >= o.deadline
+        let mine = false
+        let rouse = false
+        let over = false
+        let end: CallEnd = .Over
+        let taken: std.bytes.Bytes = std.bytes.Bytes.new()
+        let x = Answer { failed: false, code: 0, text: "", trailers: false }
+        std.sync.Mutex.with(l.st) { mut st =>
+            if st.calls[slot].done {
+                over = true
+                if st.calls[slot].unprocessed { end = .Unprocessed }
+                x = Answer { failed: st.calls[slot].failed, code: st.calls[slot].code, text: st.calls[slot].text.clone(), trailers: st.calls[slot].status == 1 }
+                // The peer keeps the same deadline, and its reset may be seen before this side's timer.
+                if x.code == GRPC_CANCELLED && x.failed && late { x.code = GRPC_DEADLINE; x.text = "context deadline exceeded" }
+                if st.calls[slot].got_head { fields_to_headers(st.calls[slot].head, mut out.headers) }
+                if x.trailers { grpc_trailers(st.calls[slot].tail, mut out, mut x) }
+                std.mem.swap(mut st.calls[slot].body, mut taken)
+                call_free(mut st, slot)
+            } else if late {
+                over = true
+                x = Answer { failed: true, code: GRPC_DEADLINE, text: "context deadline exceeded", trailers: false }
+                if st.calls[slot].got_head { fields_to_headers(st.calls[slot].head, mut out.headers) }
+                std.mem.swap(mut st.calls[slot].body, mut taken)
+                call_abort(mut st, slot, H2_CANCEL, GRPC_DEADLINE, "", l.gate)
+                call_free(mut st, slot)
+            } else if !st.calls[slot].sent_all { put_body(mut st, slot, o.prefix, body) }
+            // What came of an answer that is not gRPC holds no messages.
+            if over && st.calls[slot].odd { taken.clear() }
+            rouse = st.phase == .Draining && st.live == 0
+            mine = claim_flush(mut st)
+        }
+        if mine { link_flush(l) }
+        if rouse { Waker.wake(l.waker) }
+        if !over { continue }
+        grpc_answer(c, x, mut taken, mut out)
+        // The slot is free again but its buffer was the caller's; keep the larger one there.
+        return end
+    }
+}
+
+/// How a call ended, apart from the message. `failed`: with an error rather than the end of the
+/// stream.
+priv struct Answer { failed: bool, code: u32, text: str, trailers: bool }
+
+priv fn fields_to_headers(f: FieldBuf, mut out: HeaderList) {
+    for i in 0..f.items.len() {
+        let name = field_name(f, i)
+        if grpc_reserved(name) && !std.bytes.eq(name, "content-type") && !std.bytes.eq(name, "user-agent") && !std.bytes.eq(name, "grpc-encoding") { continue }
+        let v = field_value(f, i)
+        if name.len() > 4 && std.bytes.eq(name[name.len() - 4..name.len()], "-bin") {
+            if decode_bin_header(v) is .Ok(raw) { let _ = out.add_bytes(name, raw) }
+            continue
+        }
+        let _ = out.add_bytes(name, v)
+    }
+}
+
+/// Reads status and metadata from the trailers.
+priv fn grpc_trailers(f: FieldBuf, mut out: CallResult, mut x: Answer) {
+    x.code = GRPC_UNKNOWN
+    x.text = ""
+    let details: u64 = 0
+    for i in 0..f.items.len() {
+        let name = field_name(f, i)
+        let v = field_value(f, i)
+        if std.bytes.eq(name, "grpc-status") {
+            if parse_i32(v) is .Ok(n) { x.code = (n & 0xffff_ffff).to_u32() }
+        } else if std.bytes.eq(name, "grpc-message") { x.text = decode_grpc_message(v) } else if std.bytes.eq(name, "grpc-status-details-bin") {
+            details += 1
+            if decode_bin_header(v) is .Ok(raw) { out.details = raw }
+        }
+    }
+    fields_to_headers(f, mut out.trailers)
+    out.trailers.remove("grpc-encoding")
+    if details != 1 { out.details.clear(); return }
+    match read_status_proto(out.details) {
+        .None => out.details.clear(),
+        .Some(p) => if p.code != x.code {
+            let shown = if p.code != 0 { "code:${p.code}" } else { "" }
+            if !p.message.is_empty() { shown.push("${if shown.is_empty() { "" } else { " " }}message:${quote(p.message)}") }
+            shown.push(p.details)
+            x.text = "grpc-status-details-bin mismatch: grpc-status=${grpc_code_name(x.code)}, grpc-message=${quote(x.text)}, grpc-status-details-bin=${shown.trim()}"
+            x.code = GRPC_INTERNAL
+            out.details.clear()
+        },
+    }
+}
+
+priv struct StatusProto { code: u32, message: str, details: str }
+
+/// The code and message of a serialized `google.rpc.Status`, or `.None` when it is not one.
+priv fn read_status_proto(b: [u8]) -> Option<StatusProto> {
+    let at: u64 = 0
+    let code: u64 = 0
+    let message = ""
+    let details: str = ""
+    while at < b.len() {
+        let .Some(key) = proto_varint(b, mut at) else { return .None }
+        if key >> 3 == 0 { return .None }
+        match key & 7 {
+            0 => {
+                let .Some(v) = proto_varint(b, mut at) else { return .None }
+                if key >> 3 == 1 { code = v & 0xffff_ffff }
+            },
+            1 => { if b.len() - at < 8 { return .None }; at += 8 },
+            2 => {
+                let .Some(n) = proto_varint(b, mut at) else { return .None }
+                if n > b.len() - at { return .None }
+                if key >> 3 == 2 { message = std.text.from_utf8(b[at..at + n].to_vec()) catch { _ => return .None } }
+                if key >> 3 == 3 { details.push(" details:{${any_text(b[at..at + n])}}") }
+                at += n
+            },
+            5 => { if b.len() - at < 4 { return .None }; at += 4 },
+            _ => return .None,
+        }
+    }
+    .Some(StatusProto { code: code.to_u32(), message, details })
+}
+
+/// A `google.protobuf.Any` in protobuf's text form.
+priv fn any_text(b: [u8]) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    while at < b.len() {
+        let .Some(key) = proto_varint(b, mut at) else { return out }
+        if key & 7 != 2 { return out }
+        let .Some(n) = proto_varint(b, mut at) else { return out }
+        if n > b.len() - at { return out }
+        if !out.is_empty() { out.push(" ") }
+        out.push(if key >> 3 == 1 { "type_url:" } else { "value:" })
+        out.push(quote(b[at..at + n]))
+        at += n
+    }
+    out
+}
+
+priv fn proto_varint(b: [u8], mut at: u64) -> Option<u64> {
+    let v: u64 = 0
+    let shift: u32 = 0
+    while at < b.len() && shift < 64 {
+        let c = b[at].to_u64()
+        at += 1
+        if shift == 63 && c > 1 { return .None }
+        v = v | ((c & 0x7f) << shift)
+        if c & 0x80 == 0 { return .Some(v) }
+        shift += 7
+    }
+    .None
+}
+
+/// `codes.Code.String`.
+priv fn grpc_code_name(code: u32) -> str {
+    match code {
+        0 => "OK", 1 => "Canceled", 2 => "Unknown", 3 => "InvalidArgument", 4 => "DeadlineExceeded", 5 => "NotFound",
+        6 => "AlreadyExists", 7 => "PermissionDenied", 8 => "ResourceExhausted", 9 => "FailedPrecondition", 10 => "Aborted",
+        11 => "OutOfRange", 12 => "Unimplemented", 13 => "Internal", 14 => "Unavailable", 15 => "DataLoss", 16 => "Unauthenticated",
+        _ => "Code($code)",
+    }
+}
+
+priv enum Took { Got { to: u64 }, End, Refused }
+
+/// `recvMsg` on the bytes from `at`. A compressed message lands in `plain`. `.Refused` has set `out`.
+priv fn take_message(c: GrpcCore, x: Answer, b: [u8], at: u64, coding: str, mut plain: Vec<u8>, mut out: CallResult) -> Took {
+    let have = b.len() - at
+    let len: u64 = if have >= 5 { std.bytes.load_u32_be(b, at + 1).to_u64() } else { 0 }
+    if len > c.max_recv { result_set(mut out, GRPC_EXHAUSTED, "grpc: received message larger than max ($len vs. ${c.max_recv})"); return .Refused }
+    if have < 5 + len {
+        if have == 0 || x.failed { return .End }
+        result_set(mut out, GRPC_INTERNAL, "unexpected EOF")
+        return .Refused
+    }
+    let to = at + 5 + len
+    let flag = b[at]
+    if flag > 1 { result_set(mut out, GRPC_INTERNAL, "grpc: received unexpected payload format $flag"); return .Refused }
+    if flag == 0 { return .Got { to } }
+    if coding.is_empty() || coding == "identity" { result_set(mut out, GRPC_INTERNAL, "grpc: compressed flag set with identity or empty encoding"); return .Refused }
+    let .Some(k) = grpc_coding(coding) else {
+        result_set(mut out, GRPC_INTERNAL, "grpc: Decompressor is not installed for grpc-encoding ${quote(coding)}")
+        return .Refused
+    }
+    let s = scratch_take(c.scratch)
+    let r = decode_body(k, b[at + 5..to], c.max_recv, mut s, mut plain)
+    scratch_give(c.scratch, move s)
+    match r {
+        .Ok => return .Got { to },
+        .TooLarge => result_set(mut out, GRPC_EXHAUSTED, "grpc: received message after decompression larger than max ${c.max_recv}"),
+        .Open { text } => result_set(mut out, GRPC_INTERNAL, "grpc: failed to decompress the message: $text"),
+        .Read { text } => result_set(mut out, GRPC_INTERNAL, "grpc: failed to read decompressed data: $text"),
+    }
+    .Refused
+}
+
+/// Puts the messages and the stream's end together the way two calls of `RecvMsg` see them.
+priv fn grpc_answer(c: GrpcCore, x: Answer, mut body: std.bytes.Bytes, mut out: CallResult) {
+    let coding: str = (out.headers.get("grpc-encoding") ?? "").to_owned()
+    out.headers.remove("grpc-encoding")
+    let plain = std.bytes.Bytes.into_vec(std.mem.replace(mut out.body, std.bytes.Bytes.new()))
+    let to: u64 = 0
+    match take_message(c, x, body.view_of(), 0, coding, mut plain, mut out) {
+        .Refused => return,
+        .End => {
+            if x.code == 0 && !x.failed { result_set(mut out, GRPC_INTERNAL, "cardinality violation: received no response message from non-server-streaming RPC") } else { result_set(mut out, x.code, x.text) }
+            return
+        },
+        .Got { to: end } => to = end,
+    }
+    if body.len() > to {
+        let more: Vec<u8> = []
+        match take_message(c, x, body.view_of(), to, coding, mut more, mut out) {
+            .Refused => return,
+            .Got { .. } => {
+                // The call ends without the hooks that hand the metadata over.
+                out.headers.clear()
+                out.trailers.clear()
+                result_set(mut out, GRPC_INTERNAL, "cardinality violation: expected <EOF> for non server-streaming RPCs, but received another message")
+                return
+            },
+            .End => {},
+        }
+    }
+    if x.code == 0 {
+        if body.byte(0) == 1 { out.body = std.bytes.Bytes.from_vec(move plain) } else {
+            body.truncate(to)
+            body.consume(5)
+            std.mem.swap(mut out.body, mut body)
+        }
+    }
+    result_set(mut out, x.code, x.text)
+}

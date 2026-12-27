@@ -1,0 +1,67 @@
+/// The Export*ServiceResponse messages with their partial success.
+namespace otlp
+
+/// What a server reports about a request it accepted: how many spans, data points, log records or
+/// profiles it rejected and why. `message` holds the bytes that arrived, which need not be UTF-8.
+pub struct Response {
+    rejected: i64
+    message: Vec<u8>
+}
+
+/// The response for a request that was accepted in full.
+pub fn Response.accepted() -> Response { Response { rejected: 0, message: [] } }
+
+priv fn response_msg(sig: Signal) -> u32 {
+    match sig {
+        Signal.Traces => M_EXPORT_TRACE_SERVICE_RESPONSE,
+        Signal.Metrics => M_EXPORT_METRICS_SERVICE_RESPONSE,
+        Signal.Logs => M_EXPORT_LOGS_SERVICE_RESPONSE,
+        Signal.Profiles => M_EXPORT_PROFILES_SERVICE_RESPONSE,
+    }
+}
+
+/// The protobuf form, as pdata's ExportResponse.MarshalProto writes it.
+pub fn encode_response(r: Response) -> Vec<u8> {
+    let p = std.bytes.Bytes.new()
+    if r.message.len() > 0 { push_bytes_field(mut p, 2, r.message) }
+    push_int_field(mut p, 1, r.rejected)
+    let out = std.bytes.Bytes.new()
+    push_bytes_field(mut out, 1, p.view_of())
+    out.into_vec()
+}
+
+/// The JSON form, as pdata's ExportResponse.MarshalJSON writes it.
+pub fn response_to_json(sig: Signal, r: Response) -> Vec<u8> {
+    let v = encode_response(r)
+    let out = std.bytes.Bytes.with_capacity(v.len() + 64)
+    write_json(mut out, v, response_msg(sig), 0, v.len())
+    out.into_vec()
+}
+
+/// Parses the protobuf form with the errors of pdata's ExportResponse.UnmarshalProto.
+pub fn decode_response(sig: Signal, data: [u8]) -> Response fails { Error } {
+    let msg = response_msg(sig)
+    let w = Walker.new()
+    if !Walker.walk(mut w, data, msg, 0, data.len(), 0, false) { fail Walker.error(w) }
+    let r = Rewriter.new(data.len() + 16, false, false)
+    Rewriter.message(mut r, data, msg, 0, data.len())
+    response_of(r.out.view_of(), msg)
+}
+
+/// Parses the JSON form with the errors of pdata's ExportResponse.UnmarshalJSON.
+pub fn response_from_json(sig: Signal, data: [u8]) -> Response fails { Error } {
+    let msg = response_msg(sig)
+    response_of(decode_json(data, msg)?, msg)
+}
+
+priv fn response_of(data: [u8], msg: u32) -> Response {
+    let r = Response.accepted()
+    let p = sub(data, msg, 1, 0, data.len())
+    if p.e == 0 { return r }
+    let part = t_child(p.e)
+    let rejected = sub(data, part, 1, p.at, p.next)
+    if rejected.e != 0 { r.rejected = var_at(data, rejected.at).to_i64() }
+    let message = sub(data, part, 2, p.at, p.next)
+    if message.e != 0 { r.message = data[message.at..message.next].to_vec() }
+    r
+}

@@ -1,0 +1,712 @@
+/// Constructor: a node graph to a [[yamlv4.Value]], with merge keys, duplicate checks and alias
+/// limits. It runs on explicit stacks, since aliases can nest far deeper than any call stack.
+namespace yamlv4
+
+/// What a node is built into: any value, or a `map[string]any` key.
+@derive(Copy, Eq)
+priv enum Target { Any, Text }
+
+/// A run of node ids in `Doc.children` or in `Builder.lists`.
+@derive(Copy)
+priv struct List {
+    own: bool = false
+    at: u64 = 0
+    len: u64 = 0
+}
+
+@derive(Copy)
+priv enum Step {
+    /// Leaves a merge copy.
+    LeaveCopy
+    /// Leaves the alias whose original node is given.
+    LeaveAlias(u32)
+    /// Has yet to start its items.
+    Items
+    /// Waits for the item before `i`.
+    Item
+    /// Waits for the effective content of a mapping.
+    Content
+    /// Waits for the key, then the value, at `i`.
+    MapKey
+    MapValue
+    /// Leaves an alias met while flattening merges.
+    MergeAlias(u32)
+    /// Has yet to start its merge sources.
+    Sources
+    /// Waits for the content of the merge source before `i`.
+    Source
+    /// Waits for the trial build of a collection key.
+    MergeProbe
+    /// Waits for the key that decides whether entry `i` of source `group` stays.
+    MergeKey
+}
+
+@derive(Copy)
+priv struct Frame {
+    step: Step
+    node: u32
+    target: Target = Target.Any
+    // The key type of the mapping being built or flattened.
+    keys: Target = Target.Any
+    i: u64 = 0
+    list: List = List {}
+    // Stack heights to restore.
+    base: u64 = 0
+    lists: u64 = 0
+    nodes: u64 = 0
+    // Merging: the sources' slots in `sources`, and the one being read.
+    first_source: u64 = 0
+    group: u64 = 0
+    out: u64 = 0
+}
+
+priv struct Builder {
+    doc: Doc
+    frames: Vec<Frame> = []
+    lists: Vec<u32> = []
+    sources: Vec<List> = []
+    items: Vec<Value> = []
+    maps: Vec<Mapping> = []
+    // Per merge: each key and the group that owns it.
+    owners: Vec<Mapping> = []
+    // The result of the last finished build.
+    good: bool = false
+    value: Value = Value.Null
+    // The result of the last finished flattening.
+    has_content: bool = false
+    content: List = List {}
+    errors: Vec<str> = []
+    errors_size: u64 = 0
+    constructs: i64 = 0
+    aliased: i64 = 0
+    alias_depth: i64 = 0
+}
+
+/// Past this much text, further construct errors are dropped.
+priv const MAX_ERROR_TEXT: u64 = 1 << 28
+
+priv fn build(move doc: Doc) -> Value fails { Fault, LoadError } {
+    let root = doc.root
+    let b = Builder { doc: move doc }
+    // The document node itself counts as one construction.
+    b.count(0)?
+    if root != NO_NODE {
+        b.begin(root, .Any)?
+        while !b.frames.is_empty() { b.resume()? }
+    }
+    if !b.errors.is_empty() {
+        let msg: str = "yaml: construct errors: "
+        for i in 0..b.errors.len() {
+            if i > 0 { msg.push("; ") }
+            msg.push(b.errors[i])
+        }
+        fail LoadError { msg }
+    }
+    std.mem.replace(mut b.value, .Null)
+}
+
+priv fn Builder.node(b: Builder, id: u32) -> Node { b.doc.nodes[id.to_u64()] }
+
+priv fn Builder.text(b: Builder, s: Span) -> [u8] from { b } { b.doc.text.view_of()[s.at..s.at + s.len] }
+
+priv fn Builder.at(b: Builder, l: List, i: u64) -> u32 {
+    if l.own { b.lists[l.at + i] } else { b.doc.children[l.at + i] }
+}
+
+priv fn Builder.children_of(b: Builder, n: Node) -> List { List { at: n.first.to_u64(), len: n.count.to_u64() } }
+
+priv fn Builder.finish(mut b: Builder, good: bool, move value: Value) {
+    b.good = good
+    b.value = move value
+}
+
+priv fn Builder.report(mut b: Builder, line: i64, msg: str) {
+    if b.errors_size > MAX_ERROR_TEXT { return }
+    let text: str = "line $line: $msg"
+    b.errors_size += text.len()
+    b.errors.push(move text)
+}
+
+/// The node's tag once defaults are filled in.
+priv fn Builder.short_tag(b: Builder, id: u32) -> Tag {
+    let n = b.node(id)
+    if n.kind is .Alias { n = b.node(n.target) }
+    match n.tag {
+        .None | .Bang => match n.kind {
+            .Mapping => .Map
+            .Sequence => .Seq
+            .Scalar | .Alias => .Str
+        }
+        _ => n.tag
+    }
+}
+
+/// Counts one construction and refuses documents that are mostly alias expansion.
+priv fn Builder.count(mut b: Builder, line: i64) fails { Fault } {
+    b.constructs += 1
+    if b.alias_depth > 0 { b.aliased += 1 }
+    if b.aliased <= 100 || b.constructs <= 1000 { return }
+    let low: i64 = 400_000
+    let high: i64 = 4_000_000
+    let allowed = if b.constructs <= low {
+        0.99
+    } else if b.constructs >= high {
+        0.10
+    } else {
+        0.99 - 0.89 * ((b.constructs - low).to_f64() / (high - low).to_f64())
+    }
+    if b.aliased.to_f64() / b.constructs.to_f64() > allowed {
+        fail Fault { line, msg: "document contains excessive aliasing" }
+    }
+}
+
+/// Starts building `id`. A scalar finishes at once; anything else leaves frames, and the top one
+/// is always ready to resume.
+priv fn Builder.begin(mut b: Builder, id: u32, target: Target) fails { Fault } {
+    let at = id
+    while true {
+        let n = b.node(at)
+        if n.origin != NO_NODE {
+            b.alias_depth += 1
+            b.frames.push(Frame { step: .LeaveCopy, node: at })
+        }
+        b.count(n.line)?
+        match n.kind {
+            .Scalar => return b.scalar(n, target)?
+            .Alias => {
+                let original = if n.origin == NO_NODE { at } else { n.origin }
+                if b.node(original).active {
+                    let name = ascii_text(b.text(n.value))
+                    fail Fault { line: n.line, msg: "anchor '$name' value contains itself" }
+                }
+                b.doc.nodes[original.to_u64()].active = true
+                b.alias_depth += 1
+                b.frames.push(Frame { step: .LeaveAlias(original), node: at })
+                at = n.target
+            }
+            .Sequence => {
+                if target is .Text {
+                    b.tag_error(n)
+                    b.finish(false, .Null)
+                    return
+                }
+                b.frames.push(Frame { step: .Items, node: at, list: b.children_of(n), base: b.items.len() })
+                return
+            }
+            .Mapping => {
+                let keys: Target = if (target is .Any) && b.is_string_map(n) { .Text } else { .Any }
+                b.frames.push(Frame {
+                    step: .Content
+                    node: at
+                    target
+                    keys
+                    lists: b.lists.len()
+                    nodes: b.doc.nodes.len()
+                })
+                return b.flatten(at, keys)?
+            }
+        }
+    }
+}
+
+/// Hands a finished result to the frame that waits for it.
+priv fn Builder.resume(mut b: Builder) fails { Fault } {
+    let top = b.frames.len() - 1
+    let f = b.frames[top]
+    match f.step {
+        .LeaveCopy => {
+            b.alias_depth -= 1
+            b.frames.truncate(top)
+        }
+        .LeaveAlias(original) => {
+            b.alias_depth -= 1
+            b.doc.nodes[original.to_u64()].active = false
+            b.frames.truncate(top)
+        }
+        .Items => b.next_item()?
+        .Item => {
+            b.take_item()
+            b.next_item()?
+        }
+        .Content => b.open_map()?
+        .MapKey => b.take_key()?
+        .MapValue => {
+            b.take_value()
+            b.next_entry()?
+        }
+        .MergeAlias(original) => b.copy_content(original)?
+        .Sources => b.next_source()?
+        .Source => {
+            if b.has_content { b.sources.push(b.content) }
+            b.next_source()?
+        }
+        .MergeProbe => {
+            let n = b.node(f.node)
+            if b.good { b.refuse_unhashable(n.line)? }
+            b.frames.truncate(top)
+            b.frames[top - 1].step = .MergeKey
+            b.begin(f.node, .Text)?
+        }
+        .MergeKey => {
+            b.take_merge_key()?
+            b.next_merge_key()?
+        }
+    }
+}
+
+// ---- Scalars
+
+priv fn Builder.scalar(mut b: Builder, n: Node, target: Target) fails { Fault } {
+    if (n.tag is .Str) || (n.tag is .Bang | .None | .Other) {
+        // Unknown tags leave the text as it is.
+        return b.finish(true, .Str(ascii_text(b.text(n.value))))
+    }
+    if n.tag is .Binary {
+        let .Some(data) = decode_base64(b.text(n.value)) else {
+            fail Fault { line: n.line, msg: "!!binary value contains invalid base64 data" }
+        }
+        return b.finish(true, string_value(move data))
+    }
+    if n.tag is .Merge {
+        // A merge tag is a directive, not a value, but any string key can hold its text.
+        if target is .Text { b.finish(true, .Str(ascii_text(b.text(n.value)))) } else { b.finish(false, .Null) }
+        return
+    }
+    if n.tag is .Seq | .Map { return b.finish(true, .Str(ascii_text(b.text(n.value)))) }
+
+    let meaning = plain_meaning(b.text(n.value), n.tag is .Timestamp)
+    if meaning_tag(meaning) != n.tag {
+        meaning = match meaning {
+            .Int(i) if n.tag is .Float => .Float(i.to_f64())
+            .Uint(u) if n.tag is .Float => .Float(u.to_f64())
+            _ => {
+                let text = ascii_text(b.text(n.value))
+                let is_a = tag_name(meaning_tag(meaning))
+                let wanted = tag_name(n.tag)
+                fail Fault { msg: "cannot construct $is_a `$text` as a $wanted" }
+            }
+        }
+    }
+    match meaning {
+        .Null => return b.finish(target is .Any, .Null)
+        _ => ()
+    }
+    if target is .Text { return b.finish(true, .Str(ascii_text(b.text(n.value)))) }
+    let value: Value = match meaning {
+        .Null | .Str | .Merge => .Null
+        .Bool(x) => .Bool(x)
+        .Int(x) => .Int(x)
+        .Uint(x) => .Uint64(x)
+        .Float(x) => .Float(x)
+        .Time(t) => .Time(t)
+    }
+    b.finish(true, move value)
+}
+
+/// A Go string: text when the bytes are UTF-8.
+priv fn string_value(move data: Vec<u8>) -> Value {
+    if std.bytes.is_valid_utf8(data) { .Str(ascii_text(data)) } else { .RawStr(move data) }
+}
+
+/// `base64.StdEncoding.DecodeString`: padded, line breaks ignored, stray trailing bits allowed.
+priv fn decode_base64(s: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(s.len() / 4 * 3)
+    let acc: u32 = 0
+    let have: u64 = 0
+    let pad: u64 = 0
+    for c in s {
+        if c == '\n' || c == '\r' { continue }
+        if c == '=' {
+            if have + pad < 2 || have + pad >= 4 { return .None }
+            pad += 1
+            if have + pad == 4 {
+                acc = acc << (6 * pad.to_u32())
+                out.push((acc >> 16).to_u8())
+                if have == 3 { out.push((acc >> 8).to_u8()) }
+                have = 4
+                pad = 4
+            }
+            continue
+        }
+        if pad > 0 { return .None }
+        let d: u32 = if c >= 'A' && c <= 'Z' {
+            (c - 'A').to_u32()
+        } else if c >= 'a' && c <= 'z' {
+            (c - 'a').to_u32() + 26
+        } else if c >= '0' && c <= '9' {
+            (c - '0').to_u32() + 52
+        } else if c == '+' {
+            62
+        } else if c == '/' {
+            63
+        } else {
+            return .None
+        }
+        acc = (acc << 6) | d
+        have += 1
+        if have == 4 {
+            out.push((acc >> 16).to_u8())
+            out.push((acc >> 8).to_u8())
+            out.push(acc.to_u8())
+            acc = 0
+            have = 0
+        }
+    }
+    if pad == 4 || have == 0 && pad == 0 { .Some(move out) } else { .None }
+}
+
+priv fn Builder.tag_error(mut b: Builder, n: Node) {
+    let tag = tag_name(n.tag)
+    let shown: str = if n.tag is .Seq | .Map { "" } else { " ``" }
+    b.report(n.line, "cannot construct $tag$shown into string")
+}
+
+// ---- Sequences
+
+priv fn Builder.take_item(mut b: Builder) {
+    if b.good { b.items.push(std.mem.replace(mut b.value, .Null)) }
+}
+
+/// Builds the items left in the sequence on top, until one has to wait.
+priv fn Builder.next_item(mut b: Builder) fails { Fault } {
+    let top = b.frames.len() - 1
+    let f = b.frames[top]
+    let i = f.i
+    while i < f.list.len {
+        let id = b.at(f.list, i)
+        i += 1
+        b.frames[top].i = i
+        b.frames[top].step = .Item
+        b.begin(id, .Any)?
+        if b.frames.len() > top + 1 { return }
+        b.take_item()
+    }
+    b.frames.truncate(top)
+    let list: Vec<Value> = Vec.with_capacity(b.items.len() - f.base)
+    while b.items.len() > f.base { list.push(b.items.try_pop() ?? Value.Null) }
+    list.reverse()
+    b.finish(true, .List(move list))
+}
+
+// ---- Mappings
+
+/// Whether every key is a string or a merge directive, which makes the map a `map[string]any`.
+priv fn Builder.is_string_map(b: Builder, n: Node) -> bool {
+    let l = b.children_of(n)
+    let i: u64 = 0
+    while i < l.len {
+        if !(b.short_tag(b.at(l, i)) is .Str | .Merge) { return false }
+        i += 2
+    }
+    true
+}
+
+/// Turns the finished content of the mapping on top into an open map.
+priv fn Builder.open_map(mut b: Builder) fails { Fault } {
+    let top = b.frames.len() - 1
+    let f = b.frames[top]
+    if !b.has_content || (f.target is .Text) {
+        if b.has_content { b.tag_error(b.node(f.node)) }
+        b.close_map(top, f)
+        b.finish(false, .Null)
+        return
+    }
+    b.maps.push(if f.keys is .Text { Mapping.new() } else { Mapping.new_general() })
+    b.frames[top].list = b.content
+    b.next_entry()?
+}
+
+/// Drops the frame of a mapping and everything its merges allocated.
+priv fn Builder.close_map(mut b: Builder, top: u64, f: Frame) {
+    b.frames.truncate(top)
+    b.lists.truncate(f.lists)
+    b.doc.nodes.truncate(f.nodes)
+}
+
+priv fn Builder.next_entry(mut b: Builder) fails { Fault } {
+    let top = b.frames.len() - 1
+    while true {
+        let f = b.frames[top]
+        if f.i >= f.list.len {
+            b.close_map(top, f)
+            let map = b.maps.try_pop() ?? Mapping.new()
+            return b.finish(true, .Map(move map))
+        }
+        b.frames[top].step = .MapKey
+        b.begin(b.at(f.list, f.i), f.keys)?
+        if b.frames.len() > top + 1 { return }
+        if b.take_key_or_wait(top)? { return }
+    }
+}
+
+/// Continues with the key just built; `true` when its value has to wait.
+priv fn Builder.take_key_or_wait(mut b: Builder, top: u64) -> bool fails { Fault } {
+    let f = b.frames[top]
+    if !b.good {
+        b.frames[top].i = f.i + 2
+        return false
+    }
+    b.refuse_unhashable(b.node(b.at(f.list, f.i)).line)?
+    b.items.push(std.mem.replace(mut b.value, .Null))
+    b.frames[top].step = .MapValue
+    b.begin(b.at(f.list, f.i + 1), .Any)?
+    if b.frames.len() > top + 1 { return true }
+    b.take_value()
+    false
+}
+
+priv fn Builder.take_key(mut b: Builder) fails { Fault } {
+    let top = b.frames.len() - 1
+    if b.take_key_or_wait(top)? { return }
+    b.next_entry()?
+}
+
+priv fn Builder.take_value(mut b: Builder) {
+    let top = b.frames.len() - 1
+    let f = b.frames[top]
+    b.frames[top].i = f.i + 2
+    let key = b.items.try_pop() ?? Value.Null
+    let last = b.maps.len() - 1
+    if b.good {
+        let value = std.mem.replace(mut b.value, .Null)
+        b.maps[last].insert_key(move key, move value)
+    } else if (b.short_tag(b.at(f.list, f.i + 1)) is .Null) && b.maps[last].find_key(key).is_none() {
+        // The load fails anyway, but the message about an unhashable key shows this entry.
+        b.maps[last].insert_key(move key, .Null)
+    }
+}
+
+priv fn Builder.refuse_unhashable(b: Builder, line: i64) fails { Fault } {
+    if b.value is .List(_) | .Map(_) {
+        let shown = go_syntax(b.value)
+        fail Fault { line, msg: "cannot use '$shown' as a map key; try decoding into yaml.Node" }
+    }
+}
+
+// ---- Merge keys
+
+priv fn is_merge(n: Node) -> bool { (n.kind is .Scalar) && (n.tag is .Merge) }
+
+priv fn Builder.finish_content(mut b: Builder, has: bool, content: List) {
+    b.has_content = has
+    b.content = content
+}
+
+/// Starts working out a mapping's entries with its merge directives applied. Like `begin`, it
+/// either finishes at once or leaves a frame that is ready to resume.
+priv fn Builder.flatten(mut b: Builder, id: u32, keys: Target) fails { Fault } {
+    let at = id
+    while b.node(at).kind is .Alias {
+        let n = b.node(at)
+        if !(b.node(n.target).kind is .Mapping) { return b.want_map(n)? }
+        let original = if n.origin == NO_NODE { at } else { n.origin }
+        if b.node(original).active { fail Fault { line: n.line, msg: "merge-key: cyclic merge alias" } }
+        b.doc.nodes[original.to_u64()].active = true
+        b.alias_depth += 1
+        b.count(n.line)?
+        b.frames.push(Frame { step: .MergeAlias(original), node: at })
+        at = n.target
+    }
+    let n = b.node(at)
+    if !(n.kind is .Mapping) { return b.want_map(n)? }
+    if !b.check_duplicates(n) { return b.finish_content(false, List {}) }
+
+    let l = b.children_of(n)
+    let directive = NO_NODE
+    let i: u64 = 0
+    while i < l.len {
+        if is_merge(b.node(b.at(l, i))) { directive = b.at(l, i + 1) }
+        i += 2
+    }
+    if directive == NO_NODE { return b.finish_content(true, l) }
+
+    let own = List { own: true, at: b.lists.len() }
+    i = 0
+    while i < l.len {
+        if !is_merge(b.node(b.at(l, i))) {
+            b.lists.push(b.at(l, i))
+            b.lists.push(b.at(l, i + 1))
+        }
+        i += 2
+    }
+    own.len = b.lists.len() - own.at
+    let candidates = b.lists.len()
+    let d = b.node(directive)
+    if d.kind is .Sequence {
+        let items = b.children_of(d)
+        for k in 0..items.len { b.lists.push(b.at(items, k)) }
+    } else {
+        b.lists.push(directive)
+    }
+    b.frames.push(Frame {
+        step: .Sources
+        node: at
+        keys
+        list: List { own: true, at: candidates, len: b.lists.len() - candidates }
+        base: own.at
+        first_source: b.sources.len()
+    })
+    b.sources.push(own)
+}
+
+priv fn Builder.want_map(b: Builder, n: Node) fails { Fault } {
+    fail Fault { line: n.line, msg: "map merge requires map or sequence of maps as the value" }
+}
+
+/// Reports keys written twice; `false` when there are any.
+priv fn Builder.check_duplicates(mut b: Builder, n: Node) -> bool {
+    let l = b.children_of(n)
+    let count = l.len / 2
+    let before = b.errors.len()
+    if count <= 24 {
+        for i in 0..count {
+            for j in i + 1..count { b.report_if_same(b.at(l, i * 2), b.at(l, j * 2)) }
+        }
+        return b.errors.len() == before
+    }
+    // Chains equal keys through a hash table, so distinct keys cost one probe each.
+    let slots: u64 = 64
+    while slots < count * 2 { slots *= 2 }
+    let heads: Vec<u32> = Vec.filled(slots, NO_NODE)
+    let next: Vec<u32> = Vec.filled(count, NO_NODE)
+    let any = false
+    let i = count
+    while i > 0 {
+        i -= 1
+        let k = b.node(b.at(l, i * 2))
+        let slot = std.hash.xxh64(b.text(k.value), 0) & (slots - 1)
+        while heads[slot] != NO_NODE && !b.same_key(k, b.node(b.at(l, heads[slot].to_u64() * 2))) {
+            slot = (slot + 1) & (slots - 1)
+        }
+        next[i] = heads[slot]
+        any = any || next[i] != NO_NODE
+        heads[slot] = i.to_u32()
+    }
+    if !any { return true }
+    for i in 0..count {
+        let j = next[i]
+        while j != NO_NODE {
+            b.report_if_same(b.at(l, i * 2), b.at(l, j.to_u64() * 2))
+            j = next[j.to_u64()]
+        }
+        if b.errors_size > MAX_ERROR_TEXT { break }
+    }
+    false
+}
+
+priv fn Builder.same_key(b: Builder, x: Node, y: Node) -> bool {
+    x.kind == y.kind && std.bytes.eq(b.text(x.value), b.text(y.value))
+}
+
+priv fn Builder.report_if_same(mut b: Builder, first: u32, second: u32) {
+    let x = b.node(first)
+    let y = b.node(second)
+    if !b.same_key(x, y) { return }
+    let key = go_quote(b.text(y.value))
+    b.report(y.line, "mapping key $key already defined at line ${x.line}")
+}
+
+/// Reads merge sources until one has to wait, then starts choosing entries.
+priv fn Builder.next_source(mut b: Builder) fails { Fault } {
+    let top = b.frames.len() - 1
+    let f = b.frames[top]
+    let i = f.i
+    while i < f.list.len {
+        let id = b.at(f.list, i)
+        i += 1
+        b.frames[top].i = i
+        b.frames[top].step = .Source
+        b.flatten(id, f.keys)?
+        if b.frames.len() > top + 1 { return }
+        if b.has_content { b.sources.push(b.content) }
+    }
+    b.owners.push(Mapping.new_general())
+    b.frames[top].i = 0
+    b.frames[top].group = 0
+    b.frames[top].out = b.lists.len()
+    b.next_merge_key()?
+}
+
+/// Builds the next key of the merge on top, or ends the merge.
+priv fn Builder.next_merge_key(mut b: Builder) fails { Fault } {
+    let top = b.frames.len() - 1
+    while true {
+        let f = b.frames[top]
+        let source = f.first_source + f.group
+        if source == b.sources.len() {
+            // The chosen entries move down over the lists they were chosen from.
+            let len = b.lists.len() - f.out
+            b.lists.copy_within(f.base, f.out, len)
+            b.lists.truncate(f.base + len)
+            b.sources.truncate(f.first_source)
+            let _ = b.owners.try_pop()
+            b.frames.truncate(top)
+            return b.finish_content(true, List { own: true, at: f.base, len })
+        }
+        let l = b.sources[source]
+        if f.i >= l.len {
+            b.frames[top].group = f.group + 1
+            b.frames[top].i = 0
+            continue
+        }
+        let id = b.at(l, f.i)
+        if (f.keys is .Text) && !(b.node(id).kind is .Scalar) {
+            // A collection cannot be a string key, but its own errors still count.
+            b.frames[top].step = .MergeKey
+            b.frames.push(Frame { step: .MergeProbe, node: id })
+            return b.begin(id, .Any)?
+        }
+        b.frames[top].step = .MergeKey
+        b.begin(id, f.keys)?
+        if b.frames.len() > top + 1 { return }
+        b.take_merge_key()?
+    }
+}
+
+/// Keeps the entry whose key was just built unless an earlier group has that key.
+priv fn Builder.take_merge_key(mut b: Builder) fails { Fault } {
+    let top = b.frames.len() - 1
+    let f = b.frames[top]
+    let l = b.sources[f.first_source + f.group]
+    let at = f.i
+    b.frames[top].i = at + 2
+    if !b.good { return }
+    let id = b.at(l, at)
+    b.refuse_unhashable(b.node(id).line)?
+    let key = std.mem.replace(mut b.value, .Null)
+    let last = b.owners.len() - 1
+    let group = f.group.to_i64()
+    let keep = match b.owners[last].find_key(key) {
+        .Some(i) => {
+            let owner = b.owners[last].value_at(i)
+            if owner is .Int(g) { g == group } else { false }
+        }
+        .None => true
+    }
+    if !keep { return }
+    b.owners[last].insert_key(move key, .Int(group))
+    let value = b.at(l, at + 1)
+    b.lists.push(id)
+    b.lists.push(value)
+}
+
+/// Copies the content an alias contributed, so that building it later still counts as aliased.
+priv fn Builder.copy_content(mut b: Builder, original: u32) fails { Fault } {
+    if b.has_content {
+        let from = b.content
+        for i in 0..from.len { b.count(b.node(b.at(from, i)).line)? }
+        let at = b.lists.len()
+        for i in 0..from.len {
+            let id = b.at(from, i)
+            let copy = b.node(id)
+            if copy.origin == NO_NODE { copy.origin = id }
+            copy.active = false
+            b.lists.push(b.doc.nodes.len().to_u32())
+            b.doc.nodes.push(copy)
+        }
+        b.content = List { own: true, at, len: from.len }
+    }
+    b.alias_depth -= 1
+    b.doc.nodes[original.to_u64()].active = false
+    b.frames.truncate(b.frames.len() - 1)
+}

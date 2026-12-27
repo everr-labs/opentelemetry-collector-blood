@@ -1,0 +1,489 @@
+/// The HTTP/2 side of the server: one connection's streams, flow control, keepalive and shutdown,
+/// for gRPC (after grpc-go's `http2Server`) and for plain HTTP (after `net/http`).
+namespace wire
+
+priv const STREAM_WINDOW: i64 = 1_048_576
+priv const CONN_WINDOW: i64 = 16_777_216
+/// Output waiting for the socket above this stops the connection's input.
+priv const TX_HIGH: u64 = 1_048_576
+priv const JOBS_HIGH: u64 = 8192
+
+priv struct St {
+    id: u32, used: bool,
+    /// The peer has not ended its side.
+    open: bool,
+    /// On a worker thread; the answer comes back later.
+    busy: bool,
+    head: Head, encoding: str, subtype: str, known: bool,
+    body: Vec<u8>, seen: i64,
+    recv_window: i64, unacked: i64, send_window: i64,
+    deadline: u64, read_deadline: u64, has_timeout: bool, cancel: u32,
+    out: std.bytes.Bytes, out_at: u64, tail: HeaderList, has_tail: bool, waiting: bool,
+    coding: Coding,
+}
+
+priv fn st_new() -> St {
+    St {
+        id: 0, used: false, open: false, busy: false, head: head_new(), encoding: "", subtype: "", known: false,
+        body: [], seen: 0, recv_window: 0, unacked: 0, send_window: 0,
+        deadline: NEVER, read_deadline: NEVER, has_timeout: false, cancel: 0,
+        out: std.bytes.Bytes.new(), out_at: 0, tail: HeaderList.new(), has_tail: false, waiting: false, coding: .Identity,
+    }
+}
+
+priv struct H2 {
+    inp: FrameIn, enc: HpackEncoder, ids: IdMap, streams: Vec<St>, free: Vec<u32>,
+    live: u64, jobs: u64, max_id: u32, preface: bool, settled: bool,
+    send_window: i64, peer_window: i64, peer_frame: u64, peer_list: u64, unacked: i64,
+    /// The client has acknowledged our SETTINGS.
+    acked: bool,
+    /// Slots with output that waits for window.
+    waiting: Vec<u32>,
+    /// Nothing that arrives after the goodbye matters.
+    deaf: bool,
+    /// Close once the output is written.
+    close: bool, dead: bool, draining: bool, final_goaway: bool, drain_at: u64, drain_debug: str,
+    last_read: u64, ping_prev: u64, ping_at: u64, ping_left: i64, ping_out: bool,
+    idle_since: u64, age_at: u64, grace_at: u64, stream_at: u64,
+    strikes: u64, strike_reset: bool, last_ping: u64,
+}
+
+priv fn h2_new(core: Core, mut tx: std.bytes.Bytes, now: u64, seed: u64) -> H2 {
+    let p = core.params
+    let h = H2 {
+        inp: frame_in(if core.grpc { 16_777_216 } else { 1_049_088 }, core.grpc), enc: hpack_encoder(), ids: id_map(),
+        streams: [], free: [], live: 0, jobs: 0, max_id: 0, preface: false, settled: false,
+        send_window: 65_535, peer_window: 65_535, peer_frame: FRAME_MAX, peer_list: std.u64.MAX, unacked: 0, acked: false, waiting: [],
+        deaf: false, close: false, dead: false, draining: false, final_goaway: false, drain_at: NEVER, drain_debug: "",
+        last_read: now, ping_prev: now, ping_at: after(now, p.ping_time), ping_left: 0, ping_out: false,
+        idle_since: now, age_at: NEVER, grace_at: NEVER, stream_at: NEVER,
+        strikes: 0, strike_reset: false, last_ping: 0,
+    }
+    if p.max_age > 0 {
+        // Ten percent of jitter either way keeps connections from ending together.
+        let spread = std.num.max<i64>(p.max_age / 5, 1)
+        h.age_at = after(now, p.max_age - p.max_age / 10 + (seed % spread.to_u64()).to_i64())
+    }
+    let n: u64 = if p.max_streams > 0 { 12 } else { 6 }
+    put_head(mut tx, n, F_SETTINGS, 0, 0)
+    if p.max_streams > 0 { put_setting(mut tx, 3, p.max_streams) }
+    put_setting(mut tx, 4, STREAM_WINDOW.to_u32())
+    put_window(mut tx, 0, (CONN_WINDOW - 65_535).to_u64())
+    h
+}
+
+/// When a stream past its deadline is reset. The client's timer runs out at the same instant; the
+/// slack lets it report the deadline itself instead of the reset.
+@inline priv fn reset_at(deadline: u64) -> u64 { deadline.saturating_add(10_000_000) }
+
+priv fn h2_next_deadline(h: H2, core: Core) -> u64 {
+    let at = std.num.min(std.num.min(h.ping_at, h.age_at), std.num.min(h.grace_at, std.num.min(h.stream_at, h.drain_at)))
+    if h.live == 0 && core.params.max_idle > 0 && !h.draining { at = std.num.min(at, after(h.idle_since, core.params.max_idle)) }
+    at
+}
+
+// ---- input ----
+
+/// Consumes whole frames from `rx` and returns how much it took.
+priv fn h2_input(
+    mut h: H2, mut tx: std.bytes.Bytes, rx: [u8], peer: Peer, mut cx: Cx, core: Core, handle: (Request, mut Reply) -> Verdict,
+) -> u64 {
+    let at: u64 = 0
+    h.last_read = cx.now
+    if !h.preface {
+        let want: [u8] = H2_PREFACE
+        let n = std.num.min<u64>(rx.len(), want.len())
+        if !std.bytes.eq(rx[0..n], want[0..n]) { h.dead = true; return rx.len() }
+        if n < want.len() { return 0 }
+        h.preface = true
+        at = want.len()
+    }
+    while !h.dead && !h.close && tx.len() < TX_HIGH && h.jobs < JOBS_HIGH {
+        let frame = next_frame(mut h.inp, rx, mut at)
+        if !h.settled {
+            // The first frame has to be SETTINGS.
+            match frame { .More => break, .Settings { .. } => h.settled = true, _ => { h.dead = true; break } }
+        }
+        match frame {
+            .More => break,
+            .Skip => continue,
+            .Headers { stream, end_stream } => {
+                if core.grpc { grpc_open(mut h, mut tx, stream, end_stream, peer, mut cx, core, handle) } else { web_open(mut h, mut tx, stream, end_stream, peer, mut cx, core, handle) }
+            },
+            .Data { stream, from, to, flow, end_stream } => h2_data(mut h, mut tx, stream, rx[from..to], flow.to_i64(), end_stream, peer, mut cx, core, handle),
+            .Rst { stream, .. } => {
+                if id_find(h.ids, stream) is .Some(slot) { st_close(mut h, slot, mut cx, core) } else if h2_idle_id(h, stream, core) { h2_fail_at(mut h, mut tx, H2_PROTOCOL, stream, core) }
+            },
+            .Settings { from, to } => h2_settings(mut h, mut tx, rx[from..to], core),
+            .SettingsAck => {
+                if h.acked && !core.grpc { h2_fail(mut h, mut tx, H2_PROTOCOL, core); break }
+                h.acked = true
+            },
+            .Ping { from, ack } => h2_ping(mut h, mut tx, rx[from..from + 8], ack, mut cx, core),
+            .Goaway { .. } => {
+                // `net/http` answers with its own; grpc-go carries on.
+                if core.grpc || h.final_goaway { continue }
+                h.draining = true
+                h.drain_debug = ""
+                h2_finish_drain(mut h, mut tx)
+            },
+            .Push { stream } => { if !core.grpc { h2_fail_at(mut h, mut tx, H2_PROTOCOL, stream, core) } },
+            .Window { stream, n } => {
+                if stream == 0 {
+                    h.send_window += n.to_i64()
+                    if h.send_window > 0x7fff_ffff {
+                        if !core.grpc { h2_fail(mut h, mut tx, H2_FLOW, core); break }
+                        h.send_window = 0x7fff_ffff
+                    }
+                } else if id_find(h.ids, stream) is .Some(slot) {
+                    h.streams[slot].send_window += n.to_i64()
+                    if h.streams[slot].send_window > 0x7fff_ffff {
+                        if !core.grpc { put_rst(mut tx, stream, H2_FLOW); st_close(mut h, slot, mut cx, core); continue }
+                        h.streams[slot].send_window = 0x7fff_ffff
+                    }
+                } else {
+                    if h2_idle_id(h, stream, core) { h2_fail_at(mut h, mut tx, H2_PROTOCOL, stream, core) }
+                    continue
+                }
+                h2_pump(mut h, mut tx, mut cx, core)
+            },
+            .StreamError { stream, code } => h2_drop(mut h, mut tx, stream, code, mut cx, core),
+            .Priority { stream, parent } => if !core.grpc && stream == parent { h2_drop(mut h, mut tx, stream, H2_PROTOCOL, mut cx, core) },
+            .ConnError { code } => { h.deaf = true; h2_fail_at(mut h, mut tx, code, h.inp.bad_stream, core); break },
+            .Broken => { h.dead = true; break },
+        }
+    }
+    at
+}
+
+priv fn h2_drop(mut h: H2, mut tx: std.bytes.Bytes, stream: u32, code: u32, mut cx: Cx, core: Core) {
+    put_rst(mut tx, stream, code)
+    if id_find(h.ids, stream) is .Some(slot) { st_close(mut h, slot, mut cx, core) }
+}
+
+/// Input that arrives after the goodbye. Go goes on reading, to no effect but one: a frame that ends
+/// inside a field, and for grpc-go any broken frame, ends the connection at once.
+priv fn h2_overhear(mut h: H2, rx: [u8]) -> u64 {
+    let at: u64 = 0
+    while !h.deaf && !h.dead {
+        match next_frame(mut h.inp, rx, mut at) { .More => return at, .ConnError { .. } => if h.inp.grpc { h.dead = true } else { h.deaf = true }, .Broken => h.dead = true, _ => {} }
+    }
+    rx.len()
+}
+
+/// A connection error. grpc-go just hangs up; `net/http` says why first.
+priv fn h2_fail(mut h: H2, mut tx: std.bytes.Bytes, code: u32, core: Core) {
+    if core.grpc { h.dead = true; return }
+    put_goaway(mut tx, h.max_id, code, "")
+    h.close = true
+}
+
+/// A connection error caused by a frame on `stream`, which `net/http` then counts as seen.
+priv fn h2_fail_at(mut h: H2, mut tx: std.bytes.Bytes, code: u32, stream: u32, core: Core) {
+    if stream > h.max_id { h.max_id = stream }
+    h2_fail(mut h, mut tx, code, core)
+}
+
+/// A stream nobody has opened. Only `net/http` minds frames for those.
+priv fn h2_idle_id(h: H2, stream: u32, core: Core) -> bool { !core.grpc && (stream % 2 == 0 || stream > h.max_id) }
+
+priv fn h2_settings(mut h: H2, mut tx: std.bytes.Bytes, b: [u8], core: Core) {
+    let count = b.len() / 6
+    if !core.grpc {
+        let twice = false
+        if count <= 100 {
+            for i in 0..count { for j in 0..i { if std.bytes.load_u16_be(b, i * 6) == std.bytes.load_u16_be(b, j * 6) { twice = true } } }
+        }
+        if twice || count > 100 { h2_fail(mut h, mut tx, H2_PROTOCOL, core); return }
+    }
+    for i in 0..count {
+        let id = std.bytes.load_u16_be(b, i * 6)
+        let v = std.bytes.load_u32_be(b, i * 6 + 2)
+        if id == 1 { hpack_limit(mut h.enc, v.to_u64()) }
+        if id == 2 && v > 1 && !core.grpc { h2_fail(mut h, mut tx, H2_PROTOCOL, core); return }
+        if id == 4 {
+            if v > 0x7fff_ffff { h2_fail(mut h, mut tx, H2_FLOW, core); return }
+            let delta = v.to_i64() - h.peer_window
+            h.peer_window = v.to_i64()
+            for k in 0..h.streams.len() { if h.streams[k].used { h.streams[k].send_window += delta } }
+        }
+        if id == 5 {
+            if v >= 16_384 && v <= 16_777_215 { h.peer_frame = std.num.min<u64>(v.to_u64(), 65_536) } else if !core.grpc {
+                h2_fail(mut h, mut tx, H2_PROTOCOL, core)
+                return
+            }
+        }
+        if id == 6 { h.peer_list = v.to_u64() }
+    }
+    put_head(mut tx, 0, F_SETTINGS, 1, 0)
+}
+
+priv const DRAIN_PING: [u8; 8] = [1, 6, 1, 8, 0, 3, 3, 9]
+
+priv fn h2_ping(mut h: H2, mut tx: std.bytes.Bytes, data: [u8], ack: bool, mut cx: Cx, core: Core) {
+    if ack {
+        if std.bytes.eq(data, DRAIN_PING) && h.drain_at != NEVER { h2_finish_drain(mut h, mut tx) }
+        return
+    }
+    put_ping(mut tx, data, true)
+    if !core.grpc { return }
+    let last = h.last_ping
+    h.last_ping = cx.now
+    if h.strike_reset {
+        h.strike_reset = false
+        h.strikes = 0
+        return
+    }
+    let p = core.params
+    let gap = if h.live == 0 && !p.permit_without_stream { 7_200_000_000_000 } else { p.min_ping }
+    if last != 0 && after(last, gap) != NEVER && last + gap.to_u64() > cx.now { h.strikes += 1 }
+    if h.strikes > 2 {
+        put_goaway(mut tx, h.max_id, H2_CALM, "too_many_pings")
+        h.close = true
+    }
+}
+
+priv fn h2_data(
+    mut h: H2, mut tx: std.bytes.Bytes, stream: u32, data: [u8], flow: i64, end_stream: bool,
+    peer: Peer, mut cx: Cx, core: Core, handle: (Request, mut Reply) -> Verdict,
+) {
+    h.unacked += flow
+    if h.unacked > CONN_WINDOW { h2_fail(mut h, mut tx, H2_FLOW, core); return }
+    if h.unacked >= CONN_WINDOW / 4 {
+        put_window(mut tx, 0, h.unacked.to_u64())
+        h.unacked = 0
+    }
+    let .Some(slot) = id_find(h.ids, stream) else {
+        if core.grpc { return }
+        if h2_idle_id(h, stream, core) { h2_fail_at(mut h, mut tx, H2_PROTOCOL, stream, core) } else { put_rst(mut tx, stream, H2_STREAM_CLOSED) }
+        return
+    }
+    if !h.streams[slot].open {
+        put_rst(mut tx, stream, H2_STREAM_CLOSED)
+        st_close(mut h, slot, mut cx, core)
+        return
+    }
+    h.streams[slot].recv_window -= flow
+    if h.streams[slot].recv_window < 0 {
+        put_rst(mut tx, stream, H2_FLOW)
+        st_close(mut h, slot, mut cx, core)
+        return
+    }
+    h.streams[slot].unacked += flow
+    if !end_stream && h.streams[slot].unacked >= STREAM_WINDOW / 4 {
+        let n = h.streams[slot].unacked
+        put_window(mut tx, stream, n.to_u64())
+        h.streams[slot].recv_window += n
+        h.streams[slot].unacked = 0
+    }
+    if end_stream { h.streams[slot].open = false }
+    if core.grpc { grpc_data(mut h, mut tx, slot, data, end_stream, peer, mut cx, core, handle) } else { web_data(mut h, mut tx, slot, data, end_stream, peer, mut cx, core, handle) }
+}
+
+// ---- streams ----
+
+priv fn st_reset(mut st: St, id: u32, open: bool, send: i64) {
+    st.id = id
+    st.used = true
+    st.open = open
+    st.busy = false
+    st.known = false
+    st.seen = 0
+    st.recv_window = STREAM_WINDOW
+    st.unacked = 0
+    st.send_window = send
+    st.deadline = NEVER
+    st.read_deadline = NEVER
+    st.has_timeout = false
+    st.cancel = 0
+    st.has_tail = false
+    st.waiting = false
+    st.coding = .Identity
+    st.encoding.clear()
+    st.subtype.clear()
+    st.body.clear()
+    st.out.clear()
+    st.out_at = 0
+    st.tail.clear()
+    head_clear(mut st.head)
+}
+
+priv fn st_open(mut h: H2, id: u32, open: bool) -> u64 {
+    let slot: u64 = h.streams.len()
+    if h.free.try_pop() is .Some(s) { slot = s.to_u64() } else { h.streams.push(st_new()) }
+    st_reset(mut h.streams[slot], id, open, h.peer_window)
+    id_put(mut h.ids, id, slot)
+    h.live += 1
+    slot
+}
+
+/// Forgets a stream. Work for it on a worker thread is told, and its answer will be dropped.
+priv fn st_close(mut h: H2, slot: u64, mut cx: Cx, core: Core) {
+    if !h.streams[slot].used { return }
+    if h.streams[slot].cancel != 0 { cancel_job(core, h.streams[slot].cancel) }
+    id_drop(mut h.ids, h.streams[slot].id)
+    h.streams[slot].used = false
+    // Keep warm buffers, not huge ones.
+    if h.streams[slot].body.cap() > 262_144 { h.streams[slot].body = Vec.new() }
+    if h.streams[slot].out.cap() > 262_144 { h.streams[slot].out = std.bytes.Bytes.new() }
+    h.free.push(slot.to_u32())
+    h.live -= 1
+    if h.live == 0 {
+        h.idle_since = cx.now
+        if h.draining && h.final_goaway { h.close = true }
+    }
+}
+
+/// Ends the response side. A request the client is still sending is cut with NO_ERROR.
+priv fn st_finish(mut h: H2, mut tx: std.bytes.Bytes, slot: u64, mut cx: Cx, core: Core) {
+    if h.streams[slot].open { put_rst(mut tx, h.streams[slot].id, H2_NO_ERROR) }
+    st_close(mut h, slot, mut cx, core)
+}
+
+/// Queues response bytes and, after them, the trailer block in `tail`.
+priv fn st_send(mut h: H2, mut tx: std.bytes.Bytes, slot: u64, prefix: [u8], body: [u8], mut cx: Cx, core: Core) {
+    let total = (prefix.len() + body.len()).to_i64()
+    let id = h.streams[slot].id
+    h.strike_reset = true
+    if total <= std.num.min(h.send_window, h.streams[slot].send_window) && prefix.len() + body.len() <= h.peer_frame {
+        h.send_window -= total
+        let last = !h.streams[slot].has_tail
+        if total > 0 || last {
+            put_head(mut tx, total.to_u64(), F_DATA, if last { 1 } else { 0 }, id)
+            tx.push_bytes(prefix)
+            tx.push_bytes(body)
+        }
+        if !last { st_trailers(mut h, mut tx, slot) }
+        st_finish(mut h, mut tx, slot, mut cx, core)
+        return
+    }
+    h.streams[slot].out.push_bytes(prefix)
+    h.streams[slot].out.push_bytes(body)
+    h.streams[slot].waiting = true
+    h.waiting.push(slot.to_u32())
+    h2_pump(mut h, mut tx, mut cx, core)
+}
+
+priv fn st_trailers(mut h: H2, mut tx: std.bytes.Bytes, slot: u64) {
+    let start = open_headers(mut tx)
+    hpack_begin(mut h.enc, mut tx)
+    for i in 0..h.streams[slot].tail.len() {
+        hpack_put(mut h.enc, mut tx, h.streams[slot].tail.name(i), h.streams[slot].tail.value(i), true)
+    }
+    seal_headers(mut tx, start, h.streams[slot].id, true, h.peer_frame)
+}
+
+/// Writes queued response data as far as the windows and the output limit allow, one frame per
+/// stream in turn.
+priv fn h2_pump(mut h: H2, mut tx: std.bytes.Bytes, mut cx: Cx, core: Core) {
+    let again = true
+    while again && h.waiting.len() > 0 {
+        again = false
+        let keep: u64 = 0
+        for k in 0..h.waiting.len() {
+            let slot = h.waiting[k].to_u64()
+            if !h.streams[slot].used || !h.streams[slot].waiting { continue }
+            let left = h.streams[slot].out.len() - h.streams[slot].out_at
+            let room = std.num.min(h.send_window, h.streams[slot].send_window)
+            let n: u64 = if room <= 0 || tx.len() >= TX_HIGH { 0 } else { std.num.min(std.num.min(left, room.to_u64()), h.peer_frame) }
+            if n == 0 && left > 0 {
+                h.waiting[keep] = slot.to_u32()
+                keep += 1
+                continue
+            }
+            let last = n == left && !h.streams[slot].has_tail
+            h.strike_reset = true
+            put_head(mut tx, n, F_DATA, if last { 1 } else { 0 }, h.streams[slot].id)
+            let from = h.streams[slot].out_at
+            tx.push_bytes(h.streams[slot].out.view_range(from, from + n))
+            h.streams[slot].out_at += n
+            h.streams[slot].send_window -= n.to_i64()
+            h.send_window -= n.to_i64()
+            if n < left {
+                h.waiting[keep] = slot.to_u32()
+                keep += 1
+                again = true
+                continue
+            }
+            h.streams[slot].waiting = false
+            if h.streams[slot].has_tail { st_trailers(mut h, mut tx, slot) }
+            st_finish(mut h, mut tx, slot, mut cx, core)
+        }
+        h.waiting.truncate(keep)
+    }
+}
+
+// ---- time and shutdown ----
+
+/// Starts a graceful end. grpc-go warns with one GOAWAY and sends the real one after a round
+/// trip; `net/http` sends the real one at once.
+priv fn h2_drain(mut h: H2, mut tx: std.bytes.Bytes, debug: str, now: u64, core: Core) {
+    if h.draining { return }
+    h.draining = true
+    if !core.grpc { h2_finish_drain(mut h, mut tx); return }
+    h.drain_debug = debug.clone()
+    put_goaway(mut tx, 0x7fff_ffff, H2_NO_ERROR, debug)
+    put_ping(mut tx, DRAIN_PING, false)
+    h.drain_at = now + 5_000_000_000
+}
+
+priv fn h2_finish_drain(mut h: H2, mut tx: std.bytes.Bytes) {
+    if h.final_goaway { return }
+    h.final_goaway = true
+    h.drain_at = NEVER
+    put_goaway(mut tx, h.max_id, H2_NO_ERROR, h.drain_debug)
+    if h.live == 0 { h.close = true }
+}
+
+/// Handles every deadline that has passed.
+priv fn h2_timer(
+    mut h: H2, mut tx: std.bytes.Bytes, peer: Peer, mut cx: Cx, core: Core, handle: (Request, mut Reply) -> Verdict,
+) {
+    let now = cx.now
+    let p = core.params
+    if now >= h.drain_at { h2_finish_drain(mut h, mut tx) }
+    if now >= h.grace_at { h.dead = true; return }
+    if now >= h.age_at {
+        h.age_at = NEVER
+        h2_drain(mut h, mut tx, "max_age", now, core)
+        h.grace_at = after(now, p.max_age_grace)
+    }
+    if h.live == 0 && p.max_idle > 0 && !h.draining && now >= after(h.idle_since, p.max_idle) {
+        h2_drain(mut h, mut tx, "max_idle", now, core)
+    }
+    if now >= h.ping_at {
+        if h.last_read > h.ping_prev {
+            h.ping_out = false
+            h.ping_prev = h.last_read
+            h.ping_at = after(h.last_read, p.ping_time)
+        } else if h.ping_out && h.ping_left <= 0 {
+            h.dead = true
+            return
+        } else {
+            if !h.ping_out {
+                put_ping(mut tx, [0, 0, 0, 0, 0, 0, 0, 0], false)
+                h.ping_left = p.ping_timeout
+                h.ping_out = true
+            }
+            let nap = std.num.min(p.ping_time, h.ping_left)
+            h.ping_left -= nap
+            h.ping_at = now + std.num.max<i64>(nap, 1).to_u64()
+        }
+    }
+    if now < h.stream_at { return }
+    h.stream_at = NEVER
+    for slot in 0..h.streams.len() {
+        if !h.streams[slot].used { continue }
+        if now >= reset_at(h.streams[slot].deadline) {
+            put_rst(mut tx, h.streams[slot].id, if core.grpc { H2_CANCEL } else { H2_INTERNAL })
+            st_close(mut h, slot, mut cx, core)
+            continue
+        }
+        if now >= h.streams[slot].read_deadline && h.streams[slot].open && !h.streams[slot].busy {
+            h.streams[slot].read_deadline = NEVER
+            web_read_fault(mut h, mut tx, slot, "i/o timeout", peer, mut cx, core, handle)
+            continue
+        }
+        h.stream_at = std.num.min(h.stream_at, std.num.min(reset_at(h.streams[slot].deadline), h.streams[slot].read_deadline))
+    }
+}

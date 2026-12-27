@@ -1,0 +1,586 @@
+/// HTTP requests after their head is read: `confighttp`'s handler chain (response headers, CORS,
+/// size limit, decompression) over HTTP/1 and HTTP/2.
+namespace wire
+
+priv const TOO_LARGE: str = "http: request body too large"
+
+/// Fills in the headers the chain sets before the handler. True for a CORS preflight, which that
+/// already answers.
+priv fn web_begin(core: Core, h: Head, mut r: Reply) -> bool {
+    reply_clear(mut r)
+    for x in core.response_headers { r.headers.set(canonical_name(x.name), x.value) }
+    core.cors.on && cors_apply(core.cors, h, mut r)
+}
+
+/// The decoder for a request, or `.None` when its coding is not enabled.
+priv fn web_coding(core: Core, h: Head) -> Option<Coding> {
+    if !core.decode { return .Some(.Identity) }
+    let name: [u8] = h.headers.bytes("Content-Encoding") ?? b""
+    for c in core.codings { if std.bytes.eq(c.name, name) { return .Some(c.coding) } }
+    .None
+}
+
+priv struct NamedCoding { name: str, coding: Coding }
+
+/// The enabled decoders. Go accepts unknown names here and panics when a request asks for one,
+/// which costs that request its connection.
+priv fn web_codings(list: Option<Vec<str>>) -> Vec<NamedCoding> {
+    let names: Vec<str> = ["", "gzip", "zstd", "zlib", "snappy", "deflate", "lz4", "x-snappy-framed"]
+    if list is .Some(l) { names = l.clone() }
+    let out: Vec<NamedCoding> = Vec.new()
+    for n in names {
+        let coding: Coding = match n {
+            "" | "identity" => .Identity, "gzip" => .Gzip, "zstd" => .Zstd, "zlib" | "deflate" => .Zlib,
+            "snappy" => .SnappyAuto, "x-snappy-framed" => .SnappyFramed, "lz4" => .Lz4,
+            _ => .Missing,
+        }
+        out.push(NamedCoding { name: n.clone(), coding })
+        if n.is_empty() { out.push(NamedCoding { name: "identity", coding: .Identity }) }
+    }
+    out
+}
+
+/// Everything the handler call needs besides the request itself.
+@derive(Copy)
+priv struct CallAt { proto: Proto, phase: Phase, deadline: u64 }
+
+priv fn call_handler(
+    at: CallAt, head: Head, body: [u8], peer: Peer, fault: Option<Fault>, core: Core, mut reply: Reply,
+    handle: (Request, mut Reply) -> Verdict,
+) -> Verdict {
+    let req = Request {
+        phase: at.phase, proto: at.proto, method: head.method, path: head.path, query: head.query, host: head.host,
+        headers: head.headers, body, peer, raw_size: head.raw, deadline_ns: if at.deadline == NEVER { .None } else { .Some(at.deadline) },
+        fault: match fault { .Some(f) => .Some(f), .None => .None },
+        may_block: false, cancel: .None, metadata: core.include_metadata,
+    }
+    handle(req, mut reply)
+}
+
+/// Decodes a complete body and calls the handler. `broken` is the read error's text, if any.
+/// `.Block` means the request went to a worker as job `to`.
+priv fn web_run(
+    at: CallAt, mut head: Head, coding: Coding, raw: [u8], broken: str, peer: Peer, to: JobTo, mut cx: Cx, core: Core,
+    handle: (Request, mut Reply) -> Verdict,
+) -> Verdict {
+    let _ = web_begin(core, head, mut cx.reply)
+    let fault: Option<Fault> = .None
+    head.raw = raw.len()
+    let why: str = if broken.is_empty() && raw.len() > core.limit { TOO_LARGE } else { broken.clone() }
+    cx.plain.clear()
+    let coded = coding != .Identity
+    if coded {
+        // A decoder works through what did arrive and may find another fault before the end.
+        let seen = raw[0..std.num.min(raw.len(), core.limit)]
+        let framed = coding == .SnappyFramed || (coding == .SnappyAuto && std.bytes.starts_with(seen, snappy.FRAME_STREAM_IDENTIFIER))
+        let stage: FaultStage = .Body
+        let text = ""
+        // Whether the decoder read on to where the body breaks off.
+        let met = false
+        match decode_body(coding, seen, core.limit, mut cx.scratch, mut cx.plain) {
+            .Ok => met = coding != .Zlib,
+            .TooLarge => text = TOO_LARGE,
+            .Open { text: t } => { text = t; stage = .Decoder },
+            .Read { text: t } => text = t,
+        }
+        if !why.is_empty() {
+            if text == "EOF" || text == "unexpected EOF" { met = true }
+            if coding == .SnappyAuto && !framed {
+                // The length at the front is looked at before the rest is read.
+                let front = seen.len() >= 10 && (snappy.uncompressed_length(seen) catch { _ => std.u64.MAX }) > core.limit
+                met = !front
+                stage = .Decoder
+            }
+            if framed && text == "snappy: corrupt input" {
+                let whole = seen[0..snappy_whole(seen)]
+                cx.plain.clear()
+                met = !snappy_odd(seen, whole.len()) && decode_body(coding, whole, core.limit, mut cx.scratch, mut cx.plain) is .Ok
+            }
+            if met { text = if framed && why == "unexpected EOF" { "snappy: corrupt input" } else { why.clone() } }
+            // Those decoders leave the rest of the body to the server, which then finds it broken.
+            else if why == broken && (coding == .Gzip || coding == .Zlib || coding == .Zstd) { head.close = true }
+        }
+        let sent = std.num.max<u64>(head.sent, raw.len())
+        if (why.is_empty() || (why == TOO_LARGE && !met)) && sent > MAX_SKIP {
+            // Go drops the connection when a decoder stopped with much of the body unread. Those of the
+            // standard library take it in pieces of 4096 bytes.
+            let start = sent - MAX_SKIP
+            if coding == .Gzip || coding == .Zlib { start -= start % 4096 }
+            let block = coding == .SnappyAuto && !framed
+            let early = if text.is_empty() { coding == .Zlib && cx.scratch.zlib_end <= start }
+                else if block { (snappy.uncompressed_length(raw) catch { _ => std.u64.MAX }) > core.limit }
+                else { fails_within(coding, seen[0..std.num.min(start, seen.len())], core.limit, mut cx.scratch) }
+            if early { head.close = true }
+        }
+        if !text.is_empty() { fault = .Some(Fault { status: 400, text, stage }) }
+    } else if !why.is_empty() { fault = .Some(Fault { status: 400, text: why.clone(), stage: .Body }) }
+    if coded { head.headers.remove("Content-Encoding"); head.headers.remove("Content-Length") }
+    if fault is .Some(f) {
+        if !core.faults_to_handler {
+            let text = f.text.clone()
+            cx.reply.http_error(f.status, text)
+            return .Done
+        }
+    }
+    let body: [u8] = if fault is .Some(_) { cx.plain.view_range(0, 0) } else if coded { cx.plain.view_of() } else { raw }
+    let v = call_handler(at, head, body, peer, fault, core, mut cx.reply, handle)
+    if v == .Block { cx.last_cancel = submit(core, mut cx.free_cancel, to, at, mut head, body, peer, move fault); return .Block }
+    if v == .Continue { .Done } else { v }
+}
+
+/// A request with a coding that is not enabled, refused before its body is read.
+priv fn web_refuse(at: CallAt, mut head: Head, peer: Peer, to: JobTo, mut cx: Cx, core: Core, handle: (Request, mut Reply) -> Verdict) -> Verdict {
+    let _ = web_begin(core, head, mut cx.reply)
+    let what = "unsupported Content-Encoding: "
+    let name: [u8] = head.headers.bytes("Content-Encoding") ?? b""
+    if !core.faults_to_handler {
+        cx.reply.http_error(400, "")
+        cx.reply.body.clear()
+        cx.reply.body.push_str(what)
+        cx.reply.body.push_bytes(name)
+        cx.reply.body.push_byte('\n')
+        return .Done
+    }
+    let fault = Option.Some(Fault { status: 400, text: "$what${owned(name)}", stage: .Decoder })
+    let v = call_handler(at, head, "", peer, fault, core, mut cx.reply, handle)
+    if v == .Block { cx.last_cancel = submit(core, mut cx.free_cancel, to, at, mut head, "", peer, move fault) }
+    v
+}
+
+// ---- HTTP/1 ----
+
+@derive(Copy, Eq)
+priv enum H1Phase { Idle, Head, Body, Busy, BusyHead, Discard }
+
+priv struct H1 {
+    phase: H1Phase, head: Head, coding: Coding, body: Vec<u8>, chunks: Chunks, left: u64,
+    started: u64, read_at: u64, write_at: u64, idle_at: u64, was_post: bool, cancel: u32,
+    close: bool, linger: bool,
+    /// The answer to a request whose body nobody read, held until the body is out of the way.
+    later: Option<Reply>,
+}
+
+priv fn h1_new(now: u64, core: Core) -> H1 {
+    H1 {
+        phase: .Head, head: head_new(), coding: .Identity, body: [], chunks: chunks_new(), left: 0,
+        started: now, read_at: h1_head_deadline(now, core), write_at: NEVER, idle_at: NEVER, was_post: false, cancel: 0,
+        close: false, linger: false, later: .None,
+    }
+}
+
+/// `globalOptionsHandler`: the server itself answers `OPTIONS *`.
+priv fn web_options(h: Head, mut r: Reply) -> bool {
+    if h.path != "*" || h.method != "OPTIONS" { return false }
+    reply_clear(mut r)
+    r.headers.set("Content-Length", "0")
+    true
+}
+
+/// Go drops the connection when more than this is left of a body nobody will read.
+priv const MAX_SKIP: u64 = 262_144
+
+/// `Server.readHeaderTimeout`: the header timeout, or the read timeout when that is unset.
+priv fn h1_head_deadline(start: u64, core: Core) -> u64 {
+    let t = core.params.read_header_timeout
+    after(start, if t != 0 { t } else { core.params.read_timeout })
+}
+
+priv fn h1_next_deadline(s: H1, pending: bool) -> u64 {
+    let at = std.num.min(s.read_at, s.idle_at)
+    if pending { std.num.min(at, s.write_at) } else { at }
+}
+
+priv fn h1_input(
+    mut s: H1, mut tx: std.bytes.Bytes, rx: [u8], peer: Peer, key: JobTo, mut cx: Cx, core: Core,
+    handle: (Request, mut Reply) -> Verdict,
+) -> u64 {
+    let at: u64 = 0
+    while !s.close && tx.len() < TX_HIGH {
+        match s.phase {
+            .Busy | .BusyHead => break,
+            .Idle => {
+                // `conn.serve` waits for four bytes before it takes them for a request.
+                if rx.len() - at < 4 { break }
+                s.phase = .Head
+                s.started = cx.now
+                s.idle_at = NEVER
+                s.read_at = h1_head_deadline(cx.now, core)
+            },
+            .Head => {
+                match read_request_head(rx, mut at, mut s.head, s.was_post) {
+                    .More => break,
+                    .TooLarge => { put_plain_error(mut tx, 431, ""); h1_end(mut s, true) },
+                    .Reject { status, text } => {
+                        if status == 417 { tx.push_str("HTTP/1.1 417 Expectation Failed\r\nConnection: close\r\nDate: ${cx.date}\r\nContent-Length: 0\r\n\r\n") } else { put_plain_error(mut tx, status, text) }
+                        h1_end(mut s, true)
+                    },
+                    .Drop => h1_end(mut s, false),
+                    .Ready => h1_headed(mut s, mut tx, peer, key, mut cx, core, handle),
+                }
+            },
+            .Discard => {
+                if s.head.chunked {
+                    s.body.clear()
+                    let bad = read_chunks(mut s.chunks, rx, mut at, mut s.body, 0)
+                    if bad is .Some(_) || s.chunks.seen > MAX_SKIP { s.head.close = true } else if s.chunks.phase != .Done { break }
+                } else {
+                    let n = std.num.min<u64>(s.left, rx.len() - at)
+                    at += n
+                    s.left -= n
+                    if s.left > 0 { break }
+                }
+                h1_later(mut s, mut tx, mut cx, core)
+            },
+            .Body => {
+                if s.head.chunked {
+                    let bad = read_chunks(mut s.chunks, rx, mut at, mut s.body, core.limit)
+                    if bad is .Some(text) {
+                        s.head.close = true
+                        h1_dispatch(mut s, mut tx, "", text, peer, key, mut cx, core, handle)
+                        continue
+                    }
+                    if s.chunks.phase != .Done && s.chunks.seen <= core.limit.saturating_add(1 + MAX_SKIP) { break }
+                    if s.chunks.phase != .Done { s.head.close = true }
+                    h1_dispatch(mut s, mut tx, "", "", peer, key, mut cx, core, handle)
+                    continue
+                }
+                let n = std.num.min<u64>(s.left, rx.len() - at)
+                if s.body.is_empty() && n == s.left {
+                    s.left = 0
+                    h1_dispatch(mut s, mut tx, rx[at..at + n], "", peer, key, mut cx, core, handle)
+                    at += n
+                    continue
+                }
+                if n == 0 { break }
+                // One byte past the limit is enough to know it was passed.
+                let room = core.limit + 1 - std.num.min(core.limit + 1, s.body.len())
+                s.body.push_bytes(rx[at..at + std.num.min(n, room)])
+                at += n
+                s.left -= n
+                // A body over the limit is still read to its end when that is near, so that the
+                // connection can go on.
+                let hopeless = s.body.len() > core.limit && s.head.length.to_u64() - (core.limit + 1) >= MAX_SKIP
+                if s.left > 0 && !hopeless { break }
+                if s.left > 0 { s.head.close = true }
+                h1_dispatch(mut s, mut tx, "", "", peer, key, mut cx, core, handle)
+            },
+        }
+    }
+    at
+}
+
+priv fn h1_end(mut s: H1, linger: bool) {
+    s.close = true
+    s.linger = linger
+    s.read_at = NEVER
+    s.idle_at = NEVER
+}
+
+priv fn h1_idle(mut s: H1, cx: Cx, core: Core) {
+    s.phase = .Idle
+    s.read_at = NEVER
+    s.write_at = NEVER
+    let t = core.params.max_idle
+    s.idle_at = after(cx.now, if t != 0 { t } else { core.params.read_timeout })
+    if s.body.cap() > 262_144 { s.body = Vec.new() } else { s.body.clear() }
+}
+
+/// A complete head: refusals first, then the body.
+priv fn h1_headed(
+    mut s: H1, mut tx: std.bytes.Bytes, peer: Peer, key: JobTo, mut cx: Cx, core: Core, handle: (Request, mut Reply) -> Verdict,
+) {
+    s.was_post = s.head.method == "POST"
+    s.write_at = after(cx.now, core.params.write_timeout)
+    s.read_at = after(s.started, core.params.read_timeout)
+    s.chunks = chunks_new()
+    s.left = if s.head.length > 0 { s.head.length.to_u64() } else { 0 }
+    s.body.clear()
+    let at = CallAt { proto: .Http1, phase: .Call, deadline: NEVER }
+    if web_options(s.head, mut cx.reply) { h1_respond(mut s, mut tx, mut cx, core); return }
+    if web_begin(core, s.head, mut cx.reply) { h1_respond(mut s, mut tx, mut cx, core); return }
+    match web_coding(core, s.head) {
+        .Some(.Missing) => { h1_end(mut s, false); return },
+        .Some(c) => s.coding = c,
+        .None => {
+            if web_refuse(at, mut s.head, peer, key, mut cx, core, handle) == .Block { s.phase = .Busy; s.cancel = cx.last_cancel } else { h1_respond(mut s, mut tx, mut cx, core) }
+            return
+        },
+    }
+    if core.head_phase {
+        let head_at = CallAt { phase: .Head, ..at }
+        match call_handler(head_at, s.head, "", peer, .None, core, mut cx.reply, handle) {
+            .Done => { h1_respond(mut s, mut tx, mut cx, core); return },
+            .Block => { cx.last_cancel = submit(core, mut cx.free_cancel, key, head_at, mut s.head, "", peer, .None); s.phase = .BusyHead; s.cancel = cx.last_cancel; return },
+            .Continue => (),
+        }
+    }
+    h1_want_body(mut s, mut tx)
+}
+
+priv fn h1_want_body(mut s: H1, mut tx: std.bytes.Bytes) {
+    if s.head.expect { tx.push_str("HTTP/1.1 100 Continue\r\n\r\n") }
+    s.head.expect = false
+    s.phase = .Body
+}
+
+/// The body will not arrive in full: the client left or was too slow. A body already over the limit
+/// has its error, whatever happens to the rest.
+priv fn h1_cut(
+    mut s: H1, mut tx: std.bytes.Bytes, text: str, rest: u64, peer: Peer, key: JobTo, mut cx: Cx, core: Core, handle: (Request, mut Reply) -> Verdict,
+) {
+    let over = s.body.len() > core.limit
+    let why: str = if s.head.chunked && s.chunks.phase == .Trailer { trailer_cut(rest) } else if over { "" } else { text.clone() }
+    if over || s.head.chunked { s.head.close = true }
+    s.left = 0
+    h1_dispatch(mut s, mut tx, "", why, peer, key, mut cx, core, handle)
+}
+
+priv fn h1_dispatch(
+    mut s: H1, mut tx: std.bytes.Bytes, whole: [u8], broken: str, peer: Peer, key: JobTo, mut cx: Cx, core: Core,
+    handle: (Request, mut Reply) -> Verdict,
+) {
+    let at = CallAt { proto: .Http1, phase: .Call, deadline: NEVER }
+    let own = std.mem.replace(mut s.body, Vec.new())
+    let raw: [u8] = if own.is_empty() { whole } else { own.view_of() }
+    s.read_at = NEVER
+    s.head.sent = if s.head.chunked { s.chunks.seen } else if s.head.length > 0 { s.head.length.to_u64() } else { 0 }
+    let v = web_run(at, mut s.head, s.coding, raw, broken, peer, key, mut cx, core, handle)
+    s.body = move own
+    if v == .Block { s.phase = .Busy; s.cancel = cx.last_cancel; return }
+    s.left = 0
+    h1_respond(mut s, mut tx, mut cx, core)
+}
+
+/// Writes `cx.reply` and decides what happens to the connection.
+priv fn h1_respond(mut s: H1, mut tx: std.bytes.Bytes, mut cx: Cx, core: Core) {
+    let unread = (s.head.chunked && s.chunks.phase != .Done) || s.left > 0
+    if cx.now >= s.write_at { h1_end(mut s, false); return }
+    let close = s.head.close || cx.stopping || !core.params.keep_alives
+        || (cx.reply.headers.get("Connection") is .Some(v) && list_contains_token(v, "close"))
+    if unread && !close && !s.head.expect && s.left < MAX_SKIP {
+        // A short unread body is skipped first; how that goes decides about the connection.
+        s.later = .Some(std.mem.replace(mut cx.reply, reply_new()))
+        s.phase = .Discard
+        s.read_at = after(s.started, core.params.read_timeout)
+        return
+    }
+    close = close || unread
+    put_response(mut tx, s.head, cx.reply, close, cx.date)
+    if close { h1_end(mut s, unread) } else { h1_idle(mut s, cx, core) }
+}
+
+/// Sends the answer that waited for the end of the body.
+priv fn h1_later(mut s: H1, mut tx: std.bytes.Bytes, mut cx: Cx, core: Core) {
+    let r = std.mem.replace(mut s.later, .None)
+    cx.reply = r ?? reply_new()
+    h1_respond(mut s, mut tx, mut cx, core)
+}
+
+// ---- HTTP/2 ----
+
+priv fn web_open(
+    mut h: H2, mut tx: std.bytes.Bytes, id: u32, ended: bool, peer: Peer, mut cx: Cx, core: Core,
+    handle: (Request, mut Reply) -> Verdict,
+) {
+    if h.final_goaway && id > h.max_id { return }
+    if id % 2 != 1 { h2_fail_at(mut h, mut tx, H2_PROTOCOL, id, core); return }
+    if id_find(h.ids, id) is .Some(slot) {
+        // Trailers. They must end the stream; their fields are not used.
+        if !h.streams[slot].open { put_rst(mut tx, id, H2_STREAM_CLOSED); st_close(mut h, slot, mut cx, core); return }
+        let pseudo = false
+        for i in 0..h.inp.fields.items.len() { let n = field_name(h.inp.fields, i); if n.len() > 0 && n[0] == ':' { pseudo = true } }
+        if !ended || pseudo { put_rst(mut tx, id, H2_PROTOCOL); st_close(mut h, slot, mut cx, core); return }
+        h.streams[slot].open = false
+        web_data(mut h, mut tx, slot, "", true, peer, mut cx, core, handle)
+        return
+    }
+    if id <= h.max_id { h2_fail(mut h, mut tx, H2_PROTOCOL, core); return }
+    h.max_id = id
+    if h.live >= core.params.max_streams.to_u64() { put_rst(mut tx, id, if h.acked { H2_PROTOCOL } else { H2_REFUSED }); return }
+    let slot = st_open(mut h, id, !ended)
+    if h.inp.parent is .Some(p) { if p == id { h2_drop(mut h, mut tx, id, H2_PROTOCOL, mut cx, core); return } }
+    let expect = false
+    let scheme: str = ""
+    let authority: str = ""
+    let bad: str = ""
+    let cookies: str = ""
+    let target_ok = false
+    let has_path = false
+    for i in 0..h.inp.fields.items.len() {
+        let name = field_name(h.inp.fields, i)
+        let value = field_value(h.inp.fields, i)
+        if std.bytes.eq(name, ":method") { h.streams[slot].head.method.push(owned(value)); continue }
+        if std.bytes.eq(name, ":scheme") { scheme.push(owned(value)); continue }
+        if std.bytes.eq(name, ":authority") { authority.push(owned(value)); continue }
+        if std.bytes.eq(name, ":path") {
+            has_path = value.len() > 0
+            target_ok = has_path && split_target(value, mut h.streams[slot].head)
+            continue
+        }
+        if name[0] == ':' { continue }
+        if std.bytes.eq(name, "connection") || std.bytes.eq(name, "proxy-connection") || std.bytes.eq(name, "transfer-encoding")
+            || std.bytes.eq(name, "upgrade") || std.bytes.eq(name, "keep-alive") {
+            bad = "request header ${quote(canonical_name(owned(name)))} is not valid in HTTP/2"
+        }
+        if std.bytes.eq(name, "te") && !std.bytes.eq(value, "trailers") { bad = "request header \"TE\" may only be \"trailers\" in HTTP/2" }
+        if std.bytes.eq(name, "cookie") {
+            if !cookies.is_empty() { cookies.push("; ") }
+            cookies.push(owned(value))
+            continue
+        }
+        if std.bytes.eq(name, "expect") && list_contains_token(value, "100-continue") { expect = true; continue }
+        if std.bytes.eq(name, "trailer") { continue }
+        let _ = h.streams[slot].head.headers.add_canonical(name, value)
+    }
+    if !cookies.is_empty() { h.streams[slot].head.headers.add("Cookie", cookies) }
+    let connect = h.streams[slot].head.method == "CONNECT"
+    if !connect && (h.streams[slot].head.method.is_empty() || !has_path || (scheme != "http" && scheme != "https")) {
+        put_rst(mut tx, id, H2_PROTOCOL)
+        st_close(mut h, slot, mut cx, core)
+        return
+    }
+    if !target_ok && !connect { put_rst(mut tx, id, H2_PROTOCOL); st_close(mut h, slot, mut cx, core); return }
+    if h.streams[slot].head.host.is_empty() {
+        if authority.is_empty() { authority = (h.streams[slot].head.headers.get("Host") ?? "").to_owned() }
+        h.streams[slot].head.host.push(authority)
+    }
+    if authority.contains("@") { put_rst(mut tx, id, H2_PROTOCOL); st_close(mut h, slot, mut cx, core); return }
+    h.streams[slot].head.expect = expect
+    h.streams[slot].head.length = if ended { 0 } else { -1 }
+    if !ended && h.streams[slot].head.headers.find("Content-Length", 0) is .Some(i) {
+        let n = parse_decimal(h.streams[slot].head.headers.value(i))
+        h.streams[slot].head.length = if n is .Some(v) { std.num.min<u64>(v, 0x7fff_ffff_ffff_ffff).to_i64() } else { 0 }
+    }
+    if core.params.write_timeout > 0 { h.streams[slot].deadline = after(cx.now, core.params.write_timeout) }
+    if core.params.read_timeout > 0 && !ended { h.streams[slot].read_deadline = after(cx.now, core.params.read_timeout) }
+    h.stream_at = std.num.min(h.stream_at, std.num.min(h.streams[slot].deadline, h.streams[slot].read_deadline))
+    if h.inp.fields.truncated {
+        reply_clear(mut cx.reply)
+        cx.reply.status = 431
+        cx.reply.body.push_str("<h1>HTTP Error 431</h1><p>Request Header Field(s) Too Large</p>")
+        web_respond(mut h, mut tx, slot, mut cx, core)
+        return
+    }
+    if !bad.is_empty() {
+        reply_clear(mut cx.reply)
+        cx.reply.http_error(400, bad)
+        web_respond(mut h, mut tx, slot, mut cx, core)
+        return
+    }
+    let head = std.mem.replace(mut h.streams[slot].head, head_new())
+    let preflight = web_options(head, mut cx.reply) || web_begin(core, head, mut cx.reply)
+    let coding = web_coding(core, head)
+    let at = CallAt { proto: .Http2, phase: .Call, deadline: NEVER }
+    if coding is .Some(.Missing) && !preflight { put_rst(mut tx, id, H2_INTERNAL); st_close(mut h, slot, mut cx, core); return }
+    let key = JobTo { stream: id, ..cx.key }
+    let v: Verdict = .Continue
+    if preflight { v = .Done } else if coding is .Some(c) {
+        h.streams[slot].coding = c
+        if core.head_phase {
+            let head_at = CallAt { phase: .Head, ..at }
+            v = call_handler(head_at, head, "", peer, .None, core, mut cx.reply, handle)
+            if v == .Block { cx.last_cancel = submit(core, mut cx.free_cancel, key, head_at, mut head, "", peer, .None) }
+        }
+    } else {
+        v = web_refuse(at, mut head, peer, key, mut cx, core, handle)
+        if v == .Continue { v = .Done }
+    }
+    h.streams[slot].head = move head
+    match v {
+        .Done => web_respond(mut h, mut tx, slot, mut cx, core),
+        .Block => st_busy(mut h, slot, cx),
+        .Continue => {
+            web_continue(mut h, mut tx, slot)
+            if ended { web_data(mut h, mut tx, slot, "", true, peer, mut cx, core, handle) }
+        },
+    }
+}
+
+/// `100 Continue`, once the body is wanted.
+priv fn web_continue(mut h: H2, mut tx: std.bytes.Bytes, slot: u64) {
+    if !h.streams[slot].head.expect { return }
+    h.streams[slot].head.expect = false
+    let start = open_headers(mut tx)
+    hpack_begin(mut h.enc, mut tx)
+    hpack_put(mut h.enc, mut tx, ":status", "100", true)
+    seal_headers(mut tx, start, h.streams[slot].id, false, h.peer_frame)
+}
+
+priv fn st_busy(mut h: H2, slot: u64, cx: Cx) {
+    h.streams[slot].busy = true
+    h.streams[slot].cancel = cx.last_cancel
+    h.jobs += 1
+}
+
+priv fn web_data(
+    mut h: H2, mut tx: std.bytes.Bytes, slot: u64, data: [u8], ended: bool, peer: Peer, mut cx: Cx, core: Core,
+    handle: (Request, mut Reply) -> Verdict,
+) {
+    let id = h.streams[slot].id
+    h.streams[slot].seen += data.len().to_i64()
+    let declared = h.streams[slot].head.length
+    if declared >= 0 && h.streams[slot].seen > declared {
+        put_rst(mut tx, id, H2_PROTOCOL)
+        st_close(mut h, slot, mut cx, core)
+        return
+    }
+    if ended && declared >= 0 && h.streams[slot].seen < declared && !h.streams[slot].busy && h.streams[slot].body.len() <= core.limit {
+        let text = "request declared a Content-Length of $declared but only wrote ${h.streams[slot].seen} bytes"
+        web_message(mut h, mut tx, slot, "", text, peer, mut cx, core, handle)
+        return
+    }
+    let direct = ended && !h.streams[slot].busy && h.streams[slot].body.len() == 0
+    if !direct {
+        let room = core.limit + 1 - std.num.min(core.limit + 1, h.streams[slot].body.len())
+        h.streams[slot].body.push_bytes(data[0..std.num.min(room, data.len())])
+        if h.streams[slot].busy { return }
+        if !ended && h.streams[slot].body.len() <= core.limit { return }
+    }
+    let own = std.mem.replace(mut h.streams[slot].body, Vec.new())
+    web_message(mut h, mut tx, slot, if direct { data } else { own.view_of() }, "", peer, mut cx, core, handle)
+    if !direct && h.streams[slot].used && h.streams[slot].id == id && h.streams[slot].body.len() == 0 { own.clear(); h.streams[slot].body = move own }
+}
+
+priv fn web_message(
+    mut h: H2, mut tx: std.bytes.Bytes, slot: u64, raw: [u8], broken: str, peer: Peer, mut cx: Cx, core: Core,
+    handle: (Request, mut Reply) -> Verdict,
+) {
+    let at = CallAt { proto: .Http2, phase: .Call, deadline: NEVER }
+    let key = JobTo { stream: h.streams[slot].id, ..cx.key }
+    let head = std.mem.replace(mut h.streams[slot].head, head_new())
+    let v = web_run(at, mut head, h.streams[slot].coding, raw, broken, peer, key, mut cx, core, handle)
+    h.streams[slot].head = move head
+    h.streams[slot].read_deadline = NEVER
+    if v == .Block { st_busy(mut h, slot, cx) } else { web_respond(mut h, mut tx, slot, mut cx, core) }
+}
+
+priv fn web_read_fault(
+    mut h: H2, mut tx: std.bytes.Bytes, slot: u64, text: str, peer: Peer, mut cx: Cx, core: Core, handle: (Request, mut Reply) -> Verdict,
+) { web_message(mut h, mut tx, slot, "", text, peer, mut cx, core, handle) }
+
+priv fn web_respond(mut h: H2, mut tx: std.bytes.Bytes, slot: u64, mut cx: Cx, core: Core) {
+    let id = h.streams[slot].id
+    let r = std.mem.replace(mut cx.reply, reply_new())
+    let allowed = body_allowed(r.status)
+    let head_only = h.streams[slot].head.method == "HEAD"
+    let start = open_headers(mut tx)
+    hpack_begin(mut h.enc, mut tx)
+    hpack_put(mut h.enc, mut tx, ":status", "${r.status}", true)
+    let has_type = false
+    for i in 0..r.headers.len() {
+        let low = std.text.ascii_lower_str(r.headers.name(i).to_owned())
+        if low == "content-length" || low == "connection" || low == "transfer-encoding" || low == "keep-alive" || low == "upgrade" || low == "proxy-connection" { continue }
+        if low == "content-type" { has_type = true }
+        hpack_put(mut h.enc, mut tx, low, r.headers.value(i), true)
+    }
+    if allowed && !has_type && r.body.len() > 0 { hpack_put(mut h.enc, mut tx, "content-type", sniff_type(r.body.view_of()), true) }
+    if allowed && (!head_only || r.body.len() > 0) { hpack_put(mut h.enc, mut tx, "content-length", "${r.body.len()}", false) }
+    hpack_put(mut h.enc, mut tx, "date", cx.date, true)
+    let empty = !allowed || head_only || r.body.len() == 0
+    seal_headers(mut tx, start, id, empty, h.peer_frame)
+    if empty { st_finish(mut h, mut tx, slot, mut cx, core) } else {
+        h.streams[slot].has_tail = false
+        st_send(mut h, mut tx, slot, "", r.body.view_of(), mut cx, core)
+    }
+    cx.reply = move r
+}

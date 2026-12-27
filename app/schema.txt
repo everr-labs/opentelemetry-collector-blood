@@ -1,0 +1,767 @@
+G confmap.enableMergeAppendOption|Alpha|false|v0.120.0|v<nil>|https://github.com/open-telemetry/opentelemetry-collector/issues/8754|Combines lists when resolving configs from different sources. This feature gate will not be stabilized 'as is'; the current behavior will remain the default.
+G pdata.useProtoPooling|Alpha|false|v0.133.0|v<nil>|https://github.com/open-telemetry/opentelemetry-collector/issues/13631|When enabled, enable using local memory pools for underlying data that the pdata messages are pushed to.
+G pkg.confighttp.PrioritizeNewKeepalive|Stable|true|v0.162.0|v0.166.0|https://github.com/open-telemetry/opentelemetry-collector/issues/9380|When enabled, the Keepalive configuration is prioritized over the deprecated configuration fields.
+G pkg.configmiddleware.CustomTCPRouting|Alpha|false|v0.164.0|v<nil>|https://github.com/open-telemetry/opentelemetry-collector/issues/16029|When enabled, TCP-based clients and servers can override their dialing and listening behaviors to use custom TCP routing.
+G pkg.confignet.vsockTransportEnabled|Alpha|false|v0.166.0|v<nil>|https://github.com/open-telemetry/opentelemetry-collector/issues/242|When enabled, the vsock transport type can be used.
+G pkg.configtls.ValidateServerCAFile|Beta|true|v0.167.0|v<nil>|https://github.com/open-telemetry/opentelemetry-collector/issues/16445|When enabled, a server TLS configuration that sets ca_file or ca_pem without client_ca_file is rejected at config validation. When disabled, ca_file and ca_pem are silently ignored by servers.
+G pkg.exporterhelper.queueBatchEnabled|Alpha|false|v0.158.0|v<nil>|https://github.com/open-telemetry/opentelemetry-collector/issues/15047|Enables exporterhelper batching by default in NewDefaultQueueConfig, as described in the batching migration RFC.
+G receiver.otlp.rejectInvalidUTF8|Alpha|false|v0.166.0|v<nil>|https://github.com/open-telemetry/opentelemetry-collector/issues/11449|Controls whether the OTLP receiver rejects telemetry items containing invalid UTF-8 and reports them through OTLP partial success.
+G receiver.otlp.sanitizeInvalidUTF8|Alpha|false|v0.166.0|v<nil>|https://github.com/open-telemetry/opentelemetry-collector/issues/11449|Controls whether the OTLP receiver replaces invalid UTF-8 in string fields with the Unicode replacement character U+FFFD.
+G receiverhelper.newReceiverMetrics|Alpha|false|v0.138.0|v<nil>|https://github.com/open-telemetry/opentelemetry-collector/pull/12802|Controls whether receivers emit new metrics and span attributes to distinguish downstream errors from internal errors. This is a breaking change for the semantics of the otelcol_receiver_refused_metric_points,  otelcol_receiver_refused_log_records and otelcol_receiver_refused_spans.
+G service.AllowNoPipelines|Alpha|false|v0.122.0|v<nil>|https://github.com/open-telemetry/opentelemetry-collector/pull/12613|Allow starting the Collector without starting any pipelines.
+G service.partialReload|Alpha|false|v0.157.0|v<nil>|https://github.com/open-telemetry/opentelemetry-collector/blob/main/docs/rfcs/partial-reload.md|Controls whether configuration changes trigger a partial reload that rebuilds only the affected components.
+G service.partialReloadProcessors|Beta|true|v0.167.0|v<nil>|https://github.com/open-telemetry/opentelemetry-collector/blob/main/docs/rfcs/partial-reload.md|Controls whether processor-only configuration changes restart only the affected processors and the receivers feeding them.
+G service.partialReloadReceivers|Beta|true|v0.157.0|v<nil>|https://github.com/open-telemetry/opentelemetry-collector/blob/main/docs/rfcs/partial-reload.md|Controls whether receiver-only configuration changes restart only the receivers.
+G service.profilesSupport|Alpha|false|v0.112.0|v<nil>|https://github.com/open-telemetry/opentelemetry-collector/pull/11477|Controls whether profiles support can be enabled
+G telemetry.newPipelineTelemetry|Alpha|false|v0.123.0|v<nil>|https://github.com/open-telemetry/opentelemetry-collector/blob/main/docs/rfcs/component-universal-telemetry.md|Injects component-identifying scope attributes in internal Collector metrics
+T 0 ptr - 1 -1 0 *struct {}
+T 1 struct - -1 -1 0 struct {}
+T 2 ptr - 3 -1 0 *otlpreceiver.Config
+T 3 struct - -1 -1 1 otlpreceiver.Config
+F - 4 Protocols protocols
+T 4 struct V -1 -1 2 otlpreceiver.Protocols
+F - 5 GRPC grpc
+F - 33 HTTP http
+T 5 optional USVMm 6 -1 0 configoptional.Optional[go.opentelemetry.io/collector/config/configgrpc.ServerConfig]
+T 6 struct V -1 -1 11 configgrpc.ServerConfig
+F o 7 Auth auth
+F o 10 IncludeMetadata include_metadata
+F o 11 Keepalive keepalive
+F o 18 ListenerMiddleware listener_middleware
+F o 20 MaxConcurrentStreams max_concurrent_streams
+F o 21 MaxRecvMsgSizeMiB max_recv_msg_size_mib
+F o 22 Middlewares middlewares
+F o 21 ReadBufferSize read_buffer_size
+F o 23 TLS tls
+F o 21 WriteBufferSize write_buffer_size
+F sn 30 NetAddr -
+T 7 optional USVMm 8 -1 0 configoptional.Optional[go.opentelemetry.io/collector/config/configauth.Config]
+T 8 struct - -1 -1 1 configauth.Config
+F o 9 AuthenticatorID authenticator
+T 9 struct Tts -1 -1 0 component.ID
+T 10 bool - -1 -1 0 bool
+T 11 optional USVMm 12 -1 0 configoptional.Optional[go.opentelemetry.io/collector/config/configgrpc.KeepaliveServerConfig]
+T 12 struct - -1 -1 2 configgrpc.KeepaliveServerConfig
+F o 13 EnforcementPolicy enforcement_policy
+F o 16 ServerParameters server_parameters
+T 13 optional USVMm 14 -1 0 configoptional.Optional[go.opentelemetry.io/collector/config/configgrpc.KeepaliveEnforcementPolicy]
+T 14 struct - -1 -1 2 configgrpc.KeepaliveEnforcementPolicy
+F o 15 MinTime min_time
+F o 10 PermitWithoutStream permit_without_stream
+T 15 int64 sd -1 -1 0 time.Duration
+T 16 optional USVMm 17 -1 0 configoptional.Optional[go.opentelemetry.io/collector/config/configgrpc.KeepaliveServerParameters]
+T 17 struct - -1 -1 5 configgrpc.KeepaliveServerParameters
+F o 15 MaxConnectionAge max_connection_age
+F o 15 MaxConnectionAgeGrace max_connection_age_grace
+F o 15 MaxConnectionIdle max_connection_idle
+F o 15 Time time
+F o 15 Timeout timeout
+T 18 optional USVMm 19 -1 0 configoptional.Optional[go.opentelemetry.io/collector/config/configmiddleware.Config]
+T 19 struct - -1 -1 1 configmiddleware.Config
+F o 9 ID id
+T 20 uint32 - -1 -1 0 uint32
+T 21 int - -1 -1 0 int
+T 22 slice - 19 -1 0 []configmiddleware.Config
+T 23 optional USVMm 24 -1 0 configoptional.Optional[go.opentelemetry.io/collector/config/configtls.ServerConfig]
+T 24 struct V -1 -1 3 configtls.ServerConfig
+F o 25 ClientCAFile client_ca_file
+F o 10 ReloadClientCAFile client_ca_file_reload
+F sn 26 Config -
+T 25 string - -1 -1 0 string
+T 26 struct V -1 -1 14 configtls.Config
+F o 25 CAFile ca_file
+F o 27 CAPem ca_pem
+F o 25 CertFile cert_file
+F o 27 CertPem cert_pem
+F o 28 CipherSuites cipher_suites
+F o 10 IncludeInsecureCipherSuites include_insecure_cipher_suites
+F o 28 CurvePreferences curve_preferences
+F o 10 IncludeSystemCACertsPool include_system_ca_certs_pool
+F o 25 KeyFile key_file
+F o 27 KeyPem key_pem
+F o 25 MaxVersion max_version
+F o 25 MinVersion min_version
+F o 15 ReloadInterval reload_interval
+F o 29 TPMConfig tpm
+T 27 string ts -1 -1 0 configopaque.String
+T 28 slice - 25 -1 0 []string
+T 29 struct - -1 -1 4 configtls.TPMConfig
+F o 27 Auth auth
+F o 10 Enabled enabled
+F o 27 OwnerAuth owner_auth
+F o 25 Path path
+T 30 struct V -1 -1 3 confignet.AddrConfig
+F o 31 DialerConfig dialer
+F o 25 Endpoint endpoint
+F o 32 Transport transport
+T 31 struct - -1 -1 1 confignet.DialerConfig
+F o 15 Timeout timeout
+T 32 string T -1 -1 0 confignet.TransportType
+T 33 optional USVMm 34 -1 0 configoptional.Optional[go.opentelemetry.io/collector/receiver/otlpreceiver.HTTPConfig]
+T 34 struct - -1 -1 4 otlpreceiver.HTTPConfig
+F sn 35 ServerConfig -
+F o 45 TracesURLPath traces_url_path
+F o 45 MetricsURLPath metrics_url_path
+F o 45 LogsURLPath logs_url_path
+T 35 struct V -1 -1 14 confighttp.ServerConfig
+F sn 30 NetAddr -
+F o 23 TLS tls
+F o 36 CORS cors
+F o 38 Auth auth
+F o 18 ListenerMiddleware listener_middleware
+F o 40 MaxRequestBodySize max_request_body_size
+F o 10 IncludeMetadata include_metadata
+F o 41 ResponseHeaders response_headers
+F o 28 CompressionAlgorithms compression_algorithms
+F o 15 ReadTimeout read_timeout
+F - 15 ReadHeaderTimeout read_header_timeout
+F - 15 WriteTimeout write_timeout
+F o 22 Middlewares middlewares
+F o 43 Keepalive keepalive
+T 36 optional USVMm 37 -1 0 configoptional.Optional[go.opentelemetry.io/collector/config/confighttp.CORSConfig]
+T 37 struct - -1 -1 4 confighttp.CORSConfig
+F o 28 AllowedOrigins allowed_origins
+F o 28 AllowedHeaders allowed_headers
+F o 28 ExposedHeaders exposed_headers
+F o 21 MaxAge max_age
+T 38 optional USVMm 39 -1 0 configoptional.Optional[go.opentelemetry.io/collector/config/confighttp.AuthConfig]
+T 39 struct - -1 -1 2 confighttp.AuthConfig
+F sn 8 Config -
+F o 28 RequestParameters request_params
+T 40 int64 - -1 -1 0 int64
+T 41 slice UV 42 -1 0 configopaque.MapList
+T 42 struct - -1 -1 2 configopaque.Pair
+F - 25 Name name
+F - 27 Value value
+T 43 optional USVMm 44 -1 0 configoptional.Optional[go.opentelemetry.io/collector/config/confighttp.KeepaliveServerConfig]
+T 44 struct - -1 -1 1 confighttp.KeepaliveServerConfig
+F - 15 IdleTimeout idle_timeout
+T 45 string T -1 -1 0 otlpreceiver.SanitizedURLPath
+T 46 ptr - 47 -1 0 *batchprocessor.Config
+T 47 struct V -1 -1 5 batchprocessor.Config
+F - 15 Timeout timeout
+F - 20 SendBatchSize send_batch_size
+F - 20 SendBatchMaxSize send_batch_max_size
+F o 28 MetadataKeys metadata_keys
+F - 20 MetadataCardinalityLimit metadata_cardinality_limit
+T 48 ptr - 49 -1 0 *memorylimiter.Config
+T 49 struct V -1 -1 10 memorylimiter.Config
+F - 15 CheckInterval check_interval
+F - 15 MinGCIntervalWhenSoftLimited min_gc_interval_when_soft_limited
+F - 15 MinGCIntervalWhenHardLimited min_gc_interval_when_hard_limited
+F - 15 MaxGCIntervalWhenSoftLimited max_gc_interval_when_soft_limited
+F - 15 MaxGCIntervalWhenHardLimited max_gc_interval_when_hard_limited
+F - 50 GarbageCollector garbage_collector
+F - 20 MemoryLimitMiB limit_mib
+F - 20 MemorySpikeLimitMiB spike_limit_mib
+F - 20 MemoryLimitPercentage limit_percentage
+F - 20 MemorySpikePercentage spike_limit_percentage
+T 50 optional USVMm 51 -1 0 configoptional.Optional[go.opentelemetry.io/collector/internal/memorylimiter.GarbageCollectorConfig]
+T 51 struct - -1 -1 0 memorylimiter.GarbageCollectorConfig
+T 52 ptr - 53 -1 0 *queuebatch.Config
+T 53 struct UV -1 -1 7 queuebatch.Config
+F o 10 WaitForResult wait_for_result
+F o 54 Sizer sizer
+F o 40 QueueSize queue_size
+F o 10 BlockOnOverflow block_on_overflow
+F o 55 StorageID storage
+F o 21 NumConsumers num_consumers
+F o 57 Batch batch
+T 54 struct T -1 -1 0 request.SizerType
+T 55 optional USVMm 56 -1 0 configoptional.Optional[go.opentelemetry.io/collector/config/configstorage.ID]
+T 56 struct Tt -1 -1 0 configstorage.ID
+T 57 optional USVMm 58 -1 0 configoptional.Optional[go.opentelemetry.io/collector/exporter/exporterhelper/internal/queuebatch.BatchConfig]
+T 58 struct V -1 -1 5 queuebatch.BatchConfig
+F - 15 FlushTimeout flush_timeout
+F - 54 Sizer sizer
+F - 40 MinSize min_size
+F o 40 MaxSize max_size
+F - 59 Partition partition
+T 59 struct V -1 -1 3 queuebatch.PartitionConfig
+F o 28 MetadataKeys metadata_keys
+F - 21 CacheSize cache_size
+F - 15 IdleTimeout idle_timeout
+T 60 ptr - 61 -1 0 *debugexporter.Config
+T 61 struct V -1 -1 6 debugexporter.Config
+F o 62 Verbosity verbosity
+F - 21 SamplingInitial sampling_initial
+F - 21 SamplingThereafter sampling_thereafter
+F - 10 UseInternalLogger use_internal_logger
+F - 28 OutputPaths output_paths
+F - 63 QueueConfig sending_queue
+T 62 int32 Tts -1 -1 0 configtelemetry.Level
+T 63 optional USVMm 53 -1 0 configoptional.Optional[go.opentelemetry.io/collector/exporter/exporterhelper/internal/queuebatch.Config]
+T 64 ptr - 65 -1 0 *otlpexporter.Config
+T 65 struct V -1 -1 4 otlpexporter.Config
+F sn 66 TimeoutConfig -
+F - 63 QueueConfig sending_queue
+F - 67 RetryConfig retry_on_failure
+F sn 69 ClientConfig -
+T 66 struct V -1 -1 1 internal.TimeoutConfig
+F - 15 Timeout timeout
+T 67 struct V -1 -1 6 configretry.BackOffConfig
+F - 10 Enabled enabled
+F - 15 InitialInterval initial_interval
+F - 15 MaxElapsedTime max_elapsed_time
+F - 15 MaxInterval max_interval
+F - 68 Multiplier multiplier
+F - 68 RandomizationFactor randomization_factor
+T 68 float64 - -1 -1 0 float64
+T 69 struct V -1 -1 15 configgrpc.ClientConfig
+F o 7 Auth auth
+F o 25 Authority authority
+F - 25 BalancerName balancer_name
+F o 70 PickFirst pick_first
+F o 72 Compression compression
+F o 25 Endpoint endpoint
+F o 41 Headers headers
+F o 73 Keepalive keepalive
+F o 18 DialerMiddleware dialer_middleware
+F o 22 Middlewares middlewares
+F o 21 ReadBufferSize read_buffer_size
+F o 75 TLS tls
+F o 25 UserAgent user_agent
+F o 10 WaitForReady wait_for_ready
+F o 21 WriteBufferSize write_buffer_size
+T 70 optional USVMm 71 -1 0 configoptional.Optional[go.opentelemetry.io/collector/config/configgrpc.PickFirstConfig]
+T 71 struct - -1 -1 1 configgrpc.PickFirstConfig
+F o 10 ShuffleAddressList shuffle_address_list
+T 72 string TV -1 -1 0 configcompression.Type
+T 73 optional USVMm 74 -1 0 configoptional.Optional[go.opentelemetry.io/collector/config/configgrpc.KeepaliveClientConfig]
+T 74 struct - -1 -1 3 configgrpc.KeepaliveClientConfig
+F o 10 PermitWithoutStream permit_without_stream
+F - 15 Time time
+F - 15 Timeout timeout
+T 75 struct V -1 -1 4 configtls.ClientConfig
+F o 10 Insecure insecure
+F o 10 InsecureSkipVerify insecure_skip_verify
+F o 25 ServerName server_name_override
+F sn 26 Config -
+T 76 ptr - 77 -1 0 *otlphttpexporter.Config
+T 77 struct V -1 -1 8 otlphttpexporter.Config
+F sn 78 ClientConfig -
+F - 63 QueueConfig sending_queue
+F - 67 RetryConfig retry_on_failure
+F - 25 TracesEndpoint traces_endpoint
+F - 25 MetricsEndpoint metrics_endpoint
+F - 25 LogsEndpoint logs_endpoint
+F - 25 ProfilesEndpoint profiles_endpoint
+F - 87 Encoding encoding
+T 78 struct V -1 -1 19 confighttp.ClientConfig
+F o 18 DialerMiddleware dialer_middleware
+F o 25 Endpoint endpoint
+F o 25 ProxyURL proxy_url
+F o 75 TLS tls
+F o 21 ReadBufferSize read_buffer_size
+F o 21 WriteBufferSize write_buffer_size
+F o 15 Timeout timeout
+F o 41 Headers headers
+F o 7 Auth auth
+F o 72 Compression compression
+F o 79 CompressionParams compression_params
+F o 21 MaxConnsPerHost max_conns_per_host
+F o 81 ResponseBody response_body
+F o 15 HTTP2ReadIdleTimeout http2_read_idle_timeout
+F o 15 HTTP2PingTimeout http2_ping_timeout
+F o 83 Cookies cookies
+F o 10 ForceAttemptHTTP2 force_attempt_http2
+F o 22 Middlewares middlewares
+F o 85 Keepalive keepalive
+T 79 struct - -1 -1 1 configcompression.CompressionParams
+F o 80 Level level
+T 80 int - -1 -1 0 configcompression.Level
+T 81 optional USVMm 82 -1 0 configoptional.Optional[go.opentelemetry.io/collector/config/confighttp.ResponseBody]
+T 82 struct - -1 -1 2 confighttp.ResponseBody
+F o 40 MaxSize max_size
+F - 25 MaxSizeHandler max_size_handler
+T 83 optional USVMm 84 -1 0 configoptional.Optional[go.opentelemetry.io/collector/config/confighttp.CookiesConfig]
+T 84 struct - -1 -1 0 confighttp.CookiesConfig
+T 85 optional USVMm 86 -1 0 configoptional.Optional[go.opentelemetry.io/collector/config/confighttp.KeepaliveClientConfig]
+T 86 struct - -1 -1 3 confighttp.KeepaliveClientConfig
+F - 15 IdleConnTimeout idle_conn_timeout
+F - 21 MaxIdleConns max_idle_conns
+F o 21 MaxIdleConnsPerHost max_idle_conns_per_host
+T 87 string T -1 -1 0 otlphttpexporter.EncodingType
+T 88 ptr - 89 -1 0 *forwardconnector.Config
+T 89 struct - -1 -1 0 forwardconnector.Config
+T 90 ptr - 91 -1 0 *zpagesextension.Config
+T 91 struct V -1 -1 3 zpagesextension.Config
+F sn 35 ServerConfig -
+F - 92 Expvar expvar
+F - 93 SupportBundle support_bundle
+T 92 struct - -1 -1 1 zpagesextension.ExpvarConfig
+F - 10 Enabled enabled
+T 93 optional USVMm 94 -1 0 configoptional.Optional[go.opentelemetry.io/collector/extension/zpagesextension.SupportBundleConfig]
+T 94 struct V -1 -1 2 zpagesextension.SupportBundleConfig
+F - 25 ArchiveName archive_name
+F - 95 Gatherers gatherers
+T 95 struct - -1 -1 2 zpagesextension.GatherersConfig
+F - 96 PProf pprof
+F - 98 FeatureGates feature_gates
+T 96 optional USVMm 97 -1 0 configoptional.Optional[go.opentelemetry.io/collector/extension/zpagesextension.PProfConfig]
+T 97 struct - -1 -1 0 zpagesextension.PProfConfig
+T 98 optional USVMm 99 -1 0 configoptional.Optional[go.opentelemetry.io/collector/extension/zpagesextension.FeatureGatesConfig]
+T 99 struct - -1 -1 0 zpagesextension.FeatureGatesConfig
+T 100 struct - -1 -1 3 service.Config
+F - 101 Telemetry telemetry
+F o 102 Extensions extensions
+F - 103 Pipelines pipelines
+T 101 interface - -1 -1 0 component.Config
+T 102 slice - 9 -1 0 extensions.Config
+T 103 map V 104 107 0 pipelines.Config
+T 104 ptr - 105 -1 0 *pipelines.PipelineConfig
+T 105 struct V -1 -1 3 pipelines.PipelineConfig
+F - 106 Receivers receivers
+F - 106 Processors processors
+F - 106 Exporters exporters
+T 106 slice - 9 -1 0 []component.ID
+T 107 struct Tts -1 -1 0 pipeline.ID
+T 108 ptr - 109 -1 0 *otelconftelemetry.Config
+T 109 struct V -1 -1 4 otelconftelemetry.Config
+F - 110 Logs logs
+F - 131 Metrics metrics
+F o 171 Traces traces
+F o 195 Resource resource
+T 110 struct UM -1 -1 12 migration.LogsConfigV030
+F - 111 Level level
+F o 10 Development development
+F - 25 Encoding encoding
+F o 10 DisableCaller disable_caller
+F o 10 DisableStacktrace disable_stacktrace
+F - 112 Sampling sampling
+F - 28 OutputPaths output_paths
+F - 28 ErrorOutputPaths error_output_paths
+F o 114 InitialFields initial_fields
+F o 116 Processors processors
+F o 10 DisableZapResource disable_zap_resource
+F - 10 MigratedFromV02 -
+T 111 int8 Tts -1 -1 0 zapcore.Level
+T 112 ptr - 113 -1 0 *migration.LogsSamplingConfig
+T 113 struct - -1 -1 4 migration.LogsSamplingConfig
+F - 10 Enabled enabled
+F - 15 Tick tick
+F - 21 Initial initial
+F - 21 Thereafter thereafter
+T 114 map - 115 25 0 map[string]interface {}
+T 115 interface - -1 -1 0 interface {}
+T 116 slice - 117 -1 0 []otelconf.LogRecordProcessor
+T 117 struct - -1 -1 3 otelconf.LogRecordProcessor
+F o 118 Batch batch
+F o 129 Simple simple
+F rn 115 AdditionalProperties -
+T 118 ptr - 119 -1 0 *otelconf.BatchLogRecordProcessor
+T 119 struct - -1 -1 5 otelconf.BatchLogRecordProcessor
+F o 120 ExportTimeout export_timeout
+F - 121 Exporter exporter
+F o 120 MaxExportBatchSize max_export_batch_size
+F o 120 MaxQueueSize max_queue_size
+F o 120 ScheduleDelay schedule_delay
+T 120 ptr - 21 -1 0 *int
+T 121 struct - -1 -1 3 otelconf.LogRecordExporter
+F o 122 Console console
+F o 123 OTLP otlp
+F rn 115 AdditionalProperties -
+T 122 map - 115 25 0 otelconf.Console
+T 123 ptr - 124 -1 0 *otelconf.OTLP
+T 124 struct - -1 -1 10 otelconf.OTLP
+F o 125 Certificate certificate
+F o 125 ClientCertificate client_certificate
+F o 125 ClientKey client_key
+F o 125 Compression compression
+F - 125 Endpoint endpoint
+F o 126 Headers headers
+F o 125 HeadersList headers_list
+F o 128 Insecure insecure
+F - 125 Protocol protocol
+F o 120 Timeout timeout
+T 125 ptr - 25 -1 0 *string
+T 126 slice - 127 -1 0 []otelconf.NameStringValuePair
+T 127 struct - -1 -1 2 otelconf.NameStringValuePair
+F - 25 Name name
+F - 125 Value value
+T 128 ptr - 10 -1 0 *bool
+T 129 ptr - 130 -1 0 *otelconf.SimpleLogRecordProcessor
+T 130 struct - -1 -1 1 otelconf.SimpleLogRecordProcessor
+F - 121 Exporter exporter
+T 131 struct UM -1 -1 3 migration.MetricsConfigV030
+F - 62 Level level
+F sn 132 MeterProvider -
+F - 10 MigratedFromV02 -
+T 132 struct - -1 -1 2 otelconf.MeterProvider
+F o 133 Readers readers
+F o 152 Views views
+T 133 slice - 134 -1 0 []otelconf.MetricReader
+T 134 struct - -1 -1 3 otelconf.MetricReader
+F o 135 Periodic periodic
+F o 142 Producers producers
+F o 145 Pull pull
+T 135 ptr - 136 -1 0 *otelconf.PeriodicMetricReader
+T 136 struct - -1 -1 3 otelconf.PeriodicMetricReader
+F - 137 Exporter exporter
+F o 120 Interval interval
+F o 120 Timeout timeout
+T 137 struct - -1 -1 3 otelconf.PushMetricExporter
+F o 122 Console console
+F o 138 OTLP otlp
+F rn 115 AdditionalProperties -
+T 138 ptr - 139 -1 0 *otelconf.OTLPMetric
+T 139 struct - -1 -1 12 otelconf.OTLPMetric
+F o 125 Certificate certificate
+F o 125 ClientCertificate client_certificate
+F o 125 ClientKey client_key
+F o 125 Compression compression
+F o 140 DefaultHistogramAggregation default_histogram_aggregation
+F - 125 Endpoint endpoint
+F o 126 Headers headers
+F o 125 HeadersList headers_list
+F o 128 Insecure insecure
+F - 125 Protocol protocol
+F o 125 TemporalityPreference temporality_preference
+F o 120 Timeout timeout
+T 140 ptr - 141 -1 0 *otelconf.OTLPMetricDefaultHistogramAggregation
+T 141 string - -1 -1 0 otelconf.OTLPMetricDefaultHistogramAggregation
+T 142 slice - 143 -1 0 []otelconf.MetricProducer
+T 143 struct - -1 -1 2 otelconf.MetricProducer
+F o 144 Opencensus opencensus
+F rn 115 AdditionalProperties -
+T 144 map - 115 25 0 otelconf.MetricProducerOpencensus
+T 145 ptr - 146 -1 0 *otelconf.PullMetricReader
+T 146 struct - -1 -1 1 otelconf.PullMetricReader
+F - 147 Exporter exporter
+T 147 struct - -1 -1 2 otelconf.PullMetricExporter
+F o 148 Prometheus prometheus
+F rn 115 AdditionalProperties -
+T 148 ptr - 149 -1 0 *otelconf.Prometheus
+T 149 struct - -1 -1 6 otelconf.Prometheus
+F o 125 Host host
+F o 120 Port port
+F o 150 WithResourceConstantLabels with_resource_constant_labels
+F o 128 WithoutScopeInfo without_scope_info
+F o 128 WithoutTypeSuffix without_type_suffix
+F o 128 WithoutUnits without_units
+T 150 ptr - 151 -1 0 *otelconf.IncludeExclude
+T 151 struct - -1 -1 2 otelconf.IncludeExclude
+F o 28 Excluded excluded
+F o 28 Included included
+T 152 slice - 153 -1 0 []otelconf.View
+T 153 struct - -1 -1 2 otelconf.View
+F o 154 Selector selector
+F o 158 Stream stream
+T 154 ptr - 155 -1 0 *otelconf.ViewSelector
+T 155 struct - -1 -1 6 otelconf.ViewSelector
+F o 125 InstrumentName instrument_name
+F o 156 InstrumentType instrument_type
+F o 125 MeterName meter_name
+F o 125 MeterSchemaUrl meter_schema_url
+F o 125 MeterVersion meter_version
+F o 125 Unit unit
+T 156 ptr - 157 -1 0 *otelconf.ViewSelectorInstrumentType
+T 157 string - -1 -1 0 otelconf.ViewSelectorInstrumentType
+T 158 ptr - 159 -1 0 *otelconf.ViewStream
+T 159 struct - -1 -1 4 otelconf.ViewStream
+F o 160 Aggregation aggregation
+F o 150 AttributeKeys attribute_keys
+F o 125 Description description
+F o 125 Name name
+T 160 ptr - 161 -1 0 *otelconf.ViewStreamAggregation
+T 161 struct - -1 -1 6 otelconf.ViewStreamAggregation
+F o 162 Base2ExponentialBucketHistogram base2_exponential_bucket_histogram
+F o 164 Default default
+F o 165 Drop drop
+F o 166 ExplicitBucketHistogram explicit_bucket_histogram
+F o 169 LastValue last_value
+F o 170 Sum sum
+T 162 ptr - 163 -1 0 *otelconf.ViewStreamAggregationBase2ExponentialBucketHistogram
+T 163 struct - -1 -1 3 otelconf.ViewStreamAggregationBase2ExponentialBucketHistogram
+F o 120 MaxScale max_scale
+F o 120 MaxSize max_size
+F o 128 RecordMinMax record_min_max
+T 164 map - 115 25 0 otelconf.ViewStreamAggregationDefault
+T 165 map - 115 25 0 otelconf.ViewStreamAggregationDrop
+T 166 ptr - 167 -1 0 *otelconf.ViewStreamAggregationExplicitBucketHistogram
+T 167 struct - -1 -1 2 otelconf.ViewStreamAggregationExplicitBucketHistogram
+F o 168 Boundaries boundaries
+F o 128 RecordMinMax record_min_max
+T 168 slice - 68 -1 0 []float64
+T 169 map - 115 25 0 otelconf.ViewStreamAggregationLastValue
+T 170 map - 115 25 0 otelconf.ViewStreamAggregationSum
+T 171 struct UM -1 -1 4 migration.TracesConfigV030
+F - 62 Level level
+F - 28 Propagators propagators
+F sn 172 TracerProvider -
+F - 10 MigratedFromV02 -
+T 172 struct - -1 -1 3 otelconf.TracerProvider
+F o 173 Limits limits
+F o 175 Processors processors
+F o 184 Sampler sampler
+T 173 ptr - 174 -1 0 *otelconf.SpanLimits
+T 174 struct - -1 -1 6 otelconf.SpanLimits
+F o 120 AttributeCountLimit attribute_count_limit
+F o 120 AttributeValueLengthLimit attribute_value_length_limit
+F o 120 EventAttributeCountLimit event_attribute_count_limit
+F o 120 EventCountLimit event_count_limit
+F o 120 LinkAttributeCountLimit link_attribute_count_limit
+F o 120 LinkCountLimit link_count_limit
+T 175 slice - 176 -1 0 []otelconf.SpanProcessor
+T 176 struct - -1 -1 3 otelconf.SpanProcessor
+F o 177 Batch batch
+F o 182 Simple simple
+F rn 115 AdditionalProperties -
+T 177 ptr - 178 -1 0 *otelconf.BatchSpanProcessor
+T 178 struct - -1 -1 5 otelconf.BatchSpanProcessor
+F o 120 ExportTimeout export_timeout
+F - 179 Exporter exporter
+F o 120 MaxExportBatchSize max_export_batch_size
+F o 120 MaxQueueSize max_queue_size
+F o 120 ScheduleDelay schedule_delay
+T 179 struct - -1 -1 4 otelconf.SpanExporter
+F o 122 Console console
+F o 123 OTLP otlp
+F o 180 Zipkin zipkin
+F rn 115 AdditionalProperties -
+T 180 ptr - 181 -1 0 *otelconf.Zipkin
+T 181 struct - -1 -1 2 otelconf.Zipkin
+F - 125 Endpoint endpoint
+F o 120 Timeout timeout
+T 182 ptr - 183 -1 0 *otelconf.SimpleSpanProcessor
+T 183 struct - -1 -1 1 otelconf.SimpleSpanProcessor
+F - 179 Exporter exporter
+T 184 ptr - 185 -1 0 *otelconf.Sampler
+T 185 struct - -1 -1 6 otelconf.Sampler
+F o 186 AlwaysOff always_off
+F o 187 AlwaysOn always_on
+F o 188 JaegerRemote jaeger_remote
+F o 190 ParentBased parent_based
+F o 192 TraceIDRatioBased trace_id_ratio_based
+F rn 115 AdditionalProperties -
+T 186 map - 115 25 0 otelconf.SamplerAlwaysOff
+T 187 map - 115 25 0 otelconf.SamplerAlwaysOn
+T 188 ptr - 189 -1 0 *otelconf.SamplerJaegerRemote
+T 189 struct - -1 -1 3 otelconf.SamplerJaegerRemote
+F o 125 Endpoint endpoint
+F o 184 InitialSampler initial_sampler
+F o 120 Interval interval
+T 190 ptr - 191 -1 0 *otelconf.SamplerParentBased
+T 191 struct - -1 -1 5 otelconf.SamplerParentBased
+F o 184 LocalParentNotSampled local_parent_not_sampled
+F o 184 LocalParentSampled local_parent_sampled
+F o 184 RemoteParentNotSampled remote_parent_not_sampled
+F o 184 RemoteParentSampled remote_parent_sampled
+F o 184 Root root
+T 192 ptr - 193 -1 0 *otelconf.SamplerTraceIDRatioBased
+T 193 struct - -1 -1 1 otelconf.SamplerTraceIDRatioBased
+F o 194 Ratio ratio
+T 194 ptr - 68 -1 0 *float64
+T 195 struct V -1 -1 3 migration.ResourceConfigV030
+F sn 196 Resource -
+F o 205 DetectionDevelopment detection/development
+F rn 114 LegacyAttributes -
+T 196 struct - -1 -1 4 otelconf.Resource
+F o 197 Attributes attributes
+F o 125 AttributesList attributes_list
+F o 201 Detectors detectors
+F o 125 SchemaUrl schema_url
+T 197 slice - 198 -1 0 []otelconf.AttributeNameValue
+T 198 struct - -1 -1 3 otelconf.AttributeNameValue
+F - 25 Name name
+F o 199 Type type
+F - 115 Value value
+T 199 ptr - 200 -1 0 *otelconf.AttributeNameValueType
+T 200 struct - -1 -1 1 otelconf.AttributeNameValueType
+F un 115 Value -
+T 201 ptr - 202 -1 0 *otelconf.Detectors
+T 202 struct - -1 -1 1 otelconf.Detectors
+F o 203 Attributes attributes
+T 203 ptr - 204 -1 0 *otelconf.DetectorsAttributes
+T 204 struct - -1 -1 2 otelconf.DetectorsAttributes
+F o 28 Excluded excluded
+F o 28 Included included
+T 205 ptr - 206 -1 0 *x.ExperimentalResourceDetection
+T 206 struct - -1 -1 2 x.ExperimentalResourceDetection
+F o 207 Attributes attributes
+F o 209 Detectors detectors
+T 207 ptr - 208 -1 0 *x.IncludeExclude
+T 208 struct - -1 -1 2 x.IncludeExclude
+F o 28 Excluded excluded
+F o 28 Included included
+T 209 slice - 210 -1 0 []x.ExperimentalResourceDetector
+T 210 struct - -1 -1 11 x.ExperimentalResourceDetector
+F o 211 AWSEC2 aws.ec2
+F o 212 GCP gcp
+F o 213 AWSECS aws.ecs
+F o 214 AWSEKS aws.eks
+F o 215 AWSLambda aws.lambda
+F o 216 AzureVM azure.vm
+F o 217 Container container
+F o 218 Host host
+F o 219 Process process
+F o 220 Service service
+F rn 114 AdditionalProperties -
+T 211 map - 115 25 0 x.ExperimentalAWSEC2ResourceDetector
+T 212 map - 115 25 0 x.ExperimentalGCPResourceDetector
+T 213 map - 115 25 0 x.ExperimentalAWSECSResourceDetector
+T 214 map - 115 25 0 x.ExperimentalAWSEKSResourceDetector
+T 215 map - 115 25 0 x.ExperimentalAWSLambdaResourceDetector
+T 216 map - 115 25 0 x.ExperimentalAzureVMResourceDetector
+T 217 map - 115 25 0 x.ExperimentalContainerResourceDetector
+T 218 map - 115 25 0 x.ExperimentalHostResourceDetector
+T 219 map - 115 25 0 x.ExperimentalProcessResourceDetector
+T 220 map - 115 25 0 x.ExperimentalServiceResourceDetector
+T 221 struct - -1 -1 3 main.tracesConfigV020
+F - 62 Level level
+F - 28 Propagators propagators
+F - 222 Processors processors
+T 222 slice - 223 -1 0 []otelconf.SpanProcessor
+T 223 struct - -1 -1 3 otelconf.SpanProcessor
+F o 224 Batch batch
+F o 233 Simple simple
+F un 115 AdditionalProperties -
+T 224 ptr - 225 -1 0 *otelconf.BatchSpanProcessor
+T 225 struct - -1 -1 5 otelconf.BatchSpanProcessor
+F o 120 ExportTimeout export_timeout
+F - 226 Exporter exporter
+F o 120 MaxExportBatchSize max_export_batch_size
+F o 120 MaxQueueSize max_queue_size
+F o 120 ScheduleDelay schedule_delay
+T 226 struct - -1 -1 4 otelconf.SpanExporter
+F o 227 Console console
+F o 228 OTLP otlp
+F o 231 Zipkin zipkin
+F un 115 AdditionalProperties -
+T 227 map - 115 25 0 otelconf.Console
+T 228 ptr - 229 -1 0 *otelconf.OTLP
+T 229 struct - -1 -1 9 otelconf.OTLP
+F o 125 Certificate certificate
+F o 125 ClientCertificate client_certificate
+F o 125 ClientKey client_key
+F o 125 Compression compression
+F - 25 Endpoint endpoint
+F o 230 Headers headers
+F o 128 Insecure insecure
+F - 25 Protocol protocol
+F o 120 Timeout timeout
+T 230 map - 25 25 0 otelconf.Headers
+T 231 ptr - 232 -1 0 *otelconf.Zipkin
+T 232 struct - -1 -1 2 otelconf.Zipkin
+F - 25 Endpoint endpoint
+F o 120 Timeout timeout
+T 233 ptr - 234 -1 0 *otelconf.SimpleSpanProcessor
+T 234 struct - -1 -1 1 otelconf.SimpleSpanProcessor
+F - 226 Exporter exporter
+T 235 struct - -1 -1 2 main.metricsConfigV020
+F - 62 Level level
+F - 236 Readers readers
+T 236 slice - 237 -1 0 []otelconf.MetricReader
+T 237 struct - -1 -1 2 otelconf.MetricReader
+F o 238 Periodic periodic
+F o 249 Pull pull
+T 238 ptr - 239 -1 0 *otelconf.PeriodicMetricReader
+T 239 struct - -1 -1 3 otelconf.PeriodicMetricReader
+F - 240 Exporter exporter
+F o 120 Interval interval
+F o 120 Timeout timeout
+T 240 struct - -1 -1 4 otelconf.MetricExporter
+F o 227 Console console
+F o 241 OTLP otlp
+F o 245 Prometheus prometheus
+F un 115 AdditionalProperties -
+T 241 ptr - 242 -1 0 *otelconf.OTLPMetric
+T 242 struct - -1 -1 11 otelconf.OTLPMetric
+F o 125 Certificate certificate
+F o 125 ClientCertificate client_certificate
+F o 125 ClientKey client_key
+F o 125 Compression compression
+F o 243 DefaultHistogramAggregation default_histogram_aggregation
+F - 25 Endpoint endpoint
+F o 230 Headers headers
+F o 128 Insecure insecure
+F - 25 Protocol protocol
+F o 125 TemporalityPreference temporality_preference
+F o 120 Timeout timeout
+T 243 ptr - 244 -1 0 *otelconf.OTLPMetricDefaultHistogramAggregation
+T 244 string - -1 -1 0 otelconf.OTLPMetricDefaultHistogramAggregation
+T 245 ptr - 246 -1 0 *otelconf.Prometheus
+T 246 struct - -1 -1 6 otelconf.Prometheus
+F o 125 Host host
+F o 120 Port port
+F o 247 WithResourceConstantLabels with_resource_constant_labels
+F o 128 WithoutScopeInfo without_scope_info
+F o 128 WithoutTypeSuffix without_type_suffix
+F o 128 WithoutUnits without_units
+T 247 ptr - 248 -1 0 *otelconf.IncludeExclude
+T 248 struct - -1 -1 2 otelconf.IncludeExclude
+F o 28 Excluded excluded
+F o 28 Included included
+T 249 ptr - 250 -1 0 *otelconf.PullMetricReader
+T 250 struct - -1 -1 1 otelconf.PullMetricReader
+F - 240 Exporter exporter
+T 251 struct - -1 -1 10 main.logsConfigV020
+F - 111 Level level
+F - 10 Development development
+F - 25 Encoding encoding
+F - 10 DisableCaller disable_caller
+F - 10 DisableStacktrace disable_stacktrace
+F - 112 Sampling sampling
+F - 28 OutputPaths output_paths
+F - 28 ErrorOutputPaths error_output_paths
+F - 114 InitialFields initial_fields
+F - 252 Processors processors
+T 252 slice - 253 -1 0 []otelconf.LogRecordProcessor
+T 253 struct - -1 -1 3 otelconf.LogRecordProcessor
+F o 254 Batch batch
+F o 257 Simple simple
+F un 115 AdditionalProperties -
+T 254 ptr - 255 -1 0 *otelconf.BatchLogRecordProcessor
+T 255 struct - -1 -1 5 otelconf.BatchLogRecordProcessor
+F o 120 ExportTimeout export_timeout
+F - 256 Exporter exporter
+F o 120 MaxExportBatchSize max_export_batch_size
+F o 120 MaxQueueSize max_queue_size
+F o 120 ScheduleDelay schedule_delay
+T 256 struct - -1 -1 3 otelconf.LogRecordExporter
+F o 227 Console console
+F o 228 OTLP otlp
+F un 115 AdditionalProperties -
+T 257 ptr - 258 -1 0 *otelconf.SimpleLogRecordProcessor
+T 258 struct - -1 -1 1 otelconf.SimpleLogRecordProcessor
+F - 256 Exporter exporter
+T 259 map - 114 9 0 map[component.ID]map[string]interface {}
+T 260 map - 27 25 0 main.opaqueMap
+C receivers nop nop|go.opentelemetry.io/collector/receiver/nopreceiver v0.167.0|Beta,Beta,Beta
+D receivers/nop 0 P {
+C receivers otlp otlp|go.opentelemetry.io/collector/receiver/otlpreceiver v0.167.0|Stable,Stable,Stable
+D receivers/otlp 2 P { { O1 { O0 { s"" bfalse O2 { O2 { i0 bfalse O2 { i0 i0 i0 i0 i0 O0 { s"" u0 i0 N i524288 O0 { s"" bfalse { s"" s"" s"" s"" N bfalse N bfalse s"" s"" s"" s"" i0 { s"" bfalse s"" s"" i0 { { i0 s"localhost:4317" s"tcp" O1 { { { { i0 s"localhost:4318" s"tcp" O0 { s"" bfalse { s"" s"" s"" s"" N bfalse N bfalse s"" s"" s"" s"" i0 { s"" bfalse s"" s"" O0 { N N N i0 O0 { { s"" N O0 { s"" i0 bfalse N N i0 i0 i0 N O2 { i60000000000 s"/v1/traces" s"/v1/metrics" s"/v1/logs"
+C processors batch batch|go.opentelemetry.io/collector/processor/batchprocessor v0.167.0|Deprecated,Deprecated,Deprecated
+D processors/batch 46 P { i200000000 u8192 u0 N u1000
+C processors memory_limiter memory_limiter|go.opentelemetry.io/collector/processor/memorylimiterprocessor v0.167.0|Beta,Beta,Beta
+D processors/memory_limiter 48 P { i0 i10000000000 i0 i30000000000 i30000000000 O2 { u0 u0 u0 u0
+C processors queue_batch queue_batch|go.opentelemetry.io/collector/processor/queuebatchprocessor v0.167.0|Beta,Beta,Beta
+D processors/queue_batch 52 P { bfalse s"requests" i10 btrue O0 s"" i1 O2 { i200000000 s"items" i8192 i0 { N i10000 i90000000000
+C exporters debug debug|go.opentelemetry.io/collector/exporter/debugexporter v0.167.0|Alpha,Alpha,Alpha
+D exporters/debug 60 P { i0 i2 i1 btrue N O1 { bfalse s"requests" i1000 bfalse O0 s"" i10 O1 { i200000000 s"items" i8192 i0 { N i10000 i90000000000
+C exporters nop nop|go.opentelemetry.io/collector/exporter/nopexporter v0.167.0|Beta,Beta,Beta
+D exporters/nop 0 P {
+C exporters otlp otlp_grpc|go.opentelemetry.io/collector/exporter/otlpexporter v0.167.0|Stable,Stable,Stable
+D exporters/otlp 64 P { { i5000000000 O2 { bfalse s"requests" i1000 bfalse O0 s"" i10 O1 { i200000000 s"items" i8192 i0 { N i10000 i90000000000 { btrue i5000000000 i300000000000 i30000000000 f1.5 f0.5 { O0 { s"" s"" s"round_robin" O0 { bfalse s"gzip" s"" N O0 { bfalse i0 i0 O0 { s"" N i0 { bfalse bfalse s"" { s"" s"" s"" s"" N bfalse N bfalse s"" s"" s"" s"" i0 { s"" bfalse s"" s"" s"" bfalse i524288
+C exporters otlp_grpc otlp_grpc|go.opentelemetry.io/collector/exporter/otlpexporter v0.167.0|Stable,Stable,Stable
+D exporters/otlp_grpc 64 P { { i5000000000 O2 { bfalse s"requests" i1000 bfalse O0 s"" i10 O1 { i200000000 s"items" i8192 i0 { N i10000 i90000000000 { btrue i5000000000 i300000000000 i30000000000 f1.5 f0.5 { O0 { s"" s"" s"round_robin" O0 { bfalse s"gzip" s"" N O0 { bfalse i0 i0 O0 { s"" N i0 { bfalse bfalse s"" { s"" s"" s"" s"" N bfalse N bfalse s"" s"" s"" s"" i0 { s"" bfalse s"" s"" s"" bfalse i524288
+C exporters otlp_http otlp_http|go.opentelemetry.io/collector/exporter/otlphttpexporter v0.167.0|Stable,Stable,Stable
+D exporters/otlp_http 76 P { { O0 { s"" s"" s"" { bfalse bfalse s"" { s"" s"" s"" s"" N bfalse N bfalse s"" s"" s"" s"" i0 { s"" bfalse s"" s"" i0 i524288 i30000000000 N O0 { s"" s"gzip" { i0 i0 O0 { i0 s"" i0 i0 O0 { btrue N O2 { i90000000000 i100 i0 O2 { bfalse s"requests" i1000 bfalse O0 s"" i10 O1 { i200000000 s"items" i8192 i0 { N i10000 i90000000000 { btrue i5000000000 i300000000000 i30000000000 f1.5 f0.5 s"" s"" s"" s"" s"proto"
+C exporters otlphttp otlp_http|go.opentelemetry.io/collector/exporter/otlphttpexporter v0.167.0|Stable,Stable,Stable
+D exporters/otlphttp 76 P { { O0 { s"" s"" s"" { bfalse bfalse s"" { s"" s"" s"" s"" N bfalse N bfalse s"" s"" s"" s"" i0 { s"" bfalse s"" s"" i0 i524288 i30000000000 N O0 { s"" s"gzip" { i0 i0 O0 { i0 s"" i0 i0 O0 { btrue N O2 { i90000000000 i100 i0 O2 { bfalse s"requests" i1000 bfalse O0 s"" i10 O1 { i200000000 s"items" i8192 i0 { N i10000 i90000000000 { btrue i5000000000 i300000000000 i30000000000 f1.5 f0.5 s"" s"" s"" s"" s"proto"
+C connectors forward forward|go.opentelemetry.io/collector/connector/forwardconnector v0.167.0|Beta,Undefined,Undefined,Undefined,Beta,Undefined,Undefined,Undefined,Beta
+D connectors/forward 88 P {
+C extensions memory_limiter memory_limiter|go.opentelemetry.io/collector/extension/memorylimiterextension v0.167.0|Beta
+D extensions/memory_limiter 48 P { i0 i10000000000 i0 i30000000000 i30000000000 O2 { u0 u0 u0 u0
+C extensions zpages zpages|go.opentelemetry.io/collector/extension/zpagesextension v0.167.0|Beta
+D extensions/zpages 90 P { { { { i0 s"localhost:55679" s"tcp" O0 { s"" bfalse { s"" s"" s"" s"" N bfalse N bfalse s"" s"" s"" s"" i0 { s"" bfalse s"" s"" O0 { N N N i0 O0 { { s"" N O0 { s"" i0 bfalse N N i0 i60000000000 i30000000000 N O2 { i60000000000 { bfalse O1 { s"" { O2 { O2 {
+D service 100 { I108 P { { i0 bfalse s"console" bfalse bfalse P { btrue i10000000000 i10 i100 L1 s"stderr" L1 s"stderr" N N bfalse bfalse { i1 { L1 { N N P { { P { P s"localhost" P i8888 N P btrue P btrue P btrue N N bfalse { i0 N { N N N bfalse { { N N N P s"https://opentelemetry.io/schemas/1.40.0" N N N N
+D telemetry/traces_v02 221 { i0 N N
+D telemetry/metrics_v02 235 { i0 N
+D telemetry/logs_v02 251 { i0 bfalse s"" bfalse bfalse N N N N N
+D raw_configs 259 N
+D opaque_map 260 N
+D exporters/otlp@pkg.exporterhelper.queueBatchEnabled 64 P { { i5000000000 O2 { bfalse s"requests" i1000 bfalse O0 s"" i10 O2 { i200000000 s"items" i8192 i0 { N i10000 i90000000000 { btrue i5000000000 i300000000000 i30000000000 f1.5 f0.5 { O0 { s"" s"" s"round_robin" O0 { bfalse s"gzip" s"" N O0 { bfalse i0 i0 O0 { s"" N i0 { bfalse bfalse s"" { s"" s"" s"" s"" N bfalse N bfalse s"" s"" s"" s"" i0 { s"" bfalse s"" s"" s"" bfalse i524288
+D exporters/otlp_grpc@pkg.exporterhelper.queueBatchEnabled 64 P { { i5000000000 O2 { bfalse s"requests" i1000 bfalse O0 s"" i10 O2 { i200000000 s"items" i8192 i0 { N i10000 i90000000000 { btrue i5000000000 i300000000000 i30000000000 f1.5 f0.5 { O0 { s"" s"" s"round_robin" O0 { bfalse s"gzip" s"" N O0 { bfalse i0 i0 O0 { s"" N i0 { bfalse bfalse s"" { s"" s"" s"" s"" N bfalse N bfalse s"" s"" s"" s"" i0 { s"" bfalse s"" s"" s"" bfalse i524288
+D exporters/otlp_http@pkg.exporterhelper.queueBatchEnabled 76 P { { O0 { s"" s"" s"" { bfalse bfalse s"" { s"" s"" s"" s"" N bfalse N bfalse s"" s"" s"" s"" i0 { s"" bfalse s"" s"" i0 i524288 i30000000000 N O0 { s"" s"gzip" { i0 i0 O0 { i0 s"" i0 i0 O0 { btrue N O2 { i90000000000 i100 i0 O2 { bfalse s"requests" i1000 bfalse O0 s"" i10 O2 { i200000000 s"items" i8192 i0 { N i10000 i90000000000 { btrue i5000000000 i300000000000 i30000000000 f1.5 f0.5 s"" s"" s"" s"" s"proto"
+D exporters/otlphttp@pkg.exporterhelper.queueBatchEnabled 76 P { { O0 { s"" s"" s"" { bfalse bfalse s"" { s"" s"" s"" s"" N bfalse N bfalse s"" s"" s"" s"" i0 { s"" bfalse s"" s"" i0 i524288 i30000000000 N O0 { s"" s"gzip" { i0 i0 O0 { i0 s"" i0 i0 O0 { btrue N O2 { i90000000000 i100 i0 O2 { bfalse s"requests" i1000 bfalse O0 s"" i10 O2 { i200000000 s"items" i8192 i0 { N i10000 i90000000000 { btrue i5000000000 i300000000000 i30000000000 f1.5 f0.5 s"" s"" s"" s"" s"proto"

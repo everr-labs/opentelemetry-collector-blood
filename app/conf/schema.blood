@@ -1,0 +1,306 @@
+/// The config types and defaults of every component, and the typed tree a config decodes into.
+namespace otelcol.conf
+
+@derive(Copy, Eq)
+pub enum Kind { Bool, Int, Uint, Float, Text, Struct, Ptr, Slice, Map, Iface, Optional }
+
+pub struct Field {
+    pub ty: u64
+    /// Go field name.
+    pub name: str
+    /// Key in the YAML.
+    pub key: str
+    pub omit_empty: bool = false
+    pub squash: bool = false
+    pub remain: bool = false
+    pub untagged: bool = false
+}
+
+pub struct Type {
+    pub kind: Kind
+    /// Width of an integer kind.
+    pub bits: u32 = 64
+    pub elem: u64 = 0
+    pub key: u64 = 0
+    pub name: str = ""
+    pub fields: Vec<Field> = []
+    /// Reads itself from text, from a map, or writes itself as text.
+    pub from_text: bool = false
+    pub from_map: bool = false
+    pub to_text: bool = false
+    pub to_map: bool = false
+    pub validates: bool = false
+    pub is_duration: bool = false
+}
+
+/// One decoded value. `ty` says which fields mean anything:
+/// numbers and booleans sit in `num`, text in `text`, and children in `kids`.
+pub struct Cfg {
+    pub ty: u64
+    /// A nil pointer, interface, slice or map.
+    pub nil: bool = false
+    pub num: i64 = 0
+    pub float: f64 = 0.0
+    pub text: str = ""
+    /// Struct fields, pointer target, optional value, slice elements, map values.
+    pub kids: Vec<Cfg> = []
+    /// Map keys in byte order, one per kid.
+    pub keys: Vec<str> = []
+    /// What an `interface{}` holds when it holds no typed config.
+    pub any: Any = Any.Nil
+}
+
+/// `num` of an optional.
+pub const NONE: i64 = 0
+pub const DEFAULT: i64 = 1
+pub const SOME: i64 = 2
+
+pub struct Component {
+    /// `receivers`, `processors`, `exporters`, `connectors` or `extensions`.
+    pub class: str
+    pub name: str
+    /// The name this one is an alias of, or itself.
+    pub canonical: str
+    pub module: str
+    pub stability: Vec<str>
+}
+
+pub struct Gate {
+    pub id: str
+    pub stage: str
+    pub enabled: bool
+    pub from: str
+    pub to: str
+    pub url: str
+    pub about: str
+}
+
+pub struct Schema {
+    pub types: Vec<Type>
+    pub components: Vec<Component>
+    pub gates: Vec<Gate>
+    priv roots: Vec<(str, str)>
+}
+
+/// An owned copy of `s[from..to]`.
+pub fn cut(s: str, from: u64, to: u64) -> str { s[from..to].clone() }
+
+fn number(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+
+fn flags_of(name: str, spec: str, flags: str, elem: str, key: str) -> Type {
+    let t = Type { kind: .Struct, name: name.clone() }
+    match spec {
+        "bool" => t.kind = .Bool,
+        "int" | "int64" => t.kind = .Int,
+        "int32" => {
+            t.kind = .Int
+            t.bits = 32
+        },
+        "int8" => {
+            t.kind = .Int
+            t.bits = 8
+        },
+        "uint32" => {
+            t.kind = .Uint
+            t.bits = 32
+        },
+        "float64" => t.kind = .Float,
+        "string" => t.kind = .Text,
+        "struct" => t.kind = .Struct,
+        "ptr" => t.kind = .Ptr,
+        "slice" => t.kind = .Slice,
+        "map" => t.kind = .Map,
+        "interface" => t.kind = .Iface,
+        "optional" => t.kind = .Optional,
+        _ => assert false,
+    }
+    t.elem = number(elem)
+    t.key = number(key)
+    t.from_text = flags.contains("T")
+    t.from_map = flags.contains("U") && t.kind != .Optional
+    t.to_text = flags.contains("t")
+    t.to_map = flags.contains("M") && t.kind != .Optional
+    t.validates = flags.contains("V")
+    t.is_duration = flags.contains("d")
+    t
+}
+
+pub fn Schema.load() -> Schema {
+    let s = Schema { types: [], components: [], gates: [], roots: [] }
+    for line in SCHEMA_TEXT.lines_views() {
+        if line.len() < 2 { continue }
+        let rest = cut(line, 2, line.len())
+        match line.byte(0) {
+            'G' => {
+                let p = rest.splitn("|", 7)
+                s.gates.push(Gate {
+                    id: p[0].clone(),
+                    stage: p[1].clone(),
+                    enabled: p[2] == "true",
+                    from: p[3].clone(),
+                    to: p[4].clone(),
+                    url: p[5].clone(),
+                    about: p[6].clone(),
+                })
+            },
+            'T' => {
+                let p = rest.splitn(" ", 7)
+                s.types.push(flags_of(p[6], p[1], p[2], p[3], p[4]))
+            },
+            'F' => {
+                let p = rest.splitn(" ", 4)
+                let at = s.types.len() - 1
+                s.types[at].fields.push(Field {
+                    ty: number(p[1]),
+                    name: p[2].clone(),
+                    key: if p[0].contains("n") || p[0].contains("u") { p[2].clone() } else { p[3].clone() },
+                    omit_empty: p[0].contains("o"),
+                    squash: p[0].contains("s"),
+                    remain: p[0].contains("r"),
+                    untagged: p[0].contains("u"),
+                })
+            },
+            'C' => {
+                let halves = rest.splitn("|", 3)
+                let p = halves[0].splitn(" ", 3)
+                s.components.push(Component {
+                    class: p[0].clone(),
+                    name: p[1].clone(),
+                    canonical: p[2].clone(),
+                    module: halves[1].clone(),
+                    stability: halves[2].split(","),
+                })
+            },
+            'D' => {
+                let at = rest.find(" ") ?? rest.len()
+                s.roots.push((cut(rest, 0, at), cut(rest, at + 1, rest.len())))
+            },
+            _ => (),
+        }
+    }
+    s
+}
+
+/// The value a Go variable of type `ty` starts with.
+pub fn Schema.zero(s: Schema, ty: u64) -> Cfg {
+    let t: view Type = s.types[ty]
+    let c = Cfg { ty }
+    match t.kind {
+        .Struct => for f in t.fields { c.kids.push(s.zero(f.ty)) },
+        .Optional => c.kids.push(s.zero(t.elem)),
+        .Ptr | .Slice | .Map | .Iface => c.nil = true,
+        _ => (),
+    }
+    c
+}
+
+/// Reads one value of type `ty` from the default's preorder tokens.
+fn Schema.read_value(s: Schema, src: str, mut at: u64, ty: u64) -> Cfg {
+    while at < src.len() && src.byte(at) == ' ' { at += 1 }
+    let mark = src.byte(at)
+    at += 1
+    let c = Cfg { ty }
+    if mark == 's' {
+        let end = (src.find_from("\"", at + 1)) ?? src.len()
+        c.text = cut(src, at + 1, end)
+        at = end + 1
+        return c
+    }
+    let end = at
+    while end < src.len() && src.byte(end) != ' ' { end += 1 }
+    let word: view str = src[at..end]
+    at = end
+    let t: view Type = s.types[ty]
+    match mark {
+        'b' => c.num = if word == "true" { 1 } else { 0 },
+        'i' | 'u' => c.num = std.num.parse_i64(word) ?? 0,
+        'f' => c.float = std.num.parse_f64(word) ?? 0.0,
+        'N' => c.nil = true,
+        'P' => c.kids.push(s.read_value(src, mut at, t.elem)),
+        'I' => c.kids.push(s.read_value(src, mut at, number(word))),
+        'L' => for _ in 0..number(word) { c.kids.push(s.read_value(src, mut at, t.elem)) },
+        'M' => (),
+        '{' => for f in t.fields { c.kids.push(s.read_value(src, mut at, f.ty)) },
+        'O' => {
+            c.num = std.num.parse_i64(word) ?? 0
+            c.kids.push(s.read_value(src, mut at, t.elem))
+        },
+        _ => assert false,
+    }
+    c
+}
+
+/// The default value registered under `path`, such as `receivers/otlp` or `service`.
+pub fn Schema.default_at(s: Schema, path: str) -> Option<Cfg> {
+    for r in s.roots {
+        if r.0 == path {
+            let at: u64 = 0
+            let gap = r.1.find(" ") ?? r.1.len()
+            let ty = number(r.1[..gap])
+            at = gap
+            return .Some(s.read_value(r.1, mut at, ty))
+        }
+    }
+    .None
+}
+
+pub fn Schema.component(s: Schema, class: str, name: str) -> Option<view Component> {
+    let at = s.components.find_index({ c => c.class == class && c.name == name })
+    if at is .Some(i) { .Some(s.components[i]) } else { .None }
+}
+
+fn Schema.field_index(s: Schema, ty: u64, name: str) -> u64 {
+    let at = s.types[ty].fields.find_index({ f => f.name == name })
+    assert at.is_some()
+    at ?? 0
+}
+
+/// Follows pointers, interfaces and optionals down to the value they hold.
+pub fn Schema.inner(s: Schema, c: Cfg) -> view Cfg {
+    match s.types[c.ty].kind {
+        .Ptr | .Iface | .Optional => if c.kids.len() > 0 { s.inner(c.kids[0]) } else { c },
+        _ => c,
+    }
+}
+
+/// The struct field at a dotted path of Go names, looking through pointers and optionals.
+pub fn Schema.at(s: Schema, c: Cfg, path: str) -> view Cfg {
+    let from = s.inner(c)
+    let dot = path.find(".") ?? path.len()
+    let next: view Cfg = from.kids[s.field_index(from.ty, path[..dot])]
+    if dot == path.len() { next } else { s.at(next, path[dot + 1..]) }
+}
+
+/// Whether the optional, pointer, slice or map at `path` holds a value.
+pub fn Schema.has(s: Schema, c: Cfg, path: str) -> bool {
+    let v = s.at(c, path)
+    if s.types[v.ty].kind is .Optional { v.num == SOME } else { !v.nil }
+}
+
+/// The value at `path`, past any pointers and optionals.
+pub fn Schema.leaf(s: Schema, c: Cfg, path: str) -> view Cfg {
+    let v = s.at(c, path)
+    s.inner(v)
+}
+
+pub fn Schema.text(s: Schema, c: Cfg, path: str) -> view str {
+    let v = s.leaf(c, path)
+    v.text
+}
+
+pub fn Schema.int(s: Schema, c: Cfg, path: str) -> i64 { s.leaf(c, path).num }
+pub fn Schema.uint(s: Schema, c: Cfg, path: str) -> u64 { s.leaf(c, path).num.to_u64() }
+pub fn Schema.flag(s: Schema, c: Cfg, path: str) -> bool { s.leaf(c, path).num != 0 }
+
+test "the embedded schema loads" {
+    let s = Schema.load()
+    assert s.types[0].kind is .Ptr
+    let otlp = s.default_at("receivers/otlp") ?? Cfg { ty: 0 }
+    assert s.text(otlp, "Protocols.GRPC.NetAddr.Endpoint") == "localhost:4317"
+    assert s.at(otlp, "Protocols.GRPC").num == DEFAULT
+    assert s.text(otlp, "Protocols.HTTP.LogsURLPath") == "/v1/logs"
+    let service = s.default_at("service") ?? Cfg { ty: 0 }
+    assert s.text(service, "Telemetry.Logs.Encoding") == "console"
+    assert s.default_at("nothing") is .None
+    for c in s.components { assert s.default_at("${c.class}/${c.name}").is_some() }
+}

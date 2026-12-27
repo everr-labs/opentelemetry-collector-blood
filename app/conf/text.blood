@@ -1,0 +1,183 @@
+/// Values that read themselves from text: ids, levels, transports and the like.
+namespace otelcol.conf
+
+fn bad(move msg: str) -> ConfErr { ConfErr { msg: move msg } }
+
+/// `unicode.IsSpace`.
+fn is_space(c: u32) -> bool {
+    match c {
+        9 | 10 | 11 | 12 | 13 | 32 | 0x85 | 0xa0 | 0x1680 | 0x2028 | 0x2029 | 0x202f | 0x205f | 0x3000 => true,
+        _ => c >= 0x2000 && c <= 0x200a,
+    }
+}
+
+/// `strings.TrimSpace`.
+pub fn trim_space(s: str) -> str {
+    let from: Option<u64> = .None
+    let to: u64 = 0
+    let open = false
+    for (at, c) in s.char_indices() {
+        if open {
+            to = at
+            open = false
+        }
+        if !is_space(c) {
+            if from.is_none() { from = .Some(at) }
+            open = true
+        }
+    }
+    if open { to = s.len() }
+    if from is .Some(f) { cut(s, f, to) } else { "" }
+}
+
+fn is_type_name(s: str) -> bool {
+    if s.len() == 0 || s.len() > 63 || !std.text.is_ascii_alpha(s.byte(0)) { return false }
+    for i in 1..s.len() {
+        let c = s.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '_' { return false }
+    }
+    true
+}
+
+pub fn is_signal(s: str) -> bool { s == "traces" || s == "metrics" || s == "logs" || s == "profiles" }
+
+/// Reads `type[/name]`, giving its canonical text. A pipeline's type is a signal.
+pub fn parse_id(text: str, pipeline: bool) -> str fails { ConfErr } {
+    let (head, tail, named) = before(text, "/")
+    let kind = trim_space(head)
+    if kind == "" {
+        if named { fail bad("in ${quote(text)} id: the part before / should not be empty") }
+        fail bad("id must not be empty")
+    }
+    let name = trim_space(tail)
+    if named {
+        if name == "" { fail bad("in ${quote(text)} id: the part after / should not be empty") }
+        if name.len() > 1024 {
+            fail bad("in ${quote(name)} id: name ${quote(name)} is longer than 1024 characters (${name.len()} characters)")
+        }
+        if !is_component_name(name) {
+            fail bad("in ${quote(name)} id: invalid character(s) in name ${quote(name)}")
+        }
+    }
+    if pipeline {
+        if !is_signal(kind) { fail bad("in ${quote(text)} id: unknown pipeline signal: ${quote(kind)}") }
+    } else if !is_type_name(kind) {
+        fail bad("in ${quote(text)} id: invalid character(s) in type ${quote(kind)}")
+    }
+    if named { "$kind/$name" } else { kind }
+}
+
+/// The type part of a canonical id.
+pub fn id_type(id: str) -> str { cut(id, 0, id.find("/") ?? id.len()) }
+
+/// The name part of a canonical id, empty when it has none.
+pub fn id_name(id: str) -> str {
+    let at = id.find("/") ?? id.len()
+    if at == id.len() { "" } else { cut(id, at + 1, id.len()) }
+}
+
+const TRANSPORTS: [str; 15] = [
+    "tcp", "tcp4", "tcp6", "udp", "udp4", "udp6", "ip", "ip4", "ip6", "unix", "unixgram", "unixpacket",
+    "npipe", "vsock", "",
+]
+const COMPRESSIONS: [str; 9] = ["gzip", "zlib", "deflate", "snappy", "x-snappy-framed", "zstd", "lz4", "none", ""]
+
+fn listed(table: [str], s: str) -> bool {
+    for x in table { if x == s { return true } }
+    false
+}
+
+fn telemetry_level(s: str) -> Option<i64> {
+    match s {
+        "none" => .Some(-1),
+        "basic" => .Some(0),
+        "normal" => .Some(1),
+        "detailed" => .Some(2),
+        _ => .None,
+    }
+}
+
+pub fn telemetry_level_name(n: i64) -> view str {
+    match n {
+        -1 => "None",
+        0 => "Basic",
+        1 => "Normal",
+        2 => "Detailed",
+        _ => "",
+    }
+}
+
+const LOG_LEVELS: [str; 7] = ["debug", "info", "warn", "error", "dpanic", "panic", "fatal"]
+
+fn log_level(s: str) -> Option<i64> {
+    match s {
+        "" => .Some(0),
+        "warning" => .Some(1),
+        _ => {
+            for i in 0..LOG_LEVELS.len() { if LOG_LEVELS[i] == s { return .Some(i.to_i64() - 1) } }
+            .None
+        },
+    }
+}
+
+pub fn log_level_name(n: i64) -> str {
+    if n >= -1 && n <= 5 { LOG_LEVELS[(n + 1).to_u64()].clone() } else { "Level($n)" }
+}
+
+/// `UnmarshalText` of the config type named `name`.
+fn read_text(name: str, text: str, mut out: Cfg) fails { ConfErr } {
+    match name {
+        "component.ID" | "configstorage.ID" => out.text = parse_id(text, false)?,
+        "pipeline.ID" => out.text = parse_id(text, true)?,
+        "confignet.TransportType" => {
+            if !listed(TRANSPORTS, text) { fail bad("unsupported transport type ${quote(text)}") }
+            out.text = text.clone()
+        },
+        "configcompression.Type" => {
+            if !listed(COMPRESSIONS, text) { fail bad("unsupported compression type ${quote(text)}") }
+            out.text = text.clone()
+        },
+        "otlpreceiver.SanitizedURLPath" => {
+            let u = try { parse_url(text)? } catch {
+                BadUrl { msg } => fail bad("invalid HTTP URL path set for signal: $msg"),
+            }
+            out.text = if u.path.starts_with("/") { u.path.clone() } else { "/${u.path}" }
+        },
+        "request.SizerType" => {
+            if text != "items" && text != "bytes" && text != "requests" { fail bad("invalid sizer: ${quote(text)}") }
+            out.text = text.clone()
+        },
+        "otlphttpexporter.EncodingType" => {
+            if text != "proto" && text != "json" { fail bad("invalid encoding type: $text") }
+            out.text = text.clone()
+        },
+        "configtelemetry.Level" => {
+            let lower = std.text.lower(text)
+            let .Some(n) = telemetry_level(lower) else { fail bad("unknown metrics level ${quote(lower)}") }
+            out.num = n
+        },
+        "zapcore.Level" => {
+            let .Some(n) = log_level(std.text.lower(text)) else { fail bad("unrecognized level: ${quote(text)}") }
+            out.num = n
+        },
+        _ => fail bad("no text form for $name"),
+    }
+}
+
+fn id_error(text: str, pipeline: bool) -> str {
+    match (try parse_id(text, pipeline)) {
+        .Ok(id) => "ok $id",
+        .Err(e) => e.msg.clone(),
+    }
+}
+
+test "ids normalize and refuse bad text" {
+    assert id_error(" otlp / a b ", false) == "in \"a b\" id: invalid character(s) in name \"a b\""
+    assert id_error(" otlp / x ", false) == "ok otlp/x"
+    assert id_error("otlp/a/b", false) == "ok otlp/a/b"
+    assert id_error("/x", false) == "in \"/x\" id: the part before / should not be empty"
+    assert id_error("otlp/", false) == "in \"otlp/\" id: the part after / should not be empty"
+    assert id_error("", false) == "id must not be empty"
+    assert id_error("1otlp", false) == "in \"1otlp\" id: invalid character(s) in type \"1otlp\""
+    assert id_error("spans", true) == "in \"spans\" id: unknown pipeline signal: \"spans\""
+}

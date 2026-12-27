@@ -1,0 +1,6 @@
+/// Runs the yamlv4 package over a batch of cases for the oracle to compare.
+Package {
+    name: "yamlpeer"
+    entry: "yamlpeer.main"
+    deps: [Dep { name: "yamlv4", source: .Path { path: "../yamlv4" } }]
+}

@@ -1,0 +1,878 @@
+/// The server: a listener, event-loop threads that own their connections, and worker threads for
+/// calls that block.
+namespace wire
+
+pub struct ServerOptions {
+    /// Full gRPC method names, "/pkg.Service/Method". Others get Go's Unimplemented status.
+    pub methods: Vec<str> = [],
+    /// Event-loop threads; 0 picks from the CPU count.
+    pub reactors: u64 = 0,
+    /// Threads for calls that answered `.Block`; 0 picks.
+    pub workers: u64 = 0,
+    /// Also call the handler with phase `.Head` before the body is read.
+    pub head_phase: bool = false,
+    /// HTTP: hand decoder and body-read failures to the handler as `req.fault`.
+    pub faults_to_handler: bool = false,
+}
+
+/// Limits and times in the form the connections use. Zero or negative is off, unless noted.
+@derive(Copy)
+priv struct Params {
+    max_streams: u32, max_idle: i64, max_age: i64, max_age_grace: i64, ping_time: i64, ping_timeout: i64,
+    min_ping: i64, permit_without_stream: bool,
+    read_timeout: i64, read_header_timeout: i64, write_timeout: i64, tls_timeout: i64, keep_alives: bool,
+    steps: Steps,
+}
+
+/// Where a job's answer goes.
+@derive(Copy)
+priv struct JobTo { reactor: u32, conn: u32, gen: u32, stream: u32 }
+
+priv struct Job {
+    to: JobTo, at: CallAt, head: Head, body: Vec<u8>, peer: Peer, fault: Option<Fault>, cancel: u32,
+}
+
+priv struct Done { to: JobTo, verdict: Verdict, reply: Reply, head: Head, cancel: u32, phase: Phase }
+
+priv struct NewConn { fd: i32, addr: str, ip: str, port: u16 }
+
+priv struct Inbox { conns: Vec<NewConn>, done: Vec<Done> }
+
+priv struct Core {
+    grpc: bool, limit: u64, params: Params, methods: Vec<str>, head_phase: bool, faults_to_handler: bool,
+    include_metadata: bool, response_headers: Vec<Header>, codings: Vec<NamedCoding>, decode: bool, cors: Cors, unix: bool,
+    has_tls: bool, tls: std.sync.Mutex<Vec<ServerTls>>, reactors: u64,
+    inboxes: Vec<std.sync.Mutex<Inbox>>, wakers: Vec<Waker>, queues: Vec<Queue>,
+    jobs: std.sync.Channel<Job>, cancels: Vec<std.sync.Atomic<u32>>,
+    /// 0 running, 1 finishing, 2 closing at once.
+    stopping: std.sync.Atomic<u32>, running: std.sync.Atomic<u32>, over: std.sync.WaitFlag,
+}
+
+/// What one event-loop thread keeps between connections.
+priv struct Cx {
+    now: u64, scratch: Scratch, plain: Vec<u8>, packed: Vec<u8>, reply: Reply, date: str, date_at: i64,
+    key: JobTo, free_cancel: Vec<u32>, last_cancel: u32, stopping: bool,
+}
+
+pub linear struct Server { priv core: std.sync.Shared<Core>, priv loops: Vec<Loop>, priv address: str, priv broken: str }
+
+/// One thread's share of a server. Give it to `serve` on a thread of its own.
+pub linear struct Loop { priv core: std.sync.Shared<Core>, priv index: u64, priv listener: Option<Listener> }
+
+/// Stops a server from any thread.
+pub linear struct Stopper { priv core: std.sync.Shared<Core> }
+
+@inline priv fn or_default(v: i64, unset: i64) -> i64 { if v == 0 { unset } else { v } }
+
+pub fn GrpcServerConfig.validate(c: GrpcServerConfig) -> Option<str> {
+    if c.max_recv_msg_size_mib < 0 || c.max_recv_msg_size_mib > 8_796_093_022_207 {
+        return .Some("invalid max_recv_msg_size_mib value, must be between 0 and 8796093022207: ${c.max_recv_msg_size_mib}")
+    }
+    if c.read_buffer_size < 0 { return .Some("invalid read_buffer_size value: ${c.read_buffer_size}") }
+    if c.write_buffer_size < 0 { return .Some("invalid write_buffer_size value: ${c.write_buffer_size}") }
+    if c.tls is .Some(t) { return t.validate() }
+    .None
+}
+
+pub fn Server.open_grpc(cfg: GrpcServerConfig, opts: ServerOptions) -> Server needs { Host } fails { Error } {
+    let p = Params {
+        max_streams: cfg.max_concurrent_streams, max_idle: 0, max_age: 0, max_age_grace: 0,
+        ping_time: 7_200_000_000_000, ping_timeout: 20_000_000_000, min_ping: 300_000_000_000, permit_without_stream: false,
+        read_timeout: 0, read_header_timeout: 0, write_timeout: 0, tls_timeout: 120_000_000_000, keep_alives: true,
+        steps: steps_of(cfg.read_buffer_size, cfg.write_buffer_size, 16_384),
+    }
+    if cfg.keepalive is .Some(k) {
+        if k.server_parameters is .Some(s) {
+            p.max_idle = s.max_connection_idle
+            p.max_age = s.max_connection_age
+            p.max_age_grace = s.max_connection_age_grace
+            p.ping_time = std.num.max<i64>(or_default(s.time, p.ping_time), SECOND)
+            p.ping_timeout = or_default(s.timeout, p.ping_timeout)
+        }
+        if k.enforcement_policy is .Some(e) {
+            p.min_ping = or_default(e.min_time, p.min_ping)
+            p.permit_without_stream = e.permit_without_stream
+        }
+    }
+    let limit: u64 = if cfg.max_recv_msg_size_mib > 0 { std.num.min<i64>(cfg.max_recv_msg_size_mib, 4095).to_u64() * 1_048_576 } else { 4_194_304 }
+    open_server(true, cfg.net, cfg.tls, ALPN_H2, p, limit, cfg.include_metadata, [], [], false, cors_new(.None), opts)?
+}
+
+pub fn Server.open_http(cfg: HttpServerConfig, opts: ServerOptions) -> Server needs { Host } fails { Error } {
+    let shake: i64 = 0
+    for t in [cfg.read_timeout, cfg.read_header_timeout, cfg.write_timeout] { if t > 0 && (shake == 0 || t < shake) { shake = t } }
+    let p = Params {
+        max_streams: 250, max_idle: 0, max_age: 0, max_age_grace: 0, ping_time: 0, ping_timeout: 0, min_ping: 0,
+        permit_without_stream: true, read_timeout: cfg.read_timeout, read_header_timeout: cfg.read_header_timeout,
+        write_timeout: cfg.write_timeout, tls_timeout: shake, keep_alives: cfg.keep_alives_enabled, steps: steps_of(0, 0, 16_384),
+    }
+    if cfg.keepalive is .Some(k) { p.max_idle = k.idle_timeout }
+    let limit: u64 = if cfg.max_request_body_size > 0 { cfg.max_request_body_size.to_u64() } else { 20_971_520 }
+    let codings = web_codings(cfg.compression_algorithms)
+    let decode = !(cfg.compression_algorithms is .Some(l) && l.is_empty())
+    open_server(false, cfg.net, cfg.tls, ALPN_H2 | ALPN_H1, p, limit, cfg.include_metadata, cfg.response_headers.clone(), move codings, decode, cors_new(cfg.cors), opts)?
+}
+
+priv fn open_server(
+    grpc: bool, net: AddrConfig, tls_cfg: Option<TlsServerConfig>, alpn: u64, params: Params, limit: u64,
+    include_metadata: bool, move response_headers: Vec<Header>, move codings: Vec<NamedCoding>, decode: bool, move cors: Cors, opts: ServerOptions,
+) -> Server needs { Host } fails { Error } {
+    quiet_pipes()
+    let tls: Vec<ServerTls> = Vec.new()
+    // The collector loads the files of a gRPC server before it listens, those of an HTTP server after.
+    if grpc { if tls_cfg is .Some(t) { tls.push(server_tls_open(t, alpn)?) } }
+    let listener = listen_on(net) catch { Error { kind, text } => {
+        for t in tls { Ossl.ctx_free(t.ctx) }
+        fail Error { kind, text }
+    } }
+    if !grpc {
+        if tls_cfg is .Some(t) {
+            tls.push(server_tls_open(t, alpn) catch { Error { kind, text } => {
+                Listener.close(listener)
+                fail Error { kind, text }
+            } })
+        }
+    }
+    let has_tls = !tls.is_empty()
+    let cpus = std.num.max<u64>(Sys.sysconf(if DARWIN { 58 } else { 84 }), 1)
+    let reactors = if opts.reactors > 0 { std.num.min<u64>(opts.reactors, 256) } else { std.num.clamp<u64>(cpus * 2 / 3, 1, 32) }
+    let workers = if opts.workers > 0 { std.num.min<u64>(opts.workers, 4096) } else { 32 }
+    let queues: Vec<Queue> = Vec.new()
+    let wakers: Vec<Waker> = Vec.new()
+    let inboxes: Vec<std.sync.Mutex<Inbox>> = Vec.new_linear()
+    try {
+        for _ in 0..reactors {
+            let q = Queue.open()?
+            wakers.push(Queue.waker(q))
+            queues.push(q)
+        }
+        if listener.broken.is_empty() { Queue.add_listener(queues[0], listener.fd, LISTEN_TOKEN)? }
+    } catch {
+        std.os.Errno { code } => {
+            for q in queues { Queue.close(q) }
+            for t in tls { Ossl.ctx_free(t.ctx) }
+            Listener.close(listener)
+            Vec.drain_with(move inboxes) { move m => let _ = std.sync.Mutex.into_inner(move m); () }
+            fail Error { kind: .Listen, text: "listen: ${sys_error_text(code)}" }
+        }
+    }
+    for _ in 0..reactors { inboxes.push_linear(std.sync.Mutex.new(Inbox { conns: [], done: [] })) }
+    let address = listener.addr.clone()
+    let broken = listener.broken.clone()
+    let unix = !listener.unix_path.is_empty()
+    let core = std.sync.Shared.new(Core {
+        grpc, limit, params, methods: opts.methods.clone(), head_phase: opts.head_phase, faults_to_handler: opts.faults_to_handler,
+        include_metadata, response_headers: move response_headers, codings: move codings, decode, cors: move cors, unix,
+        has_tls, tls: std.sync.Mutex.new(move tls), reactors, inboxes: move inboxes, wakers: move wakers, queues: move queues,
+        jobs: std.sync.Channel.unbounded<Job>(), cancels: Vec.zeroed_atomic_u32(CANCELS * reactors),
+        stopping: std.sync.Atomic.new<u32>(0), running: std.sync.Atomic.new<u32>(reactors.to_u32()), over: std.sync.WaitFlag.new(),
+    })
+    let loops: Vec<Loop> = Vec.new_linear()
+    let first: Option<Listener> = .Some(move listener)
+    for i in 0..reactors + workers {
+        loops.push_linear(Loop { core: core.share(), index: i, listener: std.mem.replace(mut first, .None) })
+    }
+    Server { core: move core, loops: move loops, address: move address, broken: move broken }
+}
+
+priv const LISTEN_TOKEN: u64 = std.u64.MAX - 1
+/// Cancel flags per event loop. Slot 0 of each is the one shared by jobs that find none free.
+priv const CANCELS: u64 = 4096
+
+// ---- jobs ----
+
+/// Hands a call to the workers. Returns its cancel flag's index.
+priv fn submit(core: Core, mut free: Vec<u32>, to: JobTo, at: CallAt, mut head: Head, body: [u8], peer: Peer, move fault: Option<Fault>) -> u32 {
+    let cancel = free.try_pop() ?? (to.reactor.to_u64() * CANCELS).to_u32()
+    core.cancels[cancel.to_u64()].store(0, .Release)
+    let own = std.mem.replace(mut head, head_new())
+    match core.jobs.send(Job { to, at, head: move own, body: body.to_vec(), peer: peer.clone(), fault: move fault, cancel }) { _ => () }
+    cancel
+}
+
+priv fn cancel_job(core: Core, cancel: u32) {
+    if cancel.to_u64() % CANCELS != 0 { core.cancels[cancel.to_u64()].store(1, .Release) }
+}
+
+/// Puts something in an event loop's inbox, waking it only when it may be asleep.
+priv fn post(core: Core, reactor: u64, move conn: Option<NewConn>, move done: Option<Done>) needs { Sys } {
+    let was_empty = std.sync.Mutex.with(core.inboxes[reactor]) { mut b =>
+        let empty = b.conns.is_empty() && b.done.is_empty()
+        if move conn is .Some(c) { b.conns.push(move c) }
+        if move done is .Some(d) { b.done.push(move d) }
+        empty
+    }
+    if was_empty { Waker.wake(core.wakers[reactor]) }
+}
+
+priv fn worker(core: Core, handle: (Request, mut Reply) -> Verdict) needs { Host } {
+    let reply = reply_new()
+    loop {
+        let job: Job = try { core.jobs.recv()? } catch { std.sync.ChannelClosed => break }
+        let at = job.at
+        if at.proto == .Grpc { reply_clear(mut reply) } else { let _ = web_begin(core, job.head, mut reply) }
+        let verdict: Verdict = .Done
+        if !flag_set(core.cancels[job.cancel.to_u64()]) {
+            let req = Request {
+                phase: at.phase, proto: at.proto, method: job.head.method, path: job.head.path, query: job.head.query,
+                host: job.head.host, headers: job.head.headers, body: job.body, peer: job.peer,
+                deadline_ns: if at.deadline == NEVER { .None } else { .Some(at.deadline) },
+                fault: match job.fault { .Some(f) => .Some(f), .None => .None },
+                raw_size: job.head.raw, may_block: true, cancel: .Some(core.cancels[job.cancel.to_u64()]), metadata: core.include_metadata,
+            }
+            verdict = handle(req, mut reply)
+            if verdict == .Block {
+                verdict = .Done
+                if at.proto == .Grpc { reply.fail_with(GRPC_INTERNAL, "handler cannot block again") } else { reply.http_error(500, "Internal Server Error") }
+            }
+        }
+        let Job { to, head, cancel, .. } = move job
+        let done = Done { to, verdict, reply: std.mem.replace(mut reply, reply_new()), head: move head, cancel, phase: at.phase }
+        post(core, to.reactor.to_u64(), .None, .Some(move done))
+        continue
+    }
+}
+
+// ---- event loop ----
+
+@derive(Copy, Eq)
+priv enum Stage { Tls, H1, H2, Linger }
+
+priv struct Conn {
+    used: bool, gen: u32, sock: Sock, stage: Stage, peer: Peer, sniffed: bool,
+    /// Input that is not a whole message yet, or that waits because output or a worker is behind.
+    carry: std.bytes.Bytes, stalled: bool, more: bool,
+    /// The system has reported the peer's end of stream; it may still be behind unread data.
+    ending: bool,
+    tx: std.bytes.Bytes, tx_at: u64, blocked: bool, eof: bool, dead: bool,
+    h1: H1, h2: Vec<H2>, close_at: u64, timer_at: u64,
+}
+
+@derive(Copy)
+priv struct Timer { at: u64, conn: u32, gen: u32 }
+
+priv fn timer_push(mut h: Vec<Timer>, t: Timer) {
+    h.push(t)
+    let i = h.len() - 1
+    while i > 0 {
+        let up = (i - 1) / 2
+        if h[up].at <= h[i].at { break }
+        h.swap(i, up)
+        i = up
+    }
+}
+
+priv fn timer_pop(mut h: Vec<Timer>) {
+    let last = h.len() - 1
+    h.swap(0, last)
+    h.truncate(last)
+    let i: u64 = 0
+    loop {
+        let l = i * 2 + 1
+        if l >= last { break }
+        let m = if l + 1 < last && h[l + 1].at < h[l].at { l + 1 } else { l }
+        if h[i].at <= h[m].at { break }
+        h.swap(i, m)
+        i = m
+        continue
+    }
+}
+
+/// Whether the connection is still there and has no newer entry.
+priv fn timer_current(t: Timer, conns: Vec<Conn>) -> bool {
+    let i = t.conn.to_u64()
+    i < conns.len() && conns[i].used && conns[i].gen == t.gen && conns[i].timer_at == t.at
+}
+
+/// Drops the entries of connections that are gone or have a newer one.
+priv fn timers_sweep(mut h: Vec<Timer>, conns: Vec<Conn>) {
+    let kept: Vec<Timer> = []
+    for t in h { if timer_current(t, conns) { timer_push(mut kept, t) } }
+    std.mem.swap(mut h, mut kept)
+}
+
+priv const RX_SIZE: u64 = 2_097_152
+priv const READ_STEP: u64 = 262_144
+priv const LINGER_NS: u64 = 500_000_000
+/// How long both Go HTTP/2 servers leave a finished connection open for the client to read the
+/// GOAWAY and hang up itself.
+priv const H2_LINGER_NS: u64 = 1_000_000_000
+
+/// Runs one share of a server until the server stops. `handle` is called for every request; see
+/// `Verdict` for its answers.
+pub fn serve(move l: Loop, handle: (Request, mut Reply) -> Verdict) needs { Host } {
+    let Loop { core, index, listener } = move l
+    std.sync.Shared.with(core) { c =>
+        if index < c.reactors { reactor(c, index, listener, handle) } else { worker(c, handle) }
+    }
+    core_release(move core)
+}
+
+priv fn core_release(move core: std.sync.Shared<Core>) needs { Sys, Ossl } {
+    std.sync.Shared.release_with(move core) { move c =>
+        let Core { tls, inboxes, queues, jobs, .. } = move c
+        for t in std.sync.Mutex.into_inner(move tls) { Ossl.ctx_free(t.ctx) }
+        Vec.drain_with(move inboxes) { move m =>
+            let b = std.sync.Mutex.into_inner(move m)
+            for n in b.conns { let _ = Sys.close(n.fd) }
+        }
+        for q in queues { Queue.close(q) }
+        std.sync.Channel.release(move jobs)
+    }
+}
+
+priv fn reactor(core: Core, index: u64, listener: Option<Listener>, handle: (Request, mut Reply) -> Verdict) needs { Host } {
+    let q = Queue.reopen(core.queues[index])
+    let conns: Vec<Conn> = Vec.new()
+    let free: Vec<u32> = Vec.new()
+    let timers: Vec<Timer> = Vec.new()
+    let events: Vec<Event> = Vec.new()
+    let ready: Vec<u32> = Vec.new()
+    let rx: std.bytes.Bytes = std.bytes.Bytes.zeroed(std.num.max<u64>(RX_SIZE, RX_SIZE / 2 + core.params.steps.read))
+    let live: u64 = 0
+    let turn: u64 = 0
+    let listening = listener is .Some(_)
+    let phase: u32 = 0
+    let cx = Cx {
+        now: now_ns(), scratch: scratch_new(), plain: [], packed: [], reply: reply_new(), date: "", date_at: 0,
+        key: JobTo { reactor: index.to_u32(), conn: 0, gen: 0, stream: 0 }, free_cancel: [], last_cancel: 0,
+        stopping: false,
+    }
+    for i in 1..CANCELS { cx.free_cancel.push((index * CANCELS + i).to_u32()) }
+    loop {
+        let want = core.stopping.load(.Acquire)
+        if want != phase {
+            phase = want
+            cx.stopping = true
+            if listening { if listener is .Some(l) { Queue.remove(q, l.fd); Listener.close(l) }; listening = false }
+            for i in 0..conns.len() {
+                if !conns[i].used { continue }
+                if want == 2 { conns[i].dead = true } else { conn_drain(mut conns[i], cx.now, core) }
+                conn_push(mut conns[i], mut cx, core)
+                conn_settle(mut conns, i, mut free, mut timers, mut ready, mut live, mut cx, core)
+            }
+        }
+        if phase != 0 && live == 0 { break }
+        let until = if ready.len() > 0 { 0 } else if timers.len() > 0 { timers[0].at } else { NEVER }
+        Queue.wait(mut q, mut events, until)
+        cx.now = now_ns()
+        let secs = Sys.unix_time(0)
+        if secs != cx.date_at { cx.date_at = secs; cx.date = http_date(secs) }
+        for e in events {
+            if e.token == WAKE_TOKEN { continue }
+            if e.token == LISTEN_TOKEN {
+                if !listening { continue }
+                if listener is .Some(l) { accept_all(core, l, index, mut turn, mut conns, mut free, mut timers, mut live, cx.now, q) }
+                continue
+            }
+            let i = e.token & 0xffff_ffff
+            if i >= conns.len() || !conns[i].used || conns[i].gen != (e.token >> 32).to_u32() { continue }
+            if e.write && conns[i].blocked { conns[i].blocked = false; conn_push(mut conns[i], mut cx, core) }
+            if e.read || e.hangup || conns[i].stalled || conns[i].stage == .Tls { conn_read(mut conns[i], i, mut rx, e.hangup, mut cx, core, handle) }
+            conn_settle(mut conns, i, mut free, mut timers, mut ready, mut live, mut cx, core)
+        }
+        take_inbox(core, index, mut conns, mut free, mut timers, mut ready, mut live, mut rx, mut cx, q, handle)
+        if ready.len() > 0 {
+            let turn_now = std.mem.replace(mut ready, Vec.new())
+            for k in turn_now {
+                let i = k.to_u64()
+                if !conns[i].used || !conns[i].more { continue }
+                conn_read(mut conns[i], i, mut rx, false, mut cx, core, handle)
+                conn_settle(mut conns, i, mut free, mut timers, mut ready, mut live, mut cx, core)
+            }
+        }
+        if timers.len() > 1024 + 4 * live { timers_sweep(mut timers, conns) }
+        while timers.len() > 0 && timers[0].at <= cx.now {
+            let t = timers[0]
+            timer_pop(mut timers)
+            let i = t.conn.to_u64()
+            if !timer_current(t, conns) { continue }
+            conns[i].timer_at = NEVER
+            conn_timer(mut conns[i], i, mut cx, core, handle)
+            conn_settle(mut conns, i, mut free, mut timers, mut ready, mut live, mut cx, core)
+        }
+        continue
+    }
+    if core.running.fetch_sub(1, .AcqRel) == 1 {
+        std.sync.Channel.close(core.jobs)
+        core.over.notify_all()
+    }
+}
+
+priv fn accept_all(
+    core: Core, l: Listener, index: u64, mut turn: u64, mut conns: Vec<Conn>, mut free: Vec<u32>, mut timers: Vec<Timer>,
+    mut live: u64, now: u64, q: Queue,
+) needs { Host } {
+    for _ in 0..256u64 {
+        let got: Option<(i32, AddrText)> = try { accept_one(l.fd, core.unix)? } catch {
+            std.os.Errno { .. } => {
+                // Out of descriptors or memory: Go sleeps and tries again.
+                let none: [PollFd; 1] = [PollFd { fd: -1, events: 0, revents: 0 }]
+                let _ = Sys.poll(mut none, 0, 5) catch { _ => 0 }
+                return
+            }
+        }
+        let .Some(pair) = got else { return }
+        let c = NewConn { fd: pair.0, addr: pair.1.text.clone(), ip: pair.1.ip.clone(), port: pair.1.port }
+        let to = turn % core.reactors
+        turn = turn.wrapping_add(1)
+        if to == index { conn_add(core, c, index, mut conns, mut free, mut timers, mut live, now, q) } else { post(core, to, .Some(move c), .None) }
+    }
+}
+
+priv fn conn_add(
+    core: Core, n: NewConn, index: u64, mut conns: Vec<Conn>, mut free: Vec<u32>, mut timers: Vec<Timer>, mut live: u64, now: u64, q: Queue,
+) needs { Host } {
+    let ssl: Option<Ssl> = .None
+    if core.has_tls {
+        ssl = std.sync.Mutex.with(core.tls) { mut t => server_tls_session(mut t[0], n.fd) }
+        if ssl is .None {
+            let _ = sock_write(n.fd, ALERT_INTERNAL)
+            let _ = Sys.close(n.fd)
+            return
+        }
+    }
+    let slot: u64 = conns.len()
+    if free.try_pop() is .Some(s) { slot = s.to_u64() }
+    let gen: u32 = if slot < conns.len() { conns[slot].gen } else { 1 }
+    let peer = Peer {
+        network: if core.unix { "unix" } else { "tcp" }, addr: n.addr.clone(), ip: n.ip.clone(), port: n.port,
+        local_addr: local_addr(n.fd).text.clone(), tls: .None,
+    }
+    let c = Conn {
+        used: true, gen, sock: Sock { fd: n.fd, ssl }, stage: if core.has_tls { .Tls } else if core.grpc { .H2 } else { .H1 },
+        peer: move peer, sniffed: false, carry: std.bytes.Bytes.new(), stalled: false, more: false, ending: false,
+        tx: std.bytes.Bytes.new(), tx_at: 0, blocked: false, eof: false, dead: false,
+        h1: h1_new(now, core), h2: [], close_at: if core.has_tls { after(now, core.params.tls_timeout) } else { NEVER }, timer_at: NEVER,
+    }
+    if c.stage == .H2 { conn_start_h2(mut c, core, now) }
+    let token = slot | (gen.to_u64() << 32)
+    let ok = try { Queue.add(q, n.fd, token)?; true } catch { std.os.Errno { .. } => false }
+    if !ok { sock_close(c.sock); free.push(slot.to_u32()); if slot == conns.len() { c.used = false; conns.push(move c) }; return }
+    // Settings go out before the client says anything, as Go's servers do.
+    conn_flush(mut c, core)
+    let at = conn_deadline(c, core)
+    if at != NEVER { c.timer_at = at; timer_push(mut timers, Timer { at, conn: slot.to_u32(), gen }) }
+    if slot < conns.len() { conns[slot] = move c } else { conns.push(move c) }
+    live += 1
+}
+
+priv fn conn_start_h2(mut c: Conn, core: Core, now: u64) {
+    let seed = std.hash.mix64(now ^ c.sock.fd.to_u64())
+    let h = h2_new(core, mut c.tx, now, seed)
+    c.h2.push(move h)
+    c.stage = .H2
+}
+
+priv fn conn_deadline(c: Conn, core: Core) -> u64 {
+    match c.stage {
+        .Tls | .Linger => c.close_at,
+        .H1 => h1_next_deadline(c.h1, c.tx.len() > c.tx_at),
+        .H2 => h2_next_deadline(c.h2[0], core),
+    }
+}
+
+/// Input has to wait: output is backed up, or a worker is busy with this connection. These are the
+/// conditions on which `h1_input` and `h2_input` stop early.
+priv fn conn_paused(c: Conn) -> bool {
+    if c.tx.len() >= TX_HIGH { return true }
+    match c.stage {
+        .H1 => c.h1.phase == .Busy || c.h1.phase == .BusyHead || c.h1.close,
+        .H2 => c.h2[0].jobs >= JOBS_HIGH || c.h2[0].close,
+        _ => false,
+    }
+}
+
+priv fn conn_read(
+    mut c: Conn, slot: u64, mut rx: std.bytes.Bytes, hangup: bool, mut cx: Cx, core: Core, handle: (Request, mut Reply) -> Verdict,
+) needs { Host } {
+    c.more = false
+    if hangup { c.ending = true }
+    cx.key = JobTo { conn: slot.to_u32(), gen: c.gen, stream: 0, ..cx.key }
+    if c.stage == .Tls {
+        conn_shake(mut c, mut cx, core, handle)
+        if c.dead || c.stage == .Tls { return }
+        conn_flush(mut c, core)
+    }
+    if c.stage == .Linger { if c.h2.len() > 0 && !c.h2[0].deaf { conn_overhear(mut c, mut rx) } else { conn_discard(mut c, mut rx) }; return }
+    let step = core.params.steps.read
+    for _ in 0..8u64 {
+        if c.dead { return }
+        if conn_paused(c) {
+            c.stalled = true
+            if c.ending && c.stage == .H1 && c.h1.cancel != 0 { cancel_job(core, c.h1.cancel) }
+            return
+        }
+        let have = c.carry.len()
+        if have > 0 { rx.copy_from_slice(0, c.carry.view_of(), 0, have) }
+        let n = have
+        let drained = c.eof
+        while !drained && n + 16_384 <= rx.len() && n < have + step {
+            let end = std.num.min<u64>(n + step, rx.len())
+            match sock_recv(c.sock, mut rx.slice_mut(n, end)) {
+                .Moved { n: k } => {
+                    n += k
+                    if c.sock.ssl is .None { drained = n < end && !c.ending; break }
+                },
+                .Blocked => drained = true,
+                .Ended => { c.eof = true; drained = true },
+                .Failed { .. } => { c.dead = true; return },
+            }
+        }
+        if n > have || c.stalled {
+            let used = conn_input(mut c, rx.view_range(0, n), mut cx, core, handle)
+            c.stalled = conn_paused(c)
+            c.carry.clear()
+            c.carry.push_bytes(rx.view_range(used, n))
+        }
+        if c.eof { conn_ended(mut c, mut cx, core, handle) }
+        conn_push(mut c, mut cx, core)
+        if c.eof || c.dead { return }
+        if drained && !c.stalled { return }
+    }
+    c.more = true
+}
+
+priv fn conn_input(mut c: Conn, rx: [u8], mut cx: Cx, core: Core, handle: (Request, mut Reply) -> Verdict) -> u64 {
+    match c.stage {
+        .H1 => h1_input(mut c.h1, mut c.tx, rx, c.peer, cx.key, mut cx, core, handle),
+        .H2 => h2_input(mut c.h2[0], mut c.tx, rx, c.peer, mut cx, core, handle),
+        _ => rx.len(),
+    }
+}
+
+/// The peer closed its side. An HTTP/1 client may still be waiting for its answer.
+priv fn conn_ended(mut c: Conn, mut cx: Cx, core: Core, handle: (Request, mut Reply) -> Verdict) needs { Sys } {
+    if c.stage != .H1 { c.dead = true; return }
+    if c.h1.phase == .Busy || c.h1.phase == .BusyHead { cancel_job(core, c.h1.cancel); return }
+    if c.h1.phase == .Body && !c.h1.close {
+        h1_cut(mut c.h1, mut c.tx, "unexpected EOF", c.carry.len(), c.peer, cx.key, mut cx, core, handle)
+        return
+    }
+    if c.h1.phase == .Discard && !c.h1.close { c.h1.head.close = true; h1_later(mut c.h1, mut c.tx, mut cx, core); return }
+    if c.h1.phase == .Head && !c.h1.close {
+        let at: u64 = 0
+        let rest: [u8] = c.carry.view_of()
+        while c.h1.was_post && at < rest.len() && at < 4 && (rest[at] == '\r' || rest[at] == '\n') { at += 1 }
+        if at < rest.len() { put_plain_error(mut c.tx, 400, "") }
+    }
+    if !c.h1.close { h1_end(mut c.h1, false) }
+}
+
+/// Writes what is queued. Leaves `blocked` set when the socket is full.
+priv fn conn_flush(mut c: Conn, core: Core) needs { Sys, Ossl } {
+    if c.blocked || c.dead { return }
+    while c.tx_at < c.tx.len() {
+        match sock_send(c.sock, first_of(c.tx.view_range(c.tx_at, c.tx.len()), core.params.steps.write)) {
+            .Moved { n } => c.tx_at += n,
+            .Blocked => { c.blocked = true; return },
+            _ => { c.dead = true; return },
+        }
+    }
+    if c.tx.cap() > 4_194_304 { c.tx = std.bytes.Bytes.new() } else { c.tx.clear() }
+    c.tx_at = 0
+}
+
+/// Writes, refills from streams that waited for room, and closes when a goodbye is out.
+priv fn conn_push(mut c: Conn, mut cx: Cx, core: Core) needs { Sys, Ossl } {
+    loop {
+        conn_flush(mut c, core)
+        if c.dead || c.blocked { return }
+        if c.stage == .H2 && c.h2[0].waiting.len() > 0 {
+            h2_pump(mut c.h2[0], mut c.tx, mut cx, core)
+            if c.tx.len() > 0 { continue }
+        }
+        break
+    }
+    if c.stage == .H2 {
+        if c.h2[0].dead || (c.h2[0].close && cx.stopping && !core.grpc) { c.dead = true } else if c.h2[0].close {
+            c.stage = .Linger
+            c.close_at = cx.now + H2_LINGER_NS
+            c.more = true
+        }
+    }
+    if c.stage == .H1 && c.eof && c.h1.phase == .Idle && c.carry.len() < 4 { h1_end(mut c.h1, false) }
+    if c.stage == .H1 { if c.h1.close { conn_goodbye(mut c, c.h1.linger, cx.now) } }
+}
+
+/// Ends the connection. With `linger` the peer gets time to read the last answer: closing with
+/// unread input would reset the connection and could destroy it.
+priv fn conn_goodbye(mut c: Conn, linger: bool, now: u64) needs { Sys, Ossl } {
+    if !linger || c.eof { c.dead = true; return }
+    if c.sock.ssl is .Some(ssl) { Ossl.err_clear(); let _ = Ossl.ssl_shutdown(ssl) }
+    let _ = Sys.shutdown(c.sock.fd, 1)
+    c.stage = .Linger
+    c.close_at = now + LINGER_NS
+    c.more = true
+}
+
+priv fn conn_overhear(mut c: Conn, mut rx: std.bytes.Bytes) needs { Sys, Ossl } {
+    for _ in 0..16u64 {
+        let have = c.carry.len()
+        if have > 0 { rx.copy_from_slice(0, c.carry.view_of(), 0, have) }
+        let used = h2_overhear(mut c.h2[0], rx.view_range(0, have))
+        if c.h2[0].dead { c.dead = true; return }
+        c.carry.clear()
+        c.carry.push_bytes(rx.view_range(used, have))
+        if c.h2[0].deaf { break }
+        let left = c.carry.len()
+        match sock_recv(c.sock, mut rx.slice_mut(left, std.num.min<u64>(left + READ_STEP, rx.len()))) {
+            .Moved { n } => c.carry.push_bytes(rx.view_range(left, left + n)),
+            .Blocked => return,
+            _ => { c.dead = true; return },
+        }
+    }
+    c.more = true
+}
+
+priv fn conn_discard(mut c: Conn, mut rx: std.bytes.Bytes) needs { Sys } {
+    for _ in 0..16u64 {
+        match sock_read(c.sock.fd, mut rx.slice_mut(0, READ_STEP)) {
+            .Moved { .. } => continue,
+            .Blocked => return,
+            _ => { c.dead = true; return },
+        }
+    }
+    c.more = true
+}
+
+/// Tells the handler of an HTTP server that a handshake failed.
+priv fn conn_unshaken(c: Conn, text: str, mut cx: Cx, core: Core, handle: (Request, mut Reply) -> Verdict) {
+    if core.grpc || !core.faults_to_handler { return }
+    let at = CallAt { proto: .Http1, phase: .Shake, deadline: NEVER }
+    let _ = call_handler(at, head_new(), "", c.peer, .Some(Fault { status: 0, text: text.clone(), stage: .Body }), core, mut cx.reply, handle)
+}
+
+priv fn conn_shake(mut c: Conn, mut cx: Cx, core: Core, handle: (Request, mut Reply) -> Verdict) needs { Host } {
+    let now = cx.now
+    let .Some(ssl) = c.sock.ssl else { return }
+    if !c.sniffed {
+        // A plain HTTP client gets told, as net/http does.
+        let first: [u8; 5] = [0; 5]
+        let n: i64 = Sys.recv(c.sock.fd, mut first, 2) catch { _ => -1 }
+        if n < 0 { return }
+        if n < 5 && n > 0 { return }
+        c.sniffed = true
+        if !core.grpc && (std.bytes.eq(first, "GET /") || std.bytes.eq(first, "HEAD ") || std.bytes.eq(first, "POST ") || std.bytes.eq(first, "PUT /") || std.bytes.eq(first, "OPTIO")) {
+            let _ = sock_write(c.sock.fd, "HTTP/1.0 400 Bad Request\r\n\r\nClient sent an HTTP request to an HTTPS server.\n")
+            Ossl.ssl_free(ssl)
+            c.sock.ssl = .None
+            conn_unshaken(c, "client sent an HTTP request to an HTTPS server", mut cx, core, handle)
+            conn_goodbye(mut c, true, now)
+            return
+        }
+    }
+    match tls_handshake(ssl) {
+        .WantRead | .WantWrite => return,
+        // The alert that says why has to outlive the input nobody will read.
+        .Failed { code } => {
+            let text = server_shake_text(c.sock, code, c.peer.addr)
+            conn_unshaken(c, text, mut cx, core, handle)
+            conn_goodbye(mut c, true, now)
+            return
+        },
+        .Done => (),
+    }
+    let info = tls_info(ssl, true)
+    let h2 = info.alpn == "h2"
+    c.peer.tls = .Some(move info)
+    c.close_at = NEVER
+    if h2 { conn_start_h2(mut c, core, now) } else if core.grpc { c.dead = true } else {
+        c.stage = .H1
+        c.h1 = h1_new(now, core)
+    }
+}
+
+priv fn conn_drain(mut c: Conn, now: u64, core: Core) {
+    match c.stage {
+        .H2 => h2_drain(mut c.h2[0], mut c.tx, "graceful_stop", now, core),
+        .H1 => { if c.h1.phase == .Idle || (c.h1.phase == .Head && c.carry.is_empty()) { c.dead = true } },
+        .Tls => c.dead = true,
+        .Linger => (),
+    }
+}
+
+priv fn conn_timer(mut c: Conn, slot: u64, mut cx: Cx, core: Core, handle: (Request, mut Reply) -> Verdict) needs { Host } {
+    let now = cx.now
+    cx.key = JobTo { conn: slot.to_u32(), gen: c.gen, stream: 0, ..cx.key }
+    match c.stage {
+        .Tls | .Linger => {
+            if now >= c.close_at {
+                if c.stage == .Tls { conn_unshaken(c, "read tcp ${c.peer.local_addr}->${c.peer.addr}: i/o timeout", mut cx, core, handle) }
+                c.dead = true
+            }
+        },
+        .H1 => {
+            if now >= c.h1.write_at && c.tx.len() > c.tx_at { c.dead = true; return }
+            if now >= c.h1.idle_at { c.dead = true; return }
+            if now >= c.h1.read_at {
+                if c.h1.phase == .Body {
+                    let text = "read tcp ${c.peer.local_addr}->${c.peer.addr}: i/o timeout"
+                    c.h1.head.close = true
+                    h1_cut(mut c.h1, mut c.tx, text, c.carry.len(), c.peer, cx.key, mut cx, core, handle)
+                } else if c.h1.phase == .Discard {
+                    c.h1.head.close = true
+                    h1_later(mut c.h1, mut c.tx, mut cx, core)
+                } else {
+                    if c.h1.phase == .Head && !c.carry.is_empty() { put_plain_error(mut c.tx, 400, "") }
+                    h1_end(mut c.h1, false)
+                }
+            }
+        },
+        .H2 => h2_timer(mut c.h2[0], mut c.tx, c.peer, mut cx, core, handle),
+    }
+    conn_push(mut c, mut cx, core)
+}
+
+/// After any activity: free a finished connection, else see to its timer and unread input.
+priv fn conn_settle(
+    mut conns: Vec<Conn>, slot: u64, mut free: Vec<u32>, mut timers: Vec<Timer>, mut ready: Vec<u32>, mut live: u64, mut cx: Cx, core: Core,
+) needs { Sys, Ossl } {
+    if conns[slot].dead {
+        if conns[slot].stage == .H1 && (conns[slot].h1.phase == .Busy || conns[slot].h1.phase == .BusyHead) { cancel_job(core, conns[slot].h1.cancel) }
+        for h in conns[slot].h2 { for s in h.streams { if s.used && s.busy { cancel_job(core, s.cancel) } } }
+        sock_close(conns[slot].sock)
+        conns[slot].used = false
+        conns[slot].gen = conns[slot].gen.wrapping_add(1)
+        conns[slot].h2.clear()
+        conns[slot].carry = std.bytes.Bytes.new()
+        conns[slot].tx = std.bytes.Bytes.new()
+        conns[slot].h1 = h1_new(0, core)
+        free.push(slot.to_u32())
+        live -= 1
+        return
+    }
+    if conns[slot].stalled && !conn_paused(conns[slot]) { conns[slot].more = true }
+    if conns[slot].more { ready.push(slot.to_u32()) }
+    let at = conn_deadline(conns[slot], core)
+    if at < conns[slot].timer_at {
+        conns[slot].timer_at = at
+        timer_push(mut timers, Timer { at, conn: slot.to_u32(), gen: conns[slot].gen })
+    }
+}
+
+/// Takes in new connections and finished jobs.
+priv fn take_inbox(
+    core: Core, index: u64, mut conns: Vec<Conn>, mut free: Vec<u32>, mut timers: Vec<Timer>, mut ready: Vec<u32>, mut live: u64,
+    mut rx: std.bytes.Bytes, mut cx: Cx, q: Queue, handle: (Request, mut Reply) -> Verdict,
+) needs { Host } {
+    let got = std.sync.Mutex.with(core.inboxes[index]) { mut b =>
+        if b.conns.is_empty() && b.done.is_empty() { Option<Inbox>.None } else { Option.Some(std.mem.replace(mut b, Inbox { conns: [], done: [] })) }
+    }
+    let .Some(b) = got else { return }
+    let Inbox { conns: fresh, done } = move b
+    for n in fresh {
+        if cx.stopping { let _ = Sys.close(n.fd) } else { conn_add(core, n, index, mut conns, mut free, mut timers, mut live, cx.now, q) }
+    }
+    for d in move done {
+        if d.cancel.to_u64() % CANCELS != 0 { cx.free_cancel.push(d.cancel) }
+        let i = d.to.conn.to_u64()
+        if i >= conns.len() || !conns[i].used || conns[i].gen != d.to.gen { continue }
+        conn_done(mut conns[i], i, move d, mut cx, core, handle)
+        conn_push(mut conns[i], mut cx, core)
+        conn_settle(mut conns, i, mut free, mut timers, mut ready, mut live, mut cx, core)
+    }
+}
+
+priv fn conn_done(mut c: Conn, slot: u64, move d: Done, mut cx: Cx, core: Core, handle: (Request, mut Reply) -> Verdict) {
+    let Done { to, verdict, reply, head, phase, .. } = move d
+    cx.key = JobTo { stream: 0, ..to }
+    let go_on = verdict == .Continue && phase == .Head
+    if c.stage == .H1 {
+        if c.h1.phase != .Busy && c.h1.phase != .BusyHead { return }
+        let close = c.h1.head.close
+        c.h1.head = move head
+        c.h1.head.close = c.h1.head.close || close
+        c.h1.cancel = 0
+        if go_on { h1_want_body(mut c.h1, mut c.tx); c.stalled = true; return }
+        cx.reply = move reply
+        h1_respond(mut c.h1, mut c.tx, mut cx, core)
+        return
+    }
+    if c.stage != .H2 { return }
+    c.h2[0].jobs -= 1
+    let .Some(s) = id_find(c.h2[0].ids, to.stream) else { return }
+    c.h2[0].streams[s].cancel = 0
+    // Too late to answer: the stream stays busy until its timer resets it.
+    if core.grpc && cx.now >= c.h2[0].streams[s].deadline { return }
+    c.h2[0].streams[s].busy = false
+    c.h2[0].streams[s].head = move head
+    if !go_on {
+        cx.reply = move reply
+        if core.grpc { grpc_respond(mut c.h2[0], mut c.tx, s, mut cx, core) } else { web_respond(mut c.h2[0], mut c.tx, s, mut cx, core) }
+        return
+    }
+    let ended = !c.h2[0].streams[s].open
+    if !core.grpc { web_continue(mut c.h2[0], mut c.tx, s) }
+    if core.grpc { grpc_data(mut c.h2[0], mut c.tx, s, "", ended, c.peer, mut cx, core, handle) } else if ended { web_data(mut c.h2[0], mut c.tx, s, "", true, c.peer, mut cx, core, handle) }
+}
+
+/// Calls the handler for a gRPC stream.
+priv fn h2_call(mut h: H2, slot: u64, phase: Phase, body: [u8], peer: Peer, mut cx: Cx, core: Core, handle: (Request, mut Reply) -> Verdict) -> Verdict {
+    reply_clear(mut cx.reply)
+    let at = CallAt { proto: .Grpc, phase, deadline: h.streams[slot].deadline }
+    let v = call_handler(at, h.streams[slot].head, body, peer, .None, core, mut cx.reply, handle)
+    if v == .Block {
+        cx.last_cancel = submit(core, mut cx.free_cancel, JobTo { stream: h.streams[slot].id, ..cx.key }, at, mut h.streams[slot].head, body, peer, .None)
+        st_busy(mut h, slot, cx)
+        return .Block
+    }
+    if phase == .Call { .Done } else { v }
+}
+
+// ---- owner's side ----
+
+/// The listener's address, as `net.Listener.Addr().String()` prints it.
+pub fn Server.addr(s: Server) -> str { s.address.clone() }
+
+/// Why the server can take no connections though it started, which is so for `unixgram`.
+pub fn Server.broken(s: Server) -> Option<str> { if s.broken.is_empty() { .None } else { .Some(s.broken.clone()) } }
+
+/// The next share of work that needs a thread; `.None` once all are handed out.
+pub fn Server.next_loop(mut s: Server) -> Option<Loop> {
+    try { Option.Some(s.loops.pop_linear()?) } catch { std.NotFound => .None }
+}
+
+pub fn Server.stopper(s: Server) -> Stopper { Stopper { core: s.core.share() } }
+
+/// Stops taking connections, lets calls in flight finish, and after `timeout_ns` closes what is
+/// left. True when everything had finished in time.
+pub fn Server.stop(move s: Server, timeout_ns: i64) -> bool needs { Host } {
+    let Server { core, loops, .. } = move s
+    // Shares nobody took have nothing to wait for.
+    Vec.drain_with(move loops) { move l => Loop.abandon(move l) }
+    let ok = std.sync.Shared.with(core) { c => core_stop(c, timeout_ns) }
+    core_release(move core)
+    ok
+}
+
+pub fn Stopper.stop(s: Stopper, timeout_ns: i64) -> bool needs { Host } { std.sync.Shared.with(s.core) { c => core_stop(c, timeout_ns) } }
+
+pub fn Stopper.release(move s: Stopper) needs { Host } {
+    let Stopper { core } = move s
+    core_release(move core)
+}
+
+priv fn core_stop(core: Core, timeout_ns: i64) -> bool needs { Sys } {
+    let _ = core.stopping.compare_exchange(0, 1, .AcqRel, .Acquire)
+    for w in core.wakers { Waker.wake(w) }
+    if timeout_ns > 0 && core.over.wait_timeout(timeout_ns.to_u64()) { return true }
+    if core.over.is_set() { return true }
+    core.stopping.store(2, .Release)
+    for w in core.wakers { Waker.wake(w) }
+    let _ = core.over.wait_timeout(10_000_000_000)
+    false
+}
+
+/// Gives back a share that found no thread. Its connections are never served.
+pub fn Loop.abandon(move l: Loop) needs { Host } {
+    let Loop { core, index, listener } = move l
+    if listener is .Some(x) { Listener.close(x) }
+    std.sync.Shared.with(core) { c =>
+        if index < c.reactors && c.running.fetch_sub(1, .AcqRel) == 1 {
+            std.sync.Channel.close(c.jobs)
+            c.over.notify_all()
+        }
+    }
+    core_release(move core)
+}

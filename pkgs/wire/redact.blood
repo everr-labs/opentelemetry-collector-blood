@@ -1,0 +1,22 @@
+/// URLs as messages show them.
+namespace wire
+
+/// The URL the way Go's `URL.Redacted` prints it, with `xxxxx` for a password.
+/// Text that is no URL comes back as it is.
+pub fn redacted(url: str) -> str {
+    let parsed: Option<Url> = try parse_url(url, false)
+    let .Some(u) = parsed else { return url.clone() }
+    let shown = url_text(u, true)
+    // The errors of the HTTP client hide a password behind stars.
+    let at = shown.find(":***@") ?? shown.len()
+    if at == shown.len() { shown } else { "${shown[..at]}:xxxxx${shown[at + 4..]}" }
+}
+
+test "a password is hidden" {
+    assert redacted("http://u:p@h/x?y") == "http://u:xxxxx@h/x?y"
+    assert redacted("http://h/x") == "http://h/x"
+    assert redacted("http://") == "http:"
+}
+
+/// Go's words for an HTTP status.
+pub fn reason(status: u32) -> str { status_text(status) }

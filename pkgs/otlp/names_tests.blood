@@ -1,0 +1,30 @@
+namespace otlp
+
+/// Strings whose hashes share their low 12 bits under the first seed.
+priv fn colliding(count: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    while out.len() < count {
+        let s = std.bytes.of_str("name-$i")
+        if std.hash.wyhash(s, 0) & 0xFFF == 7 { out.push(s) }
+        i += 1
+    }
+    out
+}
+
+test "interned names keep their first index" {
+    let n = Names.new()
+    assert Names.intern(mut n, std.bytes.of_str("a")) == 0
+    assert Names.intern(mut n, std.bytes.of_str("b")) == 1
+    assert Names.push(mut n, std.bytes.of_str("a")) == 2
+    assert Names.intern(mut n, std.bytes.of_str("a")) == 0
+    assert Names.find(n, std.bytes.of_str("c")) == .None
+}
+
+test "colliding names change the seed and stay findable" {
+    let names = colliding(600)
+    let n = Names.new()
+    for s in names { let _ = Names.intern(mut n, s) }
+    assert n.seed > 0
+    for i in 0..names.len() { assert Names.find(n, names[i]) == .Some(i.to_u32()) }
+}

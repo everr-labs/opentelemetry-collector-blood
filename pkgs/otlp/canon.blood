@@ -1,0 +1,333 @@
+/// Rewriting a valid request into the bytes pdata marshals: fields in marshal order, defaults
+/// dropped, unknown fields dropped, repeated singular messages merged, deprecated fields migrated.
+namespace otlp
+
+/// A field of validated data: its tag entry (0 for an unknown field), where the value or payload
+/// starts, and where the next field starts.
+@derive(Copy)
+priv struct Field {
+    e: u32
+    at: u64
+    next: u64
+}
+
+/// Reads the field at `pos < end`. The data has been through `Walker.walk`; on anything else this
+/// stays in bounds and ends the message.
+@inline(always)
+priv fn field_at(data: [u8], msg: u32, pos: u64, end: u64) -> Field {
+    let e = TAGS[msg.to_u64() * 256 + data[pos].to_u64()]
+    if e != 0 { value_at(data, e, pos + 1, end) } else { field_at_slow(data, msg, pos, end) }
+}
+
+@inline(always)
+priv fn value_at(data: [u8], e: u32, pos: u64, end: u64) -> Field {
+    let kind = t_kind(e)
+    if kind <= K_IDP || e & T_PACKED != 0 {
+        let n = read_var(data, pos, end)
+        if n.pos > end || n.v > end - n.pos { return Field { e: 0, at: end, next: end } }
+        return Field { e, at: n.pos, next: n.pos + n.v }
+    }
+    let next = if kind <= K_DOUBLE { pos + 8 } else if kind == K_FIX32 { pos + 4 } else { read_var(data, pos, end).pos }
+    if next > end { return Field { e: 0, at: end, next: end } }
+    Field { e, at: pos, next }
+}
+
+priv fn field_at_slow(data: [u8], msg: u32, pos: u64, end: u64) -> Field {
+    let t = read_var(data, pos, end)
+    if t.pos > end { return Field { e: 0, at: end, next: end } }
+    let slot = num_slot((t.v >> 3).to_u32())
+    let known = if slot == 0 { 0 } else { NUMS[msg.to_u64() * 18 + slot] }
+    if known != 0 {
+        let packed = t.v & 7 == 2 && fld(t_row(known)).wire != 2
+        return value_at(data, if packed { known | T_PACKED } else { known }, t.pos, end)
+    }
+    Field { e: 0, at: t.pos, next: skip_valid(data, t.pos, end, t.v & 7) }
+}
+
+/// The end of an unknown field's value in validated data. Like `Walker.skip`, it ends a group at the
+/// first plain field inside it.
+priv fn skip_valid(data: [u8], from: u64, end: u64, first: u64) -> u64 {
+    let pos = from
+    let wire = first
+    let depth: u64 = 0
+    loop {
+        if wire == 3 {
+            depth += 1
+        } else if wire == 4 {
+            if depth == 0 { return end }
+            depth -= 1
+        } else {
+            let next = if wire == 1 { pos + 8 } else if wire == 5 { pos + 4 } else {
+                let x = read_var(data, pos, end)
+                if x.pos > end || (wire == 2 && x.v > end - x.pos) { return end }
+                if wire == 2 { x.pos + x.v } else { x.pos }
+            }
+            return if next > end { end } else { next }
+        }
+        if depth == 0 { return pos }
+        let t = read_var(data, pos, end)
+        if t.pos > end { return end }
+        pos = t.pos
+        wire = t.v & 7
+    }
+}
+
+/// Reads the varint at a field value of validated data.
+@inline(always)
+priv fn var_at(data: [u8], pos: u64) -> u64 { read_var(data, pos, data.len()).v }
+
+priv struct Rewriter {
+    walk: Walker
+    out: std.bytes.Bytes
+    /// The input was written by `from_json`: deprecated scope fields stay where they are, and an empty
+    /// bytes field replaces an earlier value.
+    json: bool
+    /// Keep -0.0 in fields where marshaling drops it, for output that prints the parsed value.
+    neg_zero: bool
+}
+
+pub fn Rewriter.new(cap: u64, json: bool, neg_zero: bool) -> Rewriter {
+    Rewriter { walk: Walker.new(), out: std.bytes.Bytes.with_capacity(cap), json, neg_zero }
+}
+
+/// Messages that hold many items; their children are checked one by one instead.
+priv fn is_container(msg: u32) -> bool {
+    match msg {
+        M_RESOURCE_SPANS | M_RESOURCE_METRICS | M_RESOURCE_LOGS | M_RESOURCE_PROFILES => true,
+        M_SCOPE_SPANS | M_SCOPE_METRICS | M_SCOPE_LOGS | M_SCOPE_PROFILES => true,
+        M_METRIC | M_GAUGE | M_SUM | M_HISTOGRAM | M_EXPONENTIAL_HISTOGRAM | M_SUMMARY => true,
+        M_PROFILE | M_PROFILES_DICTIONARY => true,
+        _ => false,
+    }
+}
+
+priv fn build_out_tags() -> [u32; 221] {
+    let t = [0u32; 221]
+    for i in 0..ROWS {
+        let f = FIELDS[i]
+        t[i] = f.num * 8 + if is_packable(i) { 2 } else { f.wire }
+    }
+    t
+}
+
+/// The tag pdata writes for each row; repeated numbers are packed.
+priv const OUT_TAGS: [u32; 221] = build_out_tags()
+
+@inline(always)
+priv fn Rewriter.push_tag(mut r: Rewriter, e: u32) { push_var(mut r.out, OUT_TAGS[t_row(e)].to_u64()) }
+
+/// Writes message `msg` parsed from `data[from..to]`.
+pub fn Rewriter.message(mut r: Rewriter, data: [u8], msg: u32, from: u64, to: u64) {
+    let first = [0u64; 20]
+    let last = [0u64; 20]
+    let count = [0u32; 20]
+    let pos = from
+    while pos < to {
+        let f = field_at(data, msg, pos, to)
+        // In protobuf an empty bytes field leaves an earlier value in place, unlike an empty string.
+        if f.e != 0 && (f.at != f.next || t_kind(f.e) != K_BYTES || f.e & T_ONEOF != 0 || r.json) {
+            let o = t_order(f.e).to_u64()
+            if count[o] == 0 { first[o] = pos }
+            last[o] = pos
+            count[o] += 1
+        }
+        pos = f.next
+    }
+    let orders = ORDERS[msg.to_u64()].to_u64()
+    let deprecated = has_deprecated(msg)
+    for o in 1..orders + 1 {
+        if count[o] == 0 {
+            if o == SCOPES && deprecated && !r.json && count[1] != 0 {
+                r.repeated(data, msg, first[1], last[1], to, 1, true)
+            } else if NEED[msg.to_u64()] >> o.to_u32() & 1 == 1 {
+                r.push_tag(order_entry(msg, o.to_u32()))
+                r.out.push_byte(0)
+            }
+            continue
+        }
+        if o == 1 && deprecated && !r.json { continue }
+        let f = field_at(data, msg, last[o], to)
+        if f.e & T_REP != 0 {
+            if t_kind(f.e) >= K_FIX64 {
+                r.numbers(data, msg, first[o], last[o], to, f.e)
+            } else {
+                r.repeated(data, msg, first[o], last[o], to, o.to_u32(), false)
+            }
+        } else if t_kind(f.e) != K_MSG {
+            r.scalar(data, f)
+        } else if count[o] == 1 || f.e & T_ONEOF != 0 {
+            r.child(data, f)
+        } else {
+            r.merged(data, msg, first[o], last[o], to, f.e)
+        }
+    }
+}
+
+/// The marshal position of the scope list in the resource messages that have a deprecated one,
+/// field 1000, at position 1.
+priv const SCOPES: u64 = 3
+
+@inline(always)
+priv fn has_deprecated(msg: u32) -> bool {
+    msg == M_RESOURCE_SPANS || msg == M_RESOURCE_METRICS || msg == M_RESOURCE_LOGS
+}
+
+/// The first tag entry at a marshal position.
+priv fn order_entry(msg: u32, order: u32) -> u32 {
+    for row in FIRST[msg.to_u64()]..FIRST[msg.to_u64() + 1] {
+        if fld(row.to_u64()).order == order { return ENTRY[row.to_u64()] }
+    }
+    0
+}
+
+/// Writes one submessage with its tag.
+priv fn Rewriter.child(mut r: Rewriter, data: [u8], f: Field) {
+    r.push_tag(f.e)
+    let msg = t_child(f.e)
+    if !is_container(msg) && Walker.walk(mut r.walk, data, msg, f.at, f.next, 0, true) {
+        push_var(mut r.out, f.next - f.at)
+        r.out.push_bytes(data[f.at..f.next])
+        return
+    }
+    let mark = open_len(mut r.out, f.next - f.at)
+    r.message(data, msg, f.at, f.next)
+    close_len(mut r.out, mark)
+}
+
+/// Writes a singular submessage that occurs more than once: its occurrences merge, which is what
+/// parsing their concatenation does.
+priv fn Rewriter.merged(mut r: Rewriter, data: [u8], msg: u32, first: u64, last: u64, to: u64, e: u32) {
+    let all = std.bytes.Bytes.new()
+    let pos = first
+    while pos <= last {
+        let f = field_at(data, msg, pos, to)
+        if f.e != 0 && t_order(f.e) == t_order(e) { all.push_bytes(data[f.at..f.next]) }
+        pos = f.next
+    }
+    r.child(all.view_of(), Field { e, at: 0, next: all.len() })
+}
+
+/// Writes the repeated strings, bytes or messages at marshal position `order`. Neighbours that are
+/// already canonical are copied in one piece. `migrate` writes them under field 2.
+priv fn Rewriter.repeated(mut r: Rewriter, data: [u8], msg: u32, first: u64, last: u64, to: u64, order: u32, migrate: bool) {
+    let pos = first
+    let run = first
+    while pos <= last {
+        let f = field_at(data, msg, pos, to)
+        let mine = f.e != 0 && t_order(f.e) == order
+        let copies = mine && !migrate && r.is_copy(data, f, pos)
+        if !copies {
+            if run < pos { r.out.push_bytes(data[run..pos]) }
+            run = f.next
+            if mine { r.element(data, if migrate { order_entry(msg, SCOPES.to_u32()) } else { f.e }, f) }
+        }
+        pos = f.next
+    }
+    if run < pos { r.out.push_bytes(data[run..pos]) }
+}
+
+/// Whether the repeated element whose tag is at `pos` can be copied with its tag and length.
+priv fn Rewriter.is_copy(mut r: Rewriter, data: [u8], f: Field, pos: u64) -> bool {
+    if TAGS[fld(t_row(f.e)).msg.to_u64() * 256 + data[pos].to_u64()] == 0 { return false }
+    if !is_minimal(data, f.next - f.at, pos + 1, f.at) { return false }
+    if t_kind(f.e) != K_MSG { return true }
+    let msg = t_child(f.e)
+    if msg == M_KEY_VALUE && small_key_value(data, pos + 1, f.next) == f.next { return true }
+    !is_container(msg) && Walker.walk(mut r.walk, data, msg, f.at, f.next, 0, true)
+}
+
+priv fn Rewriter.element(mut r: Rewriter, data: [u8], e: u32, f: Field) {
+    r.push_tag(e)
+    if t_kind(e) != K_MSG {
+        push_var(mut r.out, f.next - f.at)
+        r.out.push_bytes(data[f.at..f.next])
+        return
+    }
+    if t_child(e) == M_KEY_VALUE && r.swapped(data, f) { return }
+    let mark = open_len(mut r.out, f.next - f.at)
+    r.message(data, t_child(e), f.at, f.next)
+    close_len(mut r.out, mark)
+}
+
+/// Writes the length and the fields of a small key-value pair whose key comes first, as most senders
+/// write it, or nothing for any other pair. pdata puts the value first.
+priv fn Rewriter.swapped(mut r: Rewriter, data: [u8], f: Field) -> bool {
+    let mid = key_first(data, f.at, f.next)
+    if mid == 0 { return false }
+    r.out.push_byte((f.next - f.at).to_u8())
+    r.out.push_bytes(data[mid..f.next])
+    r.out.push_bytes(data[f.at..mid])
+    true
+}
+
+/// Writes a repeated number field as one packed run. A packed run of fixed64 values replaces the
+/// ones before it, because pdata allocates the slice anew; everything else appends.
+priv fn Rewriter.numbers(mut r: Rewriter, data: [u8], msg: u32, first: u64, last: u64, to: u64, e: u32) {
+    let kind = t_kind(e)
+    let start = r.out.len()
+    r.push_tag(e)
+    let mark = open_len(mut r.out, 127)
+    let body = r.out.len()
+    let pos = first
+    while pos <= last {
+        let f = field_at(data, msg, pos, to)
+        if f.e != 0 && t_order(f.e) == t_order(e) {
+            if kind <= K_DOUBLE {
+                if f.e & T_PACKED != 0 { r.out.truncate(body) }
+                r.out.push_bytes(data[f.at..f.next])
+            } else {
+                let at = f.at
+                while at < f.next {
+                    let x = read_var(data, at, f.next)
+                    push_var(mut r.out, stored_var(kind, x.v))
+                    at = if x.pos > f.next { f.next } else { x.pos }
+                }
+            }
+        }
+        pos = f.next
+    }
+    if r.out.len() == body {
+        r.out.truncate(start)
+    } else {
+        close_len(mut r.out, mark)
+    }
+}
+
+/// The varint pdata writes back for a decoded one.
+@inline(always)
+priv fn stored_var(kind: u32, v: u64) -> u64 {
+    if kind <= K_I64 { v } else if kind == K_I32 || kind == K_ENUM { sext32(v) } else if kind == K_BOOL { if v != 0 { 1 } else { 0 } } else if kind == K_SINT32 { zigzag32(unzigzag32(v)) } else { v & 0xFFFF_FFFF }
+}
+
+priv fn Rewriter.scalar(mut r: Rewriter, data: [u8], f: Field) {
+    let kind = t_kind(f.e)
+    let keep = f.e & (T_ONEOF | T_OPT) != 0
+    if kind <= K_BYTES {
+        if f.next == f.at && !keep { return }
+        r.push_tag(f.e)
+        push_var(mut r.out, f.next - f.at)
+        r.out.push_bytes(data[f.at..f.next])
+    } else if kind <= K_IDP {
+        r.push_tag(f.e)
+        if is_zero(data, f.at, f.next) {
+            r.out.push_byte(0)
+        } else {
+            push_var(mut r.out, f.next - f.at)
+            r.out.push_bytes(data[f.at..f.next])
+        }
+    } else if kind <= K_FIX32 {
+        if !keep && is_unset(data, kind, f, r.neg_zero) { return }
+        r.push_tag(f.e)
+        r.out.push_bytes(data[f.at..f.next])
+    } else {
+        let v = stored_var(kind, var_at(data, f.at))
+        if v == 0 && !keep { return }
+        r.push_tag(f.e)
+        push_var(mut r.out, v)
+    }
+}
+
+priv fn is_unset(data: [u8], kind: u32, f: Field, neg_zero: bool) -> bool {
+    if is_zero(data, f.at, f.next) { return true }
+    kind == K_DOUBLE && !neg_zero && std.bytes.load_u64_le(data, f.at) == NEG_ZERO
+}

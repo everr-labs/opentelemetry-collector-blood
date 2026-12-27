@@ -1,0 +1,215 @@
+/// The receiver's feature gates for strings that are not valid UTF-8.
+namespace otlp
+
+/// Collects the positions of the string fields that are not valid UTF-8, in ascending order.
+priv fn bad_strings(data: [u8], msg: u32, from: u64, to: u64, mut found: Vec<u64>) {
+    let pos = from
+    while pos < to {
+        let f = field_at(data, msg, pos, to)
+        let kind = t_kind(f.e)
+        if kind == K_STR {
+            if !std.bytes.is_valid_utf8(data[f.at..f.next]) { found.push(f.at) }
+        } else if kind == K_MSG {
+            bad_strings(data, t_child(f.e), f.at, f.next, mut found)
+        }
+        pos = f.next
+    }
+}
+
+/// Whether one of the sorted positions lies in `from..to`.
+priv fn any_within(found: [u64], from: u64, to: u64) -> bool {
+    let lo: u64 = 0
+    let hi = found.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if found[mid] < from { lo = mid + 1 } else { hi = mid }
+    }
+    lo < found.len() && found[lo] < to
+}
+
+/// Whether a string of a request that `scan` accepts is not valid UTF-8. False for other inputs.
+pub fn invalid_utf8(sig: Signal, data: [u8]) -> bool {
+    match try parsed(sig, data, false) {
+        .Ok(v) => {
+            let found: Vec<u64> = []
+            bad_strings(v, request_msg(sig), 0, v.len(), mut found)
+            found.len() > 0
+        }
+        .Err(_) => false,
+    }
+}
+
+/// The canonical request with every run of invalid bytes in its strings replaced by U+FFFD. An input
+/// that `scan` rejects gives an empty result.
+pub fn sanitize_utf8(sig: Signal, data: [u8]) -> Vec<u8> {
+    match try parsed(sig, data, false) {
+        .Ok(v) => {
+            let found: Vec<u64> = []
+            bad_strings(v, request_msg(sig), 0, v.len(), mut found)
+            if found.len() == 0 { return marshaled(sig, v) }
+            let out = std.bytes.Bytes.with_capacity(v.len() + 64)
+            sanitize(mut out, v, request_msg(sig), 0, v.len(), found)
+            marshaled(sig, out.into_vec())
+        }
+        .Err(_) => [],
+    }
+}
+
+priv fn sanitize(mut out: std.bytes.Bytes, data: [u8], msg: u32, from: u64, to: u64, found: [u64]) {
+    let pos = from
+    let run = from
+    while pos < to {
+        let f = field_at(data, msg, pos, to)
+        let kind = t_kind(f.e)
+        if (kind == K_STR || kind == K_MSG) && any_within(found, f.at, f.next) {
+            out.push_bytes(data[run..pos])
+            push_var(mut out, num_of(f.e) * 8 + 2)
+            let mark = open_len(mut out, f.next - f.at)
+            if kind == K_STR {
+                push_valid(mut out, data[f.at..f.next])
+            } else {
+                sanitize(mut out, data, t_child(f.e), f.at, f.next, found)
+            }
+            close_len(mut out, mark)
+            run = f.next
+        }
+        pos = f.next
+    }
+    out.push_bytes(data[run..to])
+}
+
+/// Appends `s` like Go's strings.ToValidUTF8: one U+FFFD for each run of invalid bytes.
+priv fn push_valid(mut out: std.bytes.Bytes, s: [u8]) {
+    let at: u64 = 0
+    let bad = false
+    while at < s.len() {
+        match try std.bytes.utf8_step(s, at) {
+            .Ok(width) => {
+                out.push_bytes(s[at..at + width])
+                at += width
+                bad = false
+            }
+            .Err(_) => {
+                if !bad { out.push_str("\u{FFFD}") }
+                bad = true
+                at += 1
+            }
+        }
+    }
+}
+
+/// A request without its invalid strings, and how many items went with them.
+pub struct Rejected {
+    pub data: Vec<u8>
+    /// Spans, data points, log records or profiles.
+    pub rejected: u64
+}
+
+/// Removes the items with a string that is not valid UTF-8, and the parents this leaves empty. An
+/// input that `scan` rejects gives an empty result.
+pub fn reject_utf8(sig: Signal, data: [u8]) -> Rejected {
+    match try parsed(sig, data, false) {
+        .Ok(v) => reject(sig, v),
+        .Err(_) => Rejected { data: [], rejected: 0 },
+    }
+}
+
+priv fn reject(sig: Signal, move v: Vec<u8>) -> Rejected {
+    let found: Vec<u64> = []
+    bad_strings(v, request_msg(sig), 0, v.len(), mut found)
+    if found.len() == 0 { return Rejected { data: marshaled(sig, move v), rejected: 0 } }
+    let t = Tree.new(sig, move v, false)
+    let out = std.bytes.Bytes.with_capacity(t.data.len())
+    out.push_bytes(t.data[0..t.shared])
+    let rejected: u64 = 0
+    if any_within(found, 0, t.shared) {
+        return Rejected { data: marshaled(sig, out.into_vec()), rejected: t.items.len() }
+    }
+    for i in 0..t.resources.len() {
+        let r = t.resources[i]
+        if any_within(found, r.at, r.mid) || any_within(found, r.mid_to, r.to) {
+            for s in r.first..r.end { rejected += reject_all(t, t.scopes[s]) }
+            continue
+        }
+        let undo = out.len()
+        out.push_byte(t.data[r.tag])
+        let mark = open_len(mut out, r.to - r.at)
+        out.push_bytes(t.data[r.at..r.mid])
+        let kept = r.first == r.end
+        for s in r.first..r.end { if reject_scope(t, t.scopes[s], found, mut out, mut rejected) { kept = true } }
+        out.push_bytes(t.data[r.mid_to..r.to])
+        if kept { close_len(mut out, mark) } else { out.truncate(undo) }
+    }
+    Rejected { data: marshaled(sig, out.into_vec()), rejected }
+}
+
+/// The items of a scope that is removed as a whole.
+priv fn reject_all(t: Tree, s: Node) -> u64 {
+    if t.sig != Signal.Metrics { return s.end - s.first }
+    let n: u64 = 0
+    for m in s.first..s.end { n += t.metrics[m].end - t.metrics[m].first }
+    n
+}
+
+/// Writes a scope without its invalid items. False when nothing of it is kept.
+priv fn reject_scope(t: Tree, s: Node, found: [u64], mut out: std.bytes.Bytes, mut rejected: u64) -> bool {
+    if any_within(found, s.at, s.mid) || any_within(found, s.mid_to, s.to) {
+        rejected += reject_all(t, s)
+        return false
+    }
+    let undo = out.len()
+    out.push_byte(t.data[s.tag])
+    let mark = open_len(mut out, s.to - s.at)
+    out.push_bytes(t.data[s.at..s.mid])
+    let kept = s.first == s.end
+    if t.sig == Signal.Metrics {
+        for m in s.first..s.end { if reject_metric(t, m, found, mut out, mut rejected) { kept = true } }
+    } else if reject_items(t, s, found, mut out, mut rejected) {
+        kept = true
+    }
+    out.push_bytes(t.data[s.mid_to..s.to])
+    if kept { close_len(mut out, mark) } else { out.truncate(undo) }
+    kept
+}
+
+/// Writes the valid children of `n`. False when there are none.
+priv fn reject_items(t: Tree, n: Node, found: [u64], mut out: std.bytes.Bytes, mut rejected: u64) -> bool {
+    let kept = false
+    for i in n.first..n.end {
+        let at = t.items[i]
+        let next = if i + 1 < n.end { t.items[i + 1] } else { n.mid_to }
+        if any_within(found, at, next) {
+            rejected += 1
+        } else {
+            out.push_bytes(t.data[at..next])
+            kept = true
+        }
+    }
+    kept
+}
+
+priv fn reject_metric(t: Tree, m: u64, found: [u64], mut out: std.bytes.Bytes, mut rejected: u64) -> bool {
+    let n = t.metrics[m]
+    let v = t.values[m]
+    if any_within(found, n.at, v.tag) || any_within(found, v.to, n.to) {
+        rejected += n.end - n.first
+        return false
+    }
+    if n.first == n.end {
+        out.push_bytes(t.data[n.tag..n.to])
+        return true
+    }
+    let undo = out.len()
+    out.push_byte(t.data[n.tag])
+    let mark = open_len(mut out, n.to - n.at)
+    out.push_bytes(t.data[n.at..v.tag])
+    out.push_byte(t.data[v.tag])
+    let inner = open_len(mut out, v.to - v.at)
+    out.push_bytes(t.data[v.at..n.mid])
+    let kept = reject_items(t, n, found, mut out, mut rejected)
+    out.push_bytes(t.data[n.mid_to..v.to])
+    close_len(mut out, inner)
+    out.push_bytes(t.data[v.to..n.to])
+    if kept { close_len(mut out, mark) } else { out.truncate(undo) }
+    kept
+}

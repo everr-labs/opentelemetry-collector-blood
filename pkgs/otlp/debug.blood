@@ -1,0 +1,944 @@
+/// The text the debug exporter prints at its normal and detailed verbosity. Basic verbosity prints
+/// only the counts in `Info`.
+namespace otlp
+
+/// The output of the debug exporter's normal marshaler; bytes that are not UTF-8 become U+FFFD.
+pub fn debug_normal(sig: Signal, data: [u8]) -> str {
+    std.bytes.Bytes.from_vec(debug_text(sig, data, false)).into_str_lossy()
+}
+
+/// The output of the debug exporter's detailed marshaler; bytes that are not UTF-8 become U+FFFD.
+pub fn debug_detailed(sig: Signal, data: [u8]) -> str {
+    std.bytes.Bytes.from_vec(debug_text(sig, data, true)).into_str_lossy()
+}
+
+/// The exact bytes of the debug exporter's text, which can hold strings that are not UTF-8. Empty for
+/// a request that `scan` rejects.
+pub fn debug_text(sig: Signal, data: [u8], detailed: bool) -> Vec<u8> {
+    match try parsed(sig, data, true) {
+        .Ok(v) => {
+            let t = Report { b: std.bytes.Bytes.with_capacity(v.len() * if detailed { 6 } else { 2 } + 64), nums: [], more: [] }
+            let request = Field { e: request_entry(sig), at: 0, next: v.len() }
+            if detailed { Report.detailed(mut t, v, sig, request) } else { Report.normal(mut t, v, sig, request) }
+            t.b.into_vec()
+        }
+        .Err(_) => [],
+    }
+}
+
+/// A tag entry whose child is the request message, so that `fields_of` can open the request.
+priv fn request_entry(sig: Signal) -> u32 { K_MSG | request_msg(sig) << 18 | 1 << 24 }
+
+/// The fields of one canonical message by field number: the first occurrence of each.
+@derive(Copy)
+priv struct Fields {
+    msg: u32
+    to: u64
+    pos: [u64; 17]
+    f: [Field; 17]
+}
+
+/// The fields of the message in `f`, or none for an absent one.
+priv fn fields_of(data: [u8], f: Field) -> Fields {
+    let m = Fields { msg: 0, to: f.next, pos: [f.next; 17], f: [NONE; 17] }
+    if f.e == 0 { return m }
+    m.msg = t_child(f.e)
+    let pos = f.at
+    while pos < f.next {
+        let x = field_at(data, m.msg, pos, f.next)
+        if x.e != 0 {
+            let n = num_of(x.e)
+            if n < 17 && m.f[n].e == 0 {
+                m.f[n] = x
+                m.pos[n] = pos
+            }
+        }
+        pos = x.next
+    }
+    m
+}
+
+priv fn Fields.has(m: Fields, num: u64) -> bool { m.f[num].e != 0 }
+
+/// The value of a singular number as an integer; 0 when it is absent.
+priv fn Fields.int(m: Fields, data: [u8], num: u64) -> u64 { number_at(data, m.f[num]) }
+
+priv fn Fields.double(m: Fields, data: [u8], num: u64) -> f64 { std.f64.from_bits(m.int(data, num)) }
+
+priv fn Fields.bytes(m: Fields, data: [u8], num: u64) -> [u8] from { data } { data[m.f[num].at..m.f[num].next] }
+
+/// A cursor over one repeated field of a canonical message, whose elements are adjacent.
+@derive(Copy)
+priv struct Each {
+    msg: u32
+    num: u64
+    pos: u64
+    to: u64
+}
+
+priv fn Fields.each(m: Fields, num: u64) -> Each { Each { msg: m.msg, num, pos: m.pos[num], to: m.to } }
+
+/// The next element, or a field without an entry after the last one.
+priv fn Each.next(mut it: Each, data: [u8]) -> Field {
+    if it.pos >= it.to { return NONE }
+    let f = field_at(data, it.msg, it.pos, it.to)
+    if f.e == 0 || num_of(f.e) != it.num {
+        it.pos = it.to
+        return NONE
+    }
+    it.pos = f.next
+    f
+}
+
+/// The words the two marshalers use for a signal.
+priv struct Words {
+    /// The noun of the normal output.
+    normal: str
+    resource: str
+    scope: str
+    item: str
+}
+
+priv fn words(sig: Signal) -> Words {
+    match sig {
+        Signal.Traces => Words { normal: "Traces", resource: "ResourceSpans", scope: "ScopeSpans", item: "Span" },
+        Signal.Metrics => Words { normal: "Metrics", resource: "ResourceMetrics", scope: "ScopeMetrics", item: "Metric" },
+        Signal.Logs => Words { normal: "Log", resource: "ResourceLog", scope: "ScopeLogs", item: "LogRecord" },
+        Signal.Profiles => Words { normal: "Profiles", resource: "ResourceProfiles", scope: "ScopeProfiles", item: "Profile" },
+    }
+}
+
+/// The dictionary tables that profile attributes refer to.
+priv struct Tables {
+    strings: Vec<Field>
+    attributes: Vec<Field>
+}
+
+priv fn tables_of(data: [u8], dict: Fields) -> Tables {
+    let t = Tables { strings: [], attributes: [] }
+    let it = dict.each(T_STRING)
+    loop {
+        let f = it.next(data)
+        if f.e == 0 { break }
+        t.strings.push(f)
+    }
+    it = dict.each(T_ATTRIBUTE)
+    loop {
+        let f = it.next(data)
+        if f.e == 0 { break }
+        t.attributes.push(f)
+    }
+    t
+}
+
+priv struct Report {
+    b: std.bytes.Bytes
+    nums: Vec<u64>
+    more: Vec<u64>
+}
+
+// Fields shared by the resource, scope and span containers of all signals.
+priv const RESOURCES: u64 = 1
+priv const RESOURCE: u64 = 1
+priv const SCOPE: u64 = 1
+priv const CHILDREN: u64 = 2
+priv const SCHEMA_URL: u64 = 3
+priv const RESOURCE_ATTRIBUTES: u64 = 1
+priv const SCOPE_NAME: u64 = 1
+priv const SCOPE_VERSION: u64 = 2
+priv const SCOPE_ATTRIBUTES: u64 = 3
+
+priv fn Report.end(mut t: Report) { t.b.push_byte('\n') }
+
+/// `head`, a number and a line break.
+priv fn Report.numbered(mut t: Report, head: str, i: u64) {
+    t.b.push_str(head)
+    t.b.push_u64(i)
+    t.end()
+}
+
+/// `head`, raw bytes and a line break.
+priv fn Report.line(mut t: Report, head: str, value: [u8]) {
+    t.b.push_str(head)
+    t.b.push_bytes(value)
+    t.end()
+}
+
+priv fn Report.words(mut t: Report, head: str, value: str) {
+    t.b.push_str(head)
+    t.b.push_str(value)
+    t.end()
+}
+
+priv fn Report.signed(mut t: Report, head: str, value: u64) {
+    t.b.push_str(head)
+    t.b.push_i64(value.to_i64())
+    t.end()
+}
+
+priv fn Report.time(mut t: Report, head: str, value: u64) {
+    t.b.push_str(head)
+    push_time(mut t.b, value)
+    t.end()
+}
+
+priv fn Report.id(mut t: Report, head: str, value: [u8]) {
+    t.b.push_str(head)
+    push_id(mut t.b, value)
+    t.end()
+}
+
+priv fn Report.fixed(mut t: Report, head: str, value: f64) {
+    t.b.push_str(head)
+    push_fixed(mut t.b, value)
+    t.end()
+}
+
+/// The attribute list `num` of `m` as `key=value` items, `sep` between them and `first` before them.
+priv fn Report.pairs(mut t: Report, data: [u8], m: Fields, num: u64, first: str, sep: str) {
+    let it = m.each(num)
+    let lead = first
+    loop {
+        let f = it.next(data)
+        if f.e == 0 { return }
+        let x = entry_at(data, f, 0)
+        t.b.push_str(lead)
+        t.b.push_bytes(data[x.key.at..x.key.next])
+        t.b.push_byte('=')
+        push_value(mut t.b, data, x.value)
+        lead = sep
+    }
+}
+
+priv fn Report.normal(mut t: Report, data: [u8], sig: Signal, request: Field) {
+    let w = words(sig)
+    let top = fields_of(data, request)
+    let tables = if sig == Signal.Profiles { tables_of(data, fields_of(data, top.f[2])) } else { Tables { strings: [], attributes: [] } }
+    let resources = top.each(RESOURCES)
+    let i: u64 = 0
+    loop {
+        let r = resources.next(data)
+        if r.e == 0 { return }
+        let group = fields_of(data, r)
+        t.b.push_str("Resource")
+        t.b.push_str(w.normal)
+        t.b.push_str(" #")
+        t.b.push_u64(i)
+        if group.has(SCHEMA_URL) {
+            t.b.push_str(" [")
+            t.b.push_bytes(group.bytes(data, SCHEMA_URL))
+            t.b.push_byte(']')
+        }
+        t.pairs(data, fields_of(data, group.f[RESOURCE]), RESOURCE_ATTRIBUTES, " ", " ")
+        t.end()
+        let scopes = group.each(CHILDREN)
+        let j: u64 = 0
+        loop {
+            let s = scopes.next(data)
+            if s.e == 0 { break }
+            let list = fields_of(data, s)
+            t.b.push_str("Scope")
+            t.b.push_str(w.normal)
+            t.b.push_str(" #")
+            t.b.push_u64(j)
+            t.scope_details(data, list)
+            t.end()
+            let items = list.each(CHILDREN)
+            loop {
+                let x = items.next(data)
+                if x.e == 0 { break }
+                match sig {
+                    Signal.Traces => t.normal_span(data, x),
+                    Signal.Metrics => t.normal_metric(data, x),
+                    Signal.Logs => t.normal_log(data, x),
+                    Signal.Profiles => t.normal_profile(data, x, tables),
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+priv fn Report.scope_details(mut t: Report, data: [u8], list: Fields) {
+    let scope = fields_of(data, list.f[SCOPE])
+    let named = scope.has(SCOPE_NAME) || scope.has(SCOPE_VERSION)
+    if named { t.b.push_byte(' ') }
+    t.b.push_bytes(scope.bytes(data, SCOPE_NAME))
+    if scope.has(SCOPE_VERSION) {
+        t.b.push_byte('@')
+        t.b.push_bytes(scope.bytes(data, SCOPE_VERSION))
+    }
+    if list.has(SCHEMA_URL) {
+        t.b.push_str(" [")
+        t.b.push_bytes(list.bytes(data, SCHEMA_URL))
+        t.b.push_byte(']')
+    }
+    t.pairs(data, scope, SCOPE_ATTRIBUTES, " ", " ")
+}
+
+priv fn Report.normal_span(mut t: Report, data: [u8], f: Field) {
+    let m = fields_of(data, f)
+    t.b.push_bytes(m.bytes(data, 5))
+    t.b.push_byte(' ')
+    push_id(mut t.b, m.bytes(data, 1))
+    t.b.push_byte(' ')
+    push_id(mut t.b, m.bytes(data, 2))
+    t.pairs(data, m, 9, " ", " ")
+    t.end()
+}
+
+priv fn Report.normal_log(mut t: Report, data: [u8], f: Field) {
+    let m = fields_of(data, f)
+    push_value(mut t.b, data, m.f[5])
+    t.b.push_byte(' ')
+    t.pairs(data, m, 6, "", " ")
+    t.end()
+}
+
+priv fn Report.normal_profile(mut t: Report, data: [u8], f: Field, tables: Tables) {
+    let m = fields_of(data, f)
+    push_id(mut t.b, m.bytes(data, 7))
+    t.b.push_str(" samples=")
+    let samples = m.each(2)
+    let n: u64 = 0
+    while samples.next(data).e != 0 { n += 1 }
+    t.b.push_u64(n)
+    numbers_of(data, m.f[11], mut t.nums)
+    for i in 0..t.nums.len() {
+        t.b.push_byte(' ')
+        let index = t.nums[i]
+        if t.table_attribute(data, tables, index, "=") { push_value(mut t.b, data, fields_of(data, tables.attributes[index]).f[2]) }
+    }
+    t.end()
+}
+
+/// The key of a dictionary attribute and `sep`, or Go's note when the table is too short. True when
+/// the value is to follow.
+priv fn Report.table_attribute(mut t: Report, data: [u8], tables: Tables, index: u64, sep: str) -> bool {
+    if index >= tables.attributes.len() {
+        t.b.push_str("[Missing Dictionary AttributeTable Item #")
+        t.b.push_i64(index.to_i64())
+        t.b.push_byte(']')
+        return false
+    }
+    let key = fields_of(data, tables.attributes[index]).int(data, 1)
+    if key < tables.strings.len() {
+        t.b.push_bytes(data[tables.strings[key].at..tables.strings[key].next])
+    } else {
+        t.b.push_str("[Missing Dictionary Key String Item #")
+        t.b.push_i64(key.to_i64())
+        t.b.push_byte(']')
+    }
+    t.b.push_str(sep)
+    true
+}
+
+priv const GAUGE: u64 = 5
+priv const SUM: u64 = 7
+priv const HISTOGRAM: u64 = 9
+priv const EXPONENTIAL: u64 = 10
+priv const SUMMARY: u64 = 11
+
+/// The number of a metric's data field, or 0 when it has none.
+priv fn metric_type(m: Fields) -> u64 {
+    if m.has(GAUGE) { GAUGE } else if m.has(SUM) { SUM } else if m.has(HISTOGRAM) { HISTOGRAM } else if m.has(EXPONENTIAL) { EXPONENTIAL } else if m.has(SUMMARY) { SUMMARY } else { 0 }
+}
+
+/// The field number of a data point's attributes.
+priv fn point_attributes(kind: u64) -> u64 { if kind == HISTOGRAM { 9 } else if kind == EXPONENTIAL { 1 } else { 7 } }
+
+priv fn Report.normal_metric(mut t: Report, data: [u8], f: Field) {
+    let m = fields_of(data, f)
+    let kind = metric_type(m)
+    if kind == 0 { return }
+    let points = fields_of(data, m.f[kind]).each(1)
+    loop {
+        let x = points.next(data)
+        if x.e == 0 { return }
+        let p = fields_of(data, x)
+        t.b.push_bytes(m.bytes(data, 1))
+        t.b.push_byte('{')
+        t.pairs(data, p, point_attributes(kind), "", ",")
+        t.b.push_str("} ")
+        if kind == GAUGE || kind == SUM {
+            if p.has(6) { t.b.push_i64(p.int(data, 6).to_i64()) } else if p.has(4) { push_v(mut t.b, p.double(data, 4)) }
+        } else {
+            t.b.push_str("count=")
+            t.b.push_u64(p.int(data, 4))
+            if kind == HISTOGRAM {
+                t.normal_optional(data, p, 11, 12)
+                t.normal_buckets(data, p)
+            } else if kind == EXPONENTIAL {
+                t.normal_optional(data, p, 12, 13)
+                t.normal_exponential(data, p)
+            } else {
+                t.b.push_str(" sum=")
+                push_fixed(mut t.b, p.double(data, 5))
+                t.normal_quantiles(data, p)
+            }
+        }
+        t.end()
+    }
+}
+
+priv fn Report.normal_optional(mut t: Report, data: [u8], p: Fields, min: u64, max: u64) {
+    if p.has(5) {
+        t.b.push_str(" sum=")
+        push_v(mut t.b, p.double(data, 5))
+    }
+    if p.has(min) {
+        t.b.push_str(" min=")
+        push_v(mut t.b, p.double(data, min))
+    }
+    if p.has(max) {
+        t.b.push_str(" max=")
+        push_v(mut t.b, p.double(data, max))
+    }
+}
+
+priv fn Report.normal_buckets(mut t: Report, data: [u8], p: Fields) {
+    numbers_of(data, p.f[6], mut t.nums)
+    numbers_of(data, p.f[7], mut t.more)
+    for i in 0..t.nums.len() {
+        t.b.push_byte(' ')
+        if i < t.more.len() {
+            t.b.push_str("le")
+            push_v(mut t.b, std.f64.from_bits(t.more[i]))
+            t.b.push_byte('=')
+        }
+        t.b.push_u64(t.nums[i])
+    }
+}
+
+priv fn Report.normal_bound(mut t: Report, bound: f64, count: u64) {
+    t.b.push_str(" le")
+    push_v(mut t.b, bound)
+    t.b.push_byte('=')
+    t.b.push_u64(count)
+}
+
+priv fn Report.normal_exponential(mut t: Report, data: [u8], p: Fields) {
+    let factor = log_base(p.int(data, 6).to_i64())
+    let offset = t.buckets(data, p.f[9])
+    let i = t.nums.len()
+    while i > 0 {
+        i -= 1
+        t.normal_bound(-go_exp((offset + i.to_f64()) * factor), t.nums[i])
+    }
+    if p.has(7) {
+        t.b.push_str(" zero=")
+        t.b.push_u64(p.int(data, 7))
+    }
+    offset = t.buckets(data, p.f[8])
+    for j in 0..t.nums.len() { t.normal_bound(go_exp((offset + j.to_f64() + 1.0) * factor), t.nums[j]) }
+}
+
+/// Loads the counts of a Buckets message and returns its offset.
+priv fn Report.buckets(mut t: Report, data: [u8], f: Field) -> f64 {
+    let m = fields_of(data, f)
+    numbers_of(data, m.f[2], mut t.nums)
+    m.int(data, 1).to_i64().to_f64()
+}
+
+priv fn Report.normal_quantiles(mut t: Report, data: [u8], p: Fields) {
+    let it = p.each(6)
+    loop {
+        let f = it.next(data)
+        if f.e == 0 { return }
+        let q = fields_of(data, f)
+        t.b.push_str(" q")
+        push_v(mut t.b, q.double(data, 1))
+        t.b.push_byte('=')
+        push_v(mut t.b, q.double(data, 2))
+    }
+}
+
+/// The attribute list `num` of `m` under a header line, one attribute per line; nothing when empty.
+priv fn Report.attributes(mut t: Report, data: [u8], m: Fields, num: u64, header: str, prefix: str) {
+    let it = m.each(num)
+    let first = true
+    loop {
+        let f = it.next(data)
+        if f.e == 0 { return }
+        if first { t.words(header, "") }
+        first = false
+        let x = entry_at(data, f, 0)
+        t.b.push_str(prefix)
+        t.b.push_bytes(data[x.key.at..x.key.next])
+        t.b.push_str(": ")
+        t.typed(data, x.value)
+        t.end()
+    }
+}
+
+/// `Type(value)`.
+priv fn Report.typed(mut t: Report, data: [u8], value: Field) {
+    t.b.push_str(type_name(data, value))
+    t.b.push_byte('(')
+    push_value(mut t.b, data, value)
+    t.b.push_byte(')')
+}
+
+/// The prefix of attribute lines below a plain header and below one that is a list item itself.
+priv const ITEM: str = "     -> "
+priv const NESTED: str = "          -> "
+
+priv fn Report.detailed(mut t: Report, data: [u8], sig: Signal, request: Field) {
+    let w = words(sig)
+    let top = fields_of(data, request)
+    let tables = Tables { strings: [], attributes: [] }
+    if sig == Signal.Profiles {
+        let dict = fields_of(data, top.f[2])
+        tables = tables_of(data, dict)
+        t.dictionary(data, dict, tables)
+    }
+    let resources = top.each(RESOURCES)
+    let i: u64 = 0
+    loop {
+        let r = resources.next(data)
+        if r.e == 0 { return }
+        let group = fields_of(data, r)
+        let resource = fields_of(data, group.f[RESOURCE])
+        t.b.push_str(w.resource)
+        t.numbered(" #", i)
+        t.line("Resource SchemaURL: ", group.bytes(data, SCHEMA_URL))
+        t.attributes(data, resource, RESOURCE_ATTRIBUTES, "Resource attributes:", ITEM)
+        t.entity_refs(data, resource)
+        let scopes = group.each(CHILDREN)
+        let j: u64 = 0
+        loop {
+            let s = scopes.next(data)
+            if s.e == 0 { break }
+            let list = fields_of(data, s)
+            let scope = fields_of(data, list.f[SCOPE])
+            t.b.push_str(w.scope)
+            t.numbered(" #", j)
+            t.b.push_str(w.scope)
+            t.line(" SchemaURL: ", list.bytes(data, SCHEMA_URL))
+            t.b.push_str("InstrumentationScope ")
+            t.b.push_bytes(scope.bytes(data, SCOPE_NAME))
+            t.line(" ", scope.bytes(data, SCOPE_VERSION))
+            t.attributes(data, scope, SCOPE_ATTRIBUTES, "InstrumentationScope attributes:", ITEM)
+            let items = list.each(CHILDREN)
+            let k: u64 = 0
+            loop {
+                let x = items.next(data)
+                if x.e == 0 { break }
+                t.b.push_str(w.item)
+                t.numbered(" #", k)
+                match sig {
+                    Signal.Traces => t.span(data, x),
+                    Signal.Metrics => t.metric(data, x),
+                    Signal.Logs => t.log(data, x),
+                    Signal.Profiles => t.profile(data, x, tables),
+                }
+                k += 1
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+priv fn Report.entity_refs(mut t: Report, data: [u8], resource: Fields) {
+    let it = resource.each(3)
+    let i: u64 = 0
+    loop {
+        let f = it.next(data)
+        if f.e == 0 { return }
+        if i == 0 { t.b.push_str("Resource entity refs:\n") }
+        let m = fields_of(data, f)
+        t.b.push_str("     -> Entity ref #")
+        t.b.push_u64(i)
+        t.b.push_str(":\n")
+        t.line("          -> Type: ", m.bytes(data, 2))
+        if m.has(1) { t.line("          -> Schema URL: ", m.bytes(data, 1)) }
+        t.keys(data, m, 3, "          -> ID keys:")
+        t.keys(data, m, 4, "          -> Description keys:")
+        i += 1
+    }
+}
+
+priv fn Report.keys(mut t: Report, data: [u8], m: Fields, num: u64, header: str) {
+    if m.has(num) { t.words(header, "") }
+    let it = m.each(num)
+    loop {
+        let f = it.next(data)
+        if f.e == 0 { return }
+        t.line("               -> ", data[f.at..f.next])
+    }
+}
+
+priv fn Report.span(mut t: Report, data: [u8], f: Field) {
+    let m = fields_of(data, f)
+    let status = fields_of(data, m.f[15])
+    t.id("    Trace ID       : ", m.bytes(data, 1))
+    t.id("    Parent ID      : ", m.bytes(data, 4))
+    t.id("    ID             : ", m.bytes(data, 2))
+    t.line("    Name           : ", m.bytes(data, 5))
+    t.words("    Kind           : ", kind_name(m.int(data, 6)))
+    if m.has(3) { t.line("    TraceState     : ", m.bytes(data, 3)) }
+    t.time("    Start time     : ", m.int(data, 7))
+    t.time("    End time       : ", m.int(data, 8))
+    t.words("    Status code    : ", status_name(status.int(data, 3)))
+    t.line("    Status message : ", status.bytes(data, 2))
+    t.numbered("    DroppedAttributesCount: ", m.int(data, 10))
+    t.numbered("    DroppedEventsCount: ", m.int(data, 12))
+    t.numbered("    DroppedLinksCount: ", m.int(data, 14))
+    t.attributes(data, m, 9, "Attributes:", ITEM)
+    t.events(data, m)
+    t.links(data, m)
+}
+
+priv fn Report.events(mut t: Report, data: [u8], m: Fields) {
+    if m.has(11) { t.words("Events:", "") }
+    let it = m.each(11)
+    let i: u64 = 0
+    loop {
+        let f = it.next(data)
+        if f.e == 0 { return }
+        let e = fields_of(data, f)
+        t.numbered("SpanEvent #", i)
+        t.line("     -> Name: ", e.bytes(data, 2))
+        t.time("     -> Timestamp: ", e.int(data, 1))
+        t.numbered("     -> DroppedAttributesCount: ", e.int(data, 4))
+        t.attributes(data, e, 3, "     -> Attributes::", NESTED)
+        i += 1
+    }
+}
+
+priv fn Report.links(mut t: Report, data: [u8], m: Fields) {
+    if m.has(13) { t.words("Links:", "") }
+    let it = m.each(13)
+    let i: u64 = 0
+    loop {
+        let f = it.next(data)
+        if f.e == 0 { return }
+        let l = fields_of(data, f)
+        t.numbered("SpanLink #", i)
+        t.id("     -> Trace ID: ", l.bytes(data, 1))
+        t.id("     -> ID: ", l.bytes(data, 2))
+        t.line("     -> TraceState: ", l.bytes(data, 3))
+        t.numbered("     -> DroppedAttributesCount: ", l.int(data, 5))
+        t.attributes(data, l, 4, "     -> Attributes::", NESTED)
+        i += 1
+    }
+}
+
+priv fn Report.log(mut t: Report, data: [u8], f: Field) {
+    let m = fields_of(data, f)
+    t.time("ObservedTimestamp: ", m.int(data, 11))
+    t.time("Timestamp: ", m.int(data, 1))
+    t.line("SeverityText: ", m.bytes(data, 3))
+    let severity = m.int(data, 2).to_i64()
+    t.b.push_str("SeverityNumber: ")
+    push_severity(mut t.b, severity)
+    t.b.push_byte('(')
+    t.b.push_i64(severity)
+    t.b.push_str(")\n")
+    if m.has(12) { t.line("EventName: ", m.bytes(data, 12)) }
+    t.b.push_str("Body: ")
+    t.typed(data, m.f[5])
+    t.end()
+    t.attributes(data, m, 6, "Attributes:", ITEM)
+    t.id("Trace ID: ", m.bytes(data, 9))
+    t.id("Span ID: ", m.bytes(data, 10))
+    t.numbered("Flags: ", m.int(data, 8))
+}
+
+priv fn Report.metric(mut t: Report, data: [u8], f: Field) {
+    let m = fields_of(data, f)
+    let kind = metric_type(m)
+    let x = fields_of(data, m.f[kind])
+    t.b.push_str("Descriptor:\n")
+    t.line("     -> Name: ", m.bytes(data, 1))
+    t.line("     -> Description: ", m.bytes(data, 2))
+    t.line("     -> Unit: ", m.bytes(data, 3))
+    t.words("     -> DataType: ", metric_name(kind))
+    t.attributes(data, m, 12, "     -> Metadata:", NESTED)
+    if kind == 0 { return }
+    if kind == SUM { t.words("     -> IsMonotonic: ", if x.int(data, 3) != 0 { "true" } else { "false" }) }
+    if kind == SUM || kind == HISTOGRAM || kind == EXPONENTIAL {
+        t.words("     -> AggregationTemporality: ", temporality_name(x.int(data, 2)))
+    }
+    let title = if kind == HISTOGRAM { "HistogramDataPoints #" } else if kind == EXPONENTIAL { "ExponentialHistogramDataPoints #" } else if kind == SUMMARY { "SummaryDataPoints #" } else { "NumberDataPoints #" }
+    let points = x.each(1)
+    let i: u64 = 0
+    loop {
+        let y = points.next(data)
+        if y.e == 0 { return }
+        let p = fields_of(data, y)
+        t.numbered(title, i)
+        t.attributes(data, p, point_attributes(kind), "Data point attributes:", ITEM)
+        t.time("StartTimestamp: ", p.int(data, 2))
+        t.time("Timestamp: ", p.int(data, 3))
+        if kind == GAUGE || kind == SUM {
+            if p.has(6) { t.signed("Value: ", p.int(data, 6)) } else if p.has(4) { t.fixed("Value: ", p.double(data, 4)) }
+            t.exemplars(data, p, 5)
+        } else {
+            t.numbered("Count: ", p.int(data, 4))
+            if p.has(5) || kind == SUMMARY { t.fixed("Sum: ", p.double(data, 5)) }
+            if kind == HISTOGRAM { t.histogram(data, p) } else if kind == EXPONENTIAL { t.exponential(data, p) } else { t.quantiles(data, p) }
+        }
+        i += 1
+    }
+}
+
+priv fn Report.histogram(mut t: Report, data: [u8], p: Fields) {
+    if p.has(11) { t.fixed("Min: ", p.double(data, 11)) }
+    if p.has(12) { t.fixed("Max: ", p.double(data, 12)) }
+    numbers_of(data, p.f[7], mut t.nums)
+    for i in 0..t.nums.len() {
+        t.b.push_str("ExplicitBounds #")
+        t.b.push_u64(i)
+        t.fixed(": ", std.f64.from_bits(t.nums[i]))
+    }
+    numbers_of(data, p.f[6], mut t.nums)
+    for i in 0..t.nums.len() {
+        t.b.push_str("Buckets #")
+        t.b.push_u64(i)
+        t.numbered(", Count: ", t.nums[i])
+    }
+    t.exemplars(data, p, 8)
+}
+
+priv fn Report.bucket(mut t: Report, open: str, from: f64, to: f64, close: str, count: u64) {
+    t.b.push_str(open)
+    push_fixed(mut t.b, from)
+    t.b.push_str(", ")
+    push_fixed(mut t.b, to)
+    t.numbered(close, count)
+}
+
+priv fn Report.exponential(mut t: Report, data: [u8], p: Fields) {
+    if p.has(12) { t.fixed("Min: ", p.double(data, 12)) }
+    if p.has(13) { t.fixed("Max: ", p.double(data, 13)) }
+    let factor = log_base(p.int(data, 6).to_i64())
+    let offset = t.buckets(data, p.f[9])
+    let i = t.nums.len()
+    while i > 0 {
+        i -= 1
+        let index = offset + i.to_f64()
+        t.bucket("Bucket [", -go_exp((index + 1.0) * factor), -go_exp(index * factor), "), Count: ", t.nums[i])
+    }
+    if p.has(7) { t.numbered("Bucket [0, 0], Count: ", p.int(data, 7)) }
+    offset = t.buckets(data, p.f[8])
+    for j in 0..t.nums.len() {
+        let index = offset + j.to_f64()
+        t.bucket("Bucket (", go_exp(index * factor), go_exp((index + 1.0) * factor), "], Count: ", t.nums[j])
+    }
+    t.exemplars(data, p, 11)
+}
+
+priv fn Report.quantiles(mut t: Report, data: [u8], p: Fields) {
+    let it = p.each(6)
+    let i: u64 = 0
+    loop {
+        let f = it.next(data)
+        if f.e == 0 { return }
+        let q = fields_of(data, f)
+        t.b.push_str("QuantileValue #")
+        t.b.push_u64(i)
+        t.b.push_str(": Quantile ")
+        push_fixed(mut t.b, q.double(data, 1))
+        t.fixed(", Value ", q.double(data, 2))
+        i += 1
+    }
+}
+
+priv fn Report.exemplars(mut t: Report, data: [u8], p: Fields, num: u64) {
+    if p.has(num) { t.words("Exemplars:", "") }
+    let it = p.each(num)
+    let i: u64 = 0
+    loop {
+        let f = it.next(data)
+        if f.e == 0 { return }
+        let e = fields_of(data, f)
+        t.numbered("Exemplar #", i)
+        t.id("     -> Trace ID: ", e.bytes(data, 5))
+        t.id("     -> Span ID: ", e.bytes(data, 4))
+        t.time("     -> Timestamp: ", e.int(data, 2))
+        if e.has(6) { t.signed("     -> Value: ", e.int(data, 6)) } else if e.has(3) { t.fixed("     -> Value: ", e.double(data, 3)) }
+        t.attributes(data, e, 7, "     -> FilteredAttributes:", NESTED)
+        i += 1
+    }
+}
+
+/// `head` and a packed number field the way fmt's %d prints a slice.
+priv fn Report.slice(mut t: Report, data: [u8], head: str, f: Field) {
+    numbers_of(data, f, mut t.nums)
+    t.b.push_str(head)
+    t.b.push_byte('[')
+    for i in 0..t.nums.len() {
+        if i > 0 { t.b.push_byte(' ') }
+        t.b.push_i64(t.nums[i].to_i64())
+    }
+    t.b.push_str("]\n")
+}
+
+priv fn Report.dictionary(mut t: Report, data: [u8], dict: Fields, tables: Tables) {
+    t.mappings(data, dict)
+    t.locations(data, dict)
+    let functions = dict.each(T_FUNCTION)
+    let i: u64 = 0
+    loop {
+        let f = functions.next(data)
+        if f.e == 0 { break }
+        let m = fields_of(data, f)
+        t.numbered("Function #", i)
+        t.signed("    Name: ", m.int(data, 1))
+        t.signed("    System name: ", m.int(data, 2))
+        t.signed("    Filename: ", m.int(data, 3))
+        t.signed("    Start line: ", m.int(data, 4))
+        i += 1
+    }
+    // Go stores the entries of these two tables under the same keys, so only the last one is left.
+    if tables.attributes.len() > 0 {
+        let m = fields_of(data, tables.attributes[tables.attributes.len() - 1])
+        t.b.push_str("Attribute table:\n     -> Key: Int(")
+        t.b.push_i64(m.int(data, 1).to_i64())
+        t.b.push_str(")\n     -> Value: Str(")
+        push_value(mut t.b, data, m.f[2])
+        t.b.push_str(")\n     -> unit: Int(")
+        t.b.push_i64(m.int(data, 3).to_i64())
+        t.b.push_str(")\n")
+    }
+    let links = dict.each(T_LINK)
+    let last = NONE
+    loop {
+        let f = links.next(data)
+        if f.e == 0 { break }
+        last = f
+    }
+    if last.e != 0 {
+        let m = fields_of(data, last)
+        t.b.push_str("Link table:\n     -> Trace ID: Str(")
+        push_id(mut t.b, m.bytes(data, 1))
+        t.b.push_str(")\n     -> Span ID: Str(")
+        push_id(mut t.b, m.bytes(data, 2))
+        t.b.push_str(")\n")
+    }
+    if tables.strings.len() > 0 { t.b.push_str("String table:\n") }
+    for s in tables.strings { t.line("    ", data[s.at..s.next]) }
+}
+
+priv fn Report.mappings(mut t: Report, data: [u8], dict: Fields) {
+    let it = dict.each(T_MAPPING)
+    let i: u64 = 0
+    loop {
+        let f = it.next(data)
+        if f.e == 0 { return }
+        let m = fields_of(data, f)
+        t.numbered("Mapping #", i)
+        t.numbered("    Memory start: ", m.int(data, 1))
+        t.numbered("    Memory limit: ", m.int(data, 2))
+        t.numbered("    File offset: ", m.int(data, 3))
+        t.signed("    File name: ", m.int(data, 4))
+        t.slice(data, "    Attributes: ", m.f[5])
+        i += 1
+    }
+}
+
+priv fn Report.locations(mut t: Report, data: [u8], dict: Fields) {
+    let it = dict.each(T_LOCATION)
+    let i: u64 = 0
+    loop {
+        let f = it.next(data)
+        if f.e == 0 { return }
+        let m = fields_of(data, f)
+        t.numbered("Location #", i)
+        t.signed("    Mapping index: ", m.int(data, 1))
+        t.numbered("    Address: ", m.int(data, 2))
+        let lines = m.each(3)
+        let j: u64 = 0
+        loop {
+            let x = lines.next(data)
+            if x.e == 0 { break }
+            let l = fields_of(data, x)
+            t.numbered("    Line #", j)
+            t.signed("        Function index: ", l.int(data, 1))
+            t.signed("        Line: ", l.int(data, 2))
+            t.signed("        Column: ", l.int(data, 3))
+            j += 1
+        }
+        t.slice(data, "    Attributes: ", m.f[4])
+        i += 1
+    }
+}
+
+priv fn Report.profile(mut t: Report, data: [u8], f: Field, tables: Tables) {
+    let m = fields_of(data, f)
+    t.id("    Profile ID     : ", m.bytes(data, 7))
+    t.time("    Start time     : ", m.int(data, 3))
+    t.numbered("    DurationNano   : ", m.int(data, 4))
+    t.numbered("    Dropped attributes count: ", m.int(data, 8))
+    let it = m.each(2)
+    let i: u64 = 0
+    loop {
+        let x = it.next(data)
+        if x.e == 0 { return }
+        let s = fields_of(data, x)
+        t.numbered("    Sample #", i)
+        t.slice(data, "        Values: ", s.f[4])
+        numbers_of(data, s.f[2], mut t.nums)
+        if t.nums.len() > 0 { t.b.push_str("        Attributes:\n") }
+        for j in 0..t.nums.len() {
+            t.b.push_str("             -> ")
+            let index = t.nums[j]
+            if t.table_attribute(data, tables, index, ": ") { t.typed(data, fields_of(data, tables.attributes[index]).f[2]) }
+            t.end()
+        }
+        i += 1
+    }
+}
+
+priv fn kind_name(v: u64) -> str {
+    match v {
+        0 => "Unspecified",
+        1 => "Internal",
+        2 => "Server",
+        3 => "Client",
+        4 => "Producer",
+        5 => "Consumer",
+        _ => "",
+    }
+}
+
+priv fn status_name(v: u64) -> str {
+    match v {
+        0 => "Unset",
+        1 => "Ok",
+        2 => "Error",
+        _ => "",
+    }
+}
+
+priv fn temporality_name(v: u64) -> str {
+    match v {
+        0 => "Unspecified",
+        1 => "Delta",
+        2 => "Cumulative",
+        _ => "",
+    }
+}
+
+priv fn metric_name(kind: u64) -> str {
+    match kind {
+        5 => "Gauge",
+        7 => "Sum",
+        9 => "Histogram",
+        10 => "ExponentialHistogram",
+        11 => "Summary",
+        _ => "Empty",
+    }
+}
+
+/// Six names with the variants 2 to 4 each, from 1 on.
+priv fn push_severity(mut out: std.bytes.Bytes, v: i64) {
+    if v == 0 { out.push_str("Unspecified") }
+    if v < 1 || v > 24 { return }
+    let i = (v - 1).to_u64()
+    out.push_str(["Trace", "Debug", "Info", "Warn", "Error", "Fatal"][i / 4])
+    if i % 4 > 0 { out.push_u64(i % 4 + 1) }
+}

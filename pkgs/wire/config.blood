@@ -1,0 +1,137 @@
+/// Settings, named and defaulted like the collector's config packages. Durations are nanoseconds.
+namespace wire
+
+@derive(Eq, Show)
+pub struct Header { pub name: str, pub value: str }
+
+@derive(Eq, Show)
+pub struct AddrConfig {
+    pub endpoint: str = "",
+    pub transport: str = "tcp",          // tcp tcp4 tcp6 unix
+    pub dialer_timeout: i64 = 0,
+}
+
+@derive(Eq, Show)
+pub struct TlsConfig {                    // configtls.Config
+    pub ca_file: str = "", pub ca_pem: str = "",
+    pub cert_file: str = "", pub cert_pem: str = "",
+    pub key_file: str = "", pub key_pem: str = "",
+    pub include_system_ca_certs_pool: bool = false,
+    pub min_version: str = "", pub max_version: str = "",
+    pub cipher_suites: Vec<str> = [],
+    pub include_insecure_cipher_suites: bool = false,
+    pub curve_preferences: Vec<str> = [],
+    pub reload_interval: i64 = 0,
+    /// The key is in a TPM, which nothing here can open.
+    pub tpm: bool = false,
+}
+@derive(Eq, Show)
+pub struct TlsServerConfig {
+    pub common: TlsConfig = TlsConfig {},
+    pub client_ca_file: str = "",
+    pub client_ca_file_reload: bool = false,
+}
+@derive(Eq, Show)
+pub struct TlsClientConfig {
+    pub common: TlsConfig = TlsConfig {},
+    pub insecure: bool = false,
+    pub insecure_skip_verify: bool = false,
+    pub server_name_override: str = "",
+}
+
+@derive(Eq, Show)
+pub struct GrpcServerConfig {
+    pub net: AddrConfig = AddrConfig {},
+    pub tls: Option<TlsServerConfig> = .None,
+    pub max_recv_msg_size_mib: i64 = 0,       // 0: 4 MiB
+    pub max_concurrent_streams: u32 = 0,      // 0: unlimited
+    pub read_buffer_size: i64 = 0,
+    pub write_buffer_size: i64 = 0,
+    pub keepalive: Option<KeepaliveServerConfig> = .Some(KeepaliveServerConfig {}),
+    pub include_metadata: bool = false,
+}
+@derive(Eq, Show)
+pub struct KeepaliveServerConfig {
+    pub server_parameters: Option<KeepaliveServerParameters> = .Some(KeepaliveServerParameters {}),
+    pub enforcement_policy: Option<KeepaliveEnforcementPolicy> = .Some(KeepaliveEnforcementPolicy {}),
+}
+@derive(Eq, Show)
+pub struct KeepaliveServerParameters {
+    pub max_connection_idle: i64 = 0, pub max_connection_age: i64 = 0,
+    pub max_connection_age_grace: i64 = 0, pub time: i64 = 0, pub timeout: i64 = 0,
+}
+@derive(Eq, Show)
+pub struct KeepaliveEnforcementPolicy { pub min_time: i64 = 0, pub permit_without_stream: bool = false }
+
+@derive(Eq, Show)
+pub struct HttpServerConfig {
+    pub net: AddrConfig = AddrConfig {},
+    pub tls: Option<TlsServerConfig> = .None,
+    pub cors: Option<CorsConfig> = .None,
+    pub max_request_body_size: i64 = 0,       // <= 0: 20 MiB
+    pub include_metadata: bool = false,
+    pub response_headers: Vec<Header> = [],
+    pub compression_algorithms: Option<Vec<str>> = .None,   // .None: the collector's default list
+    pub read_timeout: i64 = 0,
+    pub read_header_timeout: i64 = 60_000_000_000,
+    pub write_timeout: i64 = 30_000_000_000,
+    pub keepalive: Option<HttpKeepaliveServerConfig> = .Some(HttpKeepaliveServerConfig {}),
+    pub keep_alives_enabled: bool = true,
+}
+@derive(Eq, Show)
+pub struct HttpKeepaliveServerConfig { pub idle_timeout: i64 = 60_000_000_000 }
+@derive(Eq, Show)
+pub struct CorsConfig {
+    pub allowed_origins: Vec<str> = [], pub allowed_headers: Vec<str> = [],
+    pub exposed_headers: Vec<str> = [], pub max_age: i64 = 0,       // seconds
+}
+
+@derive(Eq, Show)
+pub struct GrpcClientConfig {
+    pub endpoint: str = "",
+    pub verbatim: bool = false,               // the endpoint is a gRPC target even with http:// in front
+    pub authority: str = "",
+    pub balancer_name: str = "round_robin",
+    pub pick_first: Option<PickFirstConfig> = .None,
+    pub compression: str = "",                // "" none gzip snappy zstd
+    pub headers: Vec<Header> = [],
+    pub keepalive: Option<KeepaliveClientConfig> = .Some(KeepaliveClientConfig {}),
+    pub read_buffer_size: i64 = 0,
+    pub write_buffer_size: i64 = 0,
+    pub tls: TlsClientConfig = TlsClientConfig {},
+    pub user_agent: str = "",
+    pub wait_for_ready: bool = false,
+    pub max_recv_msg_size: i64 = 4_194_304,
+}
+@derive(Eq, Show)
+pub struct PickFirstConfig { pub shuffle_address_list: bool = false }
+@derive(Eq, Show)
+pub struct KeepaliveClientConfig {
+    pub time: i64 = 10_000_000_000, pub timeout: i64 = 10_000_000_000,
+    pub permit_without_stream: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct HttpClientConfig {
+    pub endpoint: str = "",
+    pub proxy_url: str = "",
+    pub tls: TlsClientConfig = TlsClientConfig {},
+    pub read_buffer_size: i64 = 0, pub write_buffer_size: i64 = 0,
+    pub timeout: i64 = 0,
+    pub headers: Vec<Header> = [],
+    pub compression: str = "",                // "" none gzip zlib deflate snappy x-snappy-framed zstd lz4
+    pub compression_level: i64 = 0,           // 0: default level
+    pub max_conns_per_host: i64 = 0,
+    pub response_body: Option<ResponseBodyConfig> = .None,
+    pub http2_read_idle_timeout: i64 = 0, pub http2_ping_timeout: i64 = 0,
+    pub cookies: bool = false,
+    pub force_attempt_http2: bool = true,
+    pub keepalive: Option<HttpKeepaliveClientConfig> = .Some(HttpKeepaliveClientConfig {}),
+}
+@derive(Eq, Show)
+pub struct ResponseBodyConfig { pub max_size: i64 = 0, pub max_size_handler: str = "truncate" }  // or "error"
+@derive(Eq, Show)
+pub struct HttpKeepaliveClientConfig {
+    pub idle_conn_timeout: i64 = 90_000_000_000, pub max_idle_conns: i64 = 100,
+    pub max_idle_conns_per_host: i64 = 0,
+}

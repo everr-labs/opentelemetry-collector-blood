@@ -1,0 +1,530 @@
+/// Marshalling: a [[yamlv4.Value]] to YAML text, as `yaml.Marshal(v)`.
+namespace yamlv4
+
+priv const INDENT: i64 = 4
+priv const MAX_SIMPLE_KEY: u64 = 128
+priv const BASE64_LINE: u64 = 70
+
+/// What `string(yaml.Marshal(v))` gives.
+pub fn marshal(v: Value) -> str {
+    let e = Emitter {}
+    let stack: Vec<Open> = []
+    // Positions of map entries in output order, for every open map.
+    let order: Vec<u32> = []
+    e.child(mut stack, mut order, v, -1, false)
+    while !stack.is_empty() {
+        let top = stack.len() - 1
+        let f = stack[top]
+        if f.i == f.values.len() {
+            order.truncate(f.base)
+            stack.truncate(top)
+            continue
+        }
+        let .Some(keys) = f.keys else {
+            stack[top].i = f.i + 1
+            e.write_indent(f.indent)
+            e.indicator('-', true, true)
+            e.child(mut stack, mut order, f.values[f.i], f.indent, true)
+            continue
+        }
+        let at = order[f.base + f.i].to_u64()
+        let simple = false
+        if !f.key_done {
+            e.write_indent(f.indent)
+            if keys[at].len() > 0 {
+                e.indicator('?', true, true)
+                stack[top].key_done = true
+                e.child(mut stack, mut order, keys[at], f.indent, false)
+                continue
+            }
+            simple = e.leaf(keys[at], f.indent, false, true)
+        }
+        if !simple { e.write_indent(f.indent) }
+        e.indicator(':', !simple, !simple)
+        stack[top].i = f.i + 1
+        stack[top].key_done = false
+        if is_nan(keys[at]) {
+            // Go looks the value up by its key, and `NaN` never finds anything.
+            e.word("null")
+        } else {
+            e.child(mut stack, mut order, f.values[at], f.indent, false)
+        }
+    }
+    e.write_indent(0)
+    std.bytes.Bytes.from_vec(move e.out).into_str_lossy()
+}
+
+priv fn is_nan(v: Value) -> bool {
+    match v {
+        .Float(f) => f != f
+        _ => false
+    }
+}
+
+/// A block collection being written; a list has no `keys`.
+@derive(Copy)
+priv struct Open {
+    values: [Value]
+    keys: Option<[Value]>
+    indent: i64
+    base: u64
+    i: u64 = 0
+    // The key at `i` was a collection and is written; its value is next.
+    key_done: bool = false
+}
+
+priv struct Emitter {
+    out: Vec<u8> = []
+    // Exact only while `indention` holds; nothing reads it otherwise.
+    column: i64 = 0
+    whitespace: bool = true
+    // Only indentation and block indicators so far on this line.
+    indention: bool = true
+}
+
+/// The indentation of what sits inside a collection indented by `indent`; -1 is the document.
+priv fn deeper(indent: i64, in_list: bool, block: bool) -> i64 {
+    if indent < 0 { return if block { 0 } else { INDENT } }
+    if in_list { indent + 2 } else { INDENT * ((indent + INDENT) / INDENT) }
+}
+
+/// Writes a leaf, or opens a collection for the main loop to write.
+priv fn Emitter.child(
+    mut e: Emitter, mut stack: Vec<Open>, mut order: Vec<u32>, v: view Value, indent: i64, in_list: bool,
+) {
+    let .Some(values) = v.children() else {
+        let _ = e.leaf(v, indent, in_list, false)
+        return
+    }
+    if values.is_empty() {
+        let _ = e.leaf(v, indent, in_list, false)
+        return
+    }
+    let base = order.len()
+    let keys = v.child_keys()
+    if keys is .Some(ks) {
+        for i in 0..ks.len() { order.push(i.to_u32()) }
+        let added = order.slice_mut(base, order.len())
+        std.slice.sort_by(mut added) { a, b => compare_for_output(ks[a.to_u64()], ks[b.to_u64()]) }
+    }
+    stack.push(Open { values, keys, indent: deeper(indent, in_list, true), base })
+}
+
+/// Writes a scalar or an empty collection. For a map key, puts `? ` first when the key cannot
+/// stand before a `:`, and tells whether it can.
+priv fn Emitter.leaf(mut e: Emitter, v: Value, indent: i64, in_list: bool, key: bool) -> bool {
+    match v {
+        .Str(s) => return e.text(s, "", plan_text(s), indent, in_list, key)
+        .RawStr(b) => {
+            if std.bytes.is_valid_utf8(b) { return e.text(b, "", plan_text(b), indent, in_list, key) }
+            let coded = encode_base64(b)
+            let plan = Plan { style: .Plain }
+            if coded[coded.len() - 1] == '\n' { plan = Plan { style: .Literal, multiline: true } }
+            return e.text(coded, "!!binary", plan, indent, in_list, key)
+        }
+        .Time(t) => {
+            let shown: Vec<u8> = []
+            push_rfc3339(mut shown, t)
+            // Years the reader does not accept keep their tag.
+            if !(plain_meaning(shown, true) is .Time(_)) { e.word("!!timestamp") }
+            e.word(shown)
+        }
+        .Null => e.word("null")
+        .Bool(b) => e.word(if b { "true" } else { "false" })
+        .Int(n) | .Int64(n) => {
+            e.before_word()
+            e.out.push_i64(n)
+        }
+        .Uint64(n) => {
+            e.before_word()
+            e.out.push_u64(n)
+        }
+        .Float(f) => if f != f {
+            e.word(".nan")
+        } else if f.is_infinite() {
+            e.word(if f > 0.0 { ".inf" } else { "-.inf" })
+        } else {
+            e.before_word()
+            push_go_float(mut e.out, f)
+        }
+        .Duration(n) => {
+            e.before_word()
+            push_duration(mut e.out, n)
+        }
+        .NilList | .List(_) => e.word("[]")
+        .Map(_) => e.word("{}")
+    }
+    true
+}
+
+priv fn Emitter.before_word(mut e: Emitter) {
+    if !e.whitespace { e.out.push(' ') }
+    e.whitespace = false
+    e.indention = false
+}
+
+/// One line that needs no quoting.
+priv fn Emitter.word(mut e: Emitter, s: [u8]) {
+    e.before_word()
+    e.out.push_bytes(s)
+}
+
+priv fn Emitter.indicator(mut e: Emitter, c: u8, spaced: bool, block: bool) {
+    if spaced && !e.whitespace {
+        e.out.push(' ')
+        e.column += 1
+    }
+    e.out.push(c)
+    e.column += 1
+    e.whitespace = false
+    e.indention = e.indention && block
+}
+
+priv fn Emitter.line_break(mut e: Emitter) {
+    e.out.push('\n')
+    e.column = 0
+    e.indention = true
+}
+
+priv fn Emitter.write_indent(mut e: Emitter, indent: i64) {
+    if !e.indention || e.column > indent || e.column == indent && !e.whitespace { e.line_break() }
+    while e.column < indent {
+        e.out.push(' ')
+        e.column += 1
+    }
+    e.whitespace = true
+}
+
+// ---- Strings
+
+/// How a string is going to be written.
+@derive(Copy)
+priv struct Plan {
+    style: ScalarStyle
+    multiline: bool = false
+}
+
+/// What a string's characters allow.
+@derive(Copy)
+priv struct Shape {
+    multiline: bool = false
+    plain: bool = true
+    single_quoted: bool = true
+    literal: bool = true
+}
+
+priv fn plan_text(s: [u8]) -> Plan {
+    let shape = shape_of(s)
+    let style: ScalarStyle = .Plain
+    if has_byte(s, '\n') {
+        style = if s.len() >= 2 && has_ink(s) { .Literal } else { .DoubleQuoted }
+    } else if is_yaml11_word(s) || !(plain_meaning(s, true) is .Str) {
+        style = .DoubleQuoted
+    }
+    if (style is .Plain) && !shape.plain { style = .SingleQuoted }
+    if (style is .SingleQuoted) && !shape.single_quoted { style = .DoubleQuoted }
+    if (style is .Literal) && !shape.literal { style = .DoubleQuoted }
+    Plan { style, multiline: shape.multiline }
+}
+
+/// Whether anything but white space is there.
+priv fn has_ink(s: [u8]) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let r = decode_rune(s, i)
+        if !is_space(r.code) { return true }
+        i += std.num.max(r.width, 1)
+    }
+    false
+}
+
+/// Strings a YAML 1.1 reader would take for a boolean, a merge key or a base 60 number.
+priv fn is_yaml11_word(s: [u8]) -> bool {
+    if s.is_empty() { return false }
+    match s[0] {
+        'y' | 'Y' => s.len() == 1 || is_any(s, "yes", "Yes", "YES")
+        'n' | 'N' => s.len() == 1 || is_any(s, "no", "No", "NO")
+        'o' | 'O' => is_any(s, "on", "On", "ON") || is_any(s, "off", "Off", "OFF")
+        '<' => s.len() == 2 && s[1] == '<'
+        '+' | '-' | '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => is_base60(s)
+        _ => false
+    }
+}
+
+/// `^[-+]?[0-9][0-9_]*(?::[0-5]?[0-9])+(?:\.[0-9_]*)?$`
+priv fn is_base60(s: [u8]) -> bool {
+    let i: u64 = if s[0] == '-' || s[0] == '+' { 1 } else { 0 }
+    if i == s.len() || !is_digit(s[i]) { return false }
+    while i < s.len() && (is_digit(s[i]) || s[i] == '_') { i += 1 }
+    let groups: u64 = 0
+    while i < s.len() && s[i] == ':' {
+        i += 1
+        let from = i
+        while i < s.len() && is_digit(s[i]) { i += 1 }
+        let digits = i - from
+        if digits == 0 || digits > 2 || digits == 2 && s[from] > '5' { return false }
+        groups += 1
+    }
+    if groups == 0 { return false }
+    if i < s.len() && s[i] == '.' {
+        i += 1
+        while i < s.len() && (is_digit(s[i]) || s[i] == '_') { i += 1 }
+    }
+    i == s.len()
+}
+
+/// Whether a line break of any kind starts at `i`; `s` is valid UTF-8.
+priv fn is_break_at(s: [u8], i: u64) -> bool {
+    match s[i] {
+        '\n' | '\r' => true
+        0xC2 => s[i + 1] == 0x85
+        0xE2 => s[i + 1] == 0x80 && (s[i + 2] == 0xA8 || s[i + 2] == 0xA9)
+        _ => false
+    }
+}
+
+/// Characters written as they are; those above U+FFFF are not among them.
+priv fn is_printable_at(s: [u8], i: u64) -> bool {
+    let c = s[i]
+    if c < 0x80 { return c == '\n' || c >= 0x20 && c <= 0x7E }
+    if c == 0xC2 { return s[i + 1] >= 0xA0 }
+    if c == 0xED { return s[i + 1] < 0xA0 }
+    if c == 0xEF {
+        let d = s[i + 1]
+        let last = s[i + 2]
+        return !(d == 0xBB && last == 0xBF) && !(d == 0xBF && (last == 0xBE || last == 0xBF))
+    }
+    c > 0xC2 && c < 0xEF
+}
+
+priv fn shape_of(s: [u8]) -> Shape {
+    let shape = Shape {}
+    if s.is_empty() {
+        shape.literal = false
+        return shape
+    }
+    let n = s.len()
+    let indicators = n >= 3 && (s[0] == '-' || s[0] == '.') && s[1] == s[0] && s[2] == s[0]
+    let special = false
+    let tabs = false
+    let edge_space = false
+    let break_space = false
+    let space_break = false
+    let after_white = true
+    let after_space = false
+    let after_break = false
+    let i: u64 = 0
+    while i < n {
+        let c = s[i]
+        let w = std.num.max(char_width(c), 1)
+        let last = i + w >= n
+        if i == 0 {
+            match c {
+                '#' | ',' | '[' | ']' | '{' | '}' | '&' | '*' | '!' | '|' | '>' | '\'' | '"' | '%' | '@' | '`' => {
+                    indicators = true
+                }
+                '?' | ':' | '-' => if last || is_blank(s[i + w]) { indicators = true }
+                _ => ()
+            }
+        } else if c == ':' {
+            if last || is_blank(s[i + w]) { indicators = true }
+        } else if c == '#' && after_white {
+            indicators = true
+        }
+        if c == '\t' { tabs = true } else if !is_printable_at(s, i) { special = true }
+        if c == ' ' {
+            if i == 0 || last { edge_space = true }
+            if after_break { break_space = true }
+            after_space = true
+            after_break = false
+            after_white = true
+        } else if is_break_at(s, i) {
+            shape.multiline = true
+            if after_space { space_break = true }
+            after_space = false
+            after_break = true
+            after_white = true
+        } else {
+            after_space = false
+            after_break = false
+            after_white = c == '\t' || c == 0
+        }
+        i += w
+    }
+    shape.single_quoted = !(break_space || space_break || tabs || special)
+    shape.plain = shape.single_quoted && !(edge_space || shape.multiline || indicators)
+    shape.literal = !special
+    shape
+}
+
+/// Writes a string, with `leaf`'s handling of keys.
+priv fn Emitter.text(
+    mut e: Emitter, s: [u8], tag: str, plan: Plan, indent: i64, in_list: bool, key: bool,
+) -> bool {
+    let simple = !plan.multiline && tag.len() + s.len() <= MAX_SIMPLE_KEY
+    if key && !simple { e.indicator('?', true, true) }
+    if !tag.is_empty() { e.word(tag) }
+    let inner = deeper(indent, in_list, false)
+    match plan.style {
+        .Plain => e.word(s)
+        .SingleQuoted => e.single_quoted(s, inner)
+        .DoubleQuoted => e.double_quoted(s)
+        _ => e.literal(s, inner, std.num.max(indent, 0))
+    }
+    simple
+}
+
+priv fn Emitter.single_quoted(mut e: Emitter, s: [u8], indent: i64) {
+    e.indicator('\'', true, false)
+    let after_break = false
+    let i: u64 = 0
+    while i < s.len() {
+        if is_break_at(s, i) {
+            let w = char_width(s[i])
+            e.out.push_bytes(s[i..i + w])
+            e.column = 0
+            e.indention = true
+            after_break = true
+            i += w
+            continue
+        }
+        if after_break { e.write_indent(indent) }
+        after_break = false
+        let from = i
+        while i < s.len() && s[i] != '\'' && !is_break_at(s, i) { i += 1 }
+        e.out.push_bytes(s[from..i])
+        if i < s.len() && s[i] == '\'' {
+            e.out.push_str("''")
+            i += 1
+        }
+        e.indention = false
+    }
+    e.indicator('\'', false, false)
+}
+
+priv fn Emitter.double_quoted(mut e: Emitter, s: [u8]) {
+    e.indicator('"', true, false)
+    // The byte order mark test looks at the start of the string, not at the current character.
+    let escape_all = s.len() >= 3 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF
+    let i: u64 = 0
+    while i < s.len() {
+        let from = i
+        while i < s.len() && !escape_all && s[i] != '"' && s[i] != '\\' && is_printable_at(s, i) && !is_break_at(s, i) {
+            i += std.num.max(char_width(s[i]), 1)
+        }
+        e.out.push_bytes(s[from..i])
+        if i < s.len() {
+            let r = rune_at(s, i)
+            push_escape(mut e.out, r.code)
+            i += r.width
+        }
+    }
+    e.indicator('"', false, false)
+}
+
+priv fn push_escape(mut out: Vec<u8>, c: u32) {
+    out.push('\\')
+    let short: u8 = match c {
+        0x00 => '0'
+        0x07 => 'a'
+        0x08 => 'b'
+        0x09 => 't'
+        0x0A => 'n'
+        0x0B => 'v'
+        0x0C => 'f'
+        0x0D => 'r'
+        0x1B => 'e'
+        0x22 => '"'
+        0x5C => '\\'
+        0x85 => 'N'
+        0xA0 => '_'
+        0x2028 => 'L'
+        0x2029 => 'P'
+        _ => 0
+    }
+    if short != 0 {
+        out.push(short)
+        return
+    }
+    let digits: u32 = if c <= 0xFF { 2 } else if c <= 0xFFFF { 4 } else { 8 }
+    out.push(if digits == 2 { 'x' } else if digits == 4 { 'u' } else { 'U' })
+    for k in 0..digits {
+        let d = ((c >> ((digits - 1 - k) * 4)) & 15).to_u8()
+        out.push(if d < 10 { '0' + d } else { 'A' + (d - 10) })
+    }
+}
+
+/// `outer` is the indentation of the parent, which the indentation hint is relative to.
+priv fn Emitter.literal(mut e: Emitter, s: [u8], indent: i64, outer: i64) {
+    e.indicator('|', true, false)
+    let i: u64 = 0
+    while i < s.len() && is_break_at(s, i) { i += char_width(s[i]) }
+    if i < s.len() && is_blank(s[i]) { e.out.push('0' + (indent - outer).to_u8()) }
+    match trailing_breaks(s) {
+        0 => e.out.push('-')
+        1 => ()
+        _ => e.out.push('+')
+    }
+    e.line_break()
+    e.whitespace = true
+    i = 0
+    let after_break = true
+    while i < s.len() {
+        if is_break_at(s, i) {
+            let w = char_width(s[i])
+            e.out.push_bytes(s[i..i + w])
+            e.column = 0
+            e.indention = true
+            after_break = true
+            i += w
+            continue
+        }
+        if after_break { e.write_indent(indent) }
+        after_break = false
+        let from = i
+        while i < s.len() && !is_break_at(s, i) { i += 1 }
+        e.out.push_bytes(s[from..i])
+        e.indention = false
+    }
+}
+
+/// How many line breaks end the string, counting no further than 2; a lone break counts as 2.
+priv fn trailing_breaks(s: [u8]) -> u64 {
+    let i = last_char(s, s.len())
+    if !is_break_at(s, i) { return 0 }
+    if i == 0 || is_break_at(s, last_char(s, i)) { 2 } else { 1 }
+}
+
+/// Where the character that ends at `end`, which is not 0, starts.
+priv fn last_char(s: [u8], end: u64) -> u64 {
+    let i = end - 1
+    while i > 0 && s[i] & 0xC0 == 0x80 { i -= 1 }
+    i
+}
+
+priv fn encode_base64(b: [u8]) -> Vec<u8> {
+    let total = (b.len() + 2) / 3 * 4
+    let split = total >= BASE64_LINE
+    let out: Vec<u8> = Vec.with_capacity(total + total / BASE64_LINE + 1)
+    let column: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let have = std.num.min(b.len() - i, 3)
+        let bits = b[i].to_u32() << 16
+        if have > 1 { bits = bits | b[i + 1].to_u32() << 8 }
+        if have > 2 { bits = bits | b[i + 2].to_u32() }
+        for k in 0..4 {
+            out.push(if k > have { '=' } else { BASE64[((bits >> (18 - 6 * k.to_u32())) & 63).to_u64()] })
+            column += 1
+            if split && column == BASE64_LINE {
+                out.push('\n')
+                column = 0
+            }
+        }
+        i += have
+    }
+    if split && column > 0 { out.push('\n') }
+    out
+}
+
+priv const BASE64: [u8] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"

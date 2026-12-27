@@ -1,0 +1,662 @@
+/// A running collector: its threads and servers, how they start and in which order they stop.
+namespace otelcol.run
+
+/// What one thread does. Threads of servers go by the server's number.
+@derive(Copy, Eq)
+enum Task { Batch(u64), Limit(u64), Consume(u64), Load(u64), Gather(u64), Serve(u64), PushMetrics(u64), PushLogs(u64), PushSpans(u64) }
+
+/// Who answers a server's requests.
+@derive(Copy, Eq)
+enum Face { Grpc(u64), Http(u64), Metrics(u64), Pages(u64) }
+
+priv struct Worker { task: Task, thread: std.sys.Thread<()> }
+
+priv struct Hosted { face: Face, server: wire.Server }
+
+pub struct Service {
+    priv world: std.sync.Shared<World>
+    priv workers: Vec<Worker>
+    priv servers: Vec<Hosted>
+    /// The pipelines, those that feed others first.
+    priv order: Vec<u64>
+}
+
+const SERVICE_GO: str = "service@v0.167.0/service.go"
+const EXTENSIONS_GO: str = "extensions/extensions.go"
+const ZPAGES_GO: str = "zpagesextension@v0.167.0/zpagesextension.go"
+const RECEIVER_GO: str = "otlpreceiver@v0.167.0/otlp.go"
+
+/// Lets go of a handle on the world; the last one takes it down.
+fn leave(move h: std.sync.Shared<World>) needs { Sys } {
+    std.sync.Shared.release_with(move h) { move w => World.close(move w) }
+}
+
+fn World.run_task(w: World, t: Task) needs { Sys } {
+    match t {
+        .Batch(i) => w.batch_loop(i),
+        .Limit(i) => w.limit_loop(i),
+        .Consume(i) => w.consume_loop(i),
+        .Load(i) => w.load_loop(i),
+        .Gather(i) => w.gather_loop(i),
+        .PushMetrics(i) => w.metric_push_loop(i),
+        .PushLogs(i) => w.log_push_loop(i),
+        .PushSpans(i) => w.span_push_loop(i),
+        .Serve(_) => (),
+    }
+}
+
+fn World.answer(w: World, face: Face, req: wire.Request, mut reply: wire.Reply) -> wire.Verdict needs { Sys } {
+    if req.phase is .Shake {
+        let own: str = match face { .Http(i) => w.receivers[i].own.clone(), .Pages(i) => w.page_owners[i].0.clone(), _ => "" }
+        let why = match req.fault { .Some(f) => f.text.clone(), .None => "" }
+        if own != "" { w.log.put(ERROR, "http/server.go:3648", "http: TLS handshake error from ${req.peer.addr}: $why", own, "") }
+        return .Done
+    }
+    match face {
+        .Grpc(i) => w.serve_grpc(i, req, mut reply),
+        .Http(i) => w.serve_http(i, req, mut reply),
+        .Metrics(i) => w.serve_metrics(i, req, mut reply),
+        .Pages(i) => w.serve_pages(i, req, mut reply),
+    }
+}
+
+/// Starts a thread for `task` and keeps it in `workers`.
+fn hire(mut workers: Vec<Worker>, world: std.sync.Shared<World>, task: Task, name: str) needs { Sys } {
+    let options = std.sys.Thread.Options { name: .Some(name.clone()), stack_bytes: .Some(2_097_152) }
+    let started = std.sys.Thread.spawn((world.share(), task), options) { move a =>
+        let (h, t) = move a
+        std.sync.Shared.with(h) { w => w.run_task(t) }
+        leave(move h)
+    }
+    match move started {
+        .Ok(t) => workers.push(Worker { task, thread: move t }),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let (h, _) = move arg
+            leave(move h)
+        },
+    }
+}
+
+/// Starts the threads of a server.
+fn host(mut workers: Vec<Worker>, world: std.sync.Shared<World>, number: u64, face: Face, mut server: wire.Server) needs { Sys } {
+    loop {
+        let next = server.next_loop()
+        let .Some(l) = move next else { break }
+        let options = std.sys.Thread.Options { name: .Some("server"), stack_bytes: .Some(4_194_304) }
+        let started = std.sys.Thread.spawn((world.share(), face, move l), options) { move a =>
+            let (h, f, l) = move a
+            serve_on(h, f, move l)
+            leave(move h)
+        }
+        match move started {
+            .Ok(t) => workers.push(Worker { task: .Serve(number), thread: move t }),
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                let (h, _, l) = move arg
+                wire.Loop.abandon(move l)
+                leave(move h)
+            },
+        }
+    }
+}
+
+fn serve_on(h: std.sync.Shared<World>, face: Face, move l: wire.Loop) needs { Sys } {
+    wire.serve(move l) { (req: wire.Request, mut reply: wire.Reply) -> wire.Verdict => answer_on(h, face, req, mut reply) }
+}
+
+fn answer_on(h: std.sync.Shared<World>, face: Face, req: wire.Request, mut reply: wire.Reply) -> wire.Verdict needs { Sys } {
+    std.sync.Shared.with(h) { w => w.answer(face, req, mut reply) }
+}
+
+/// Waits for the threads of `task` to end.
+fn dismiss(mut workers: Vec<Worker>, task: Task) {
+    let i: u64 = 0
+    while i < workers.len() {
+        if workers[i].task != task {
+            i += 1
+            continue
+        }
+        match try workers.swap_remove(i) {
+            .Ok(x) => {
+                let Worker { thread, .. } = move x
+                std.sys.Thread.join(move thread)
+            },
+            .Err(_) => (),
+        }
+    }
+}
+
+/// The service that `build` puts together, before its threads run.
+priv struct Draft { world: World, servers: Vec<Hosted> }
+
+/// Stops what a draft had opened.
+fn Draft.drop(move d: Draft) needs { Sys } {
+    let Draft { world, servers } = move d
+    Vec.drain_with(move servers) { move x =>
+        let Hosted { server, .. } = move x
+        let _ = wire.Server.stop(move server, 0)
+    }
+    World.close(move world)
+}
+
+fn wire_text(e: wire.Error) -> str { e.text.clone() }
+
+/// Starts the metrics endpoints.
+fn Draft.open_metrics(mut d: Draft, s: otelcol.conf.Schema, t: otelcol.conf.Cfg) needs { Sys } fails { Failure } {
+    if d.world.meters.level < 0 { return }
+    let bad: Vec<str> = []
+    let lane: u64 = 0
+    for r in s.at(t, "Metrics.MeterProvider.Readers").kids {
+        try { d.open_reader(s, r, lane)? } catch { Failure { text } => bad.push(text) }
+        lane += 1
+    }
+    for v in s.at(t, "Metrics.MeterProvider.Views").kids { try { let _ = view_of(s, v)? } catch { Failure { text } => bad.push(text) } }
+    if bad.len() > 0 { fail Failure { text: "failed to create meter provider: ${std.text.join(bad, "\n")}" } }
+    tell_views(s, t)
+}
+
+fn Draft.open_reader(mut d: Draft, s: otelcol.conf.Schema, r: otelcol.conf.Cfg, lane: u64) needs { Sys } fails { Failure } {
+    let pull = s.has(r, "Pull")
+    if s.has(r, "Periodic") {
+        if pull { fail Failure { text: "must not specify multiple metric reader type" } }
+        d.world.open_metric_push(s, s.at(r, "Periodic"), lane)?
+        return
+    }
+    if !pull { fail Failure { text: "no valid metric reader" } }
+    let e = s.at(r, "Pull.Exporter")
+    if !s.has(e, "Prometheus") { fail Failure { text: "no valid metric exporter" } }
+    let p = prom_reader(s, s.at(e, "Prometheus"), d.world.resource)?
+    p.lane = lane
+    let bare = if p.host.starts_with("[") && p.host.ends_with("]") && p.host.len() > 2 { otelcol.conf.cut(p.host, 1, p.host.len() - 1) } else { p.host.clone() }
+    let at = "${if bare.contains(":") { "[$bare]" } else { move bare }}:${p.port}"
+    let c = wire.HttpServerConfig { net: wire.AddrConfig { endpoint: at.clone() }, read_header_timeout: 0, write_timeout: 0 }
+    match try wire.Server.open_http(c, wire.ServerOptions { reactors: 1, workers: 1 }) {
+        .Ok(server) => {
+            d.servers.push(Hosted { face: .Metrics(d.world.proms.len()), server: move server })
+            d.world.proms.push(p)
+        },
+        .Err(e) => fail Failure { text: "binding address $at for Prometheus exporter: ${e.text}" },
+    }
+}
+
+fn Draft.open_extensions(mut d: Draft, s: otelcol.conf.Schema, c: otelcol.conf.Config, ids: Vec<str>) needs { Sys } fails { Failure } {
+    d.world.log.put(INFO, "$EXTENSIONS_GO:43", "Starting extensions...", "", "")
+    for id in ids {
+        let own = d.world.own(id, "extension", "", "")
+        d.world.log.put(INFO, "$EXTENSIONS_GO:47", "Extension is starting...", own, "")
+        if otelcol.conf.id_type(id) == "zpages" {
+            let .Some(cfg) = otelcol.conf.Named.find(c.extensions, id) else { continue }
+            if d.world.traced() {
+                d.world.watch_spans()
+                d.world.log.put(INFO, "$ZPAGES_GO:72", "Registered zPages span processor on tracer provider", own, "")
+            } else {
+                d.world.log.put(WARN, "$ZPAGES_GO:74", "zPages span processor registration is not available", own, "")
+            }
+            if s.flag(cfg, "Expvar.Enabled") { d.world.log.put(INFO, "$ZPAGES_GO:80", "Registered zPages expvar handler", own, "") }
+            let bundle: Option<BundleRules> = .None
+            if s.has(cfg, "SupportBundle") {
+                let b = s.at(cfg, "SupportBundle")
+                let name = s.text(b, "ArchiveName").to_owned()
+                bundle = .Some(BundleRules {
+                    name: if name == "" { "otelcorecol-support-bundle" } else { name }, gates: s.has(b, "Gatherers.FeatureGates"), profiles: s.has(b, "Gatherers.PProf"),
+                })
+                d.world.log.put(INFO, "$ZPAGES_GO:84", "Registered zPages support bundle handler", own, "")
+            }
+            d.world.log.put(INFO, "$ZPAGES_GO:92", "Registered Host's zPages", own, "")
+            let opened = try {
+                check_listener(s, s.at(cfg, "ServerConfig"))?
+                let server = wire.Server.open_http(http_server_of(s, s.at(cfg, "ServerConfig")), wire.ServerOptions { reactors: 1, workers: 1, faults_to_handler: true })?
+                let f = d.world.log.fields()
+                f.str("endpoint", server.addr())
+                d.world.log.put(INFO, "$ZPAGES_GO:104", "Starting zPages extension", own, f.done())
+                if (try helpers_of(s, s.at(cfg, "ServerConfig"), .HttpServer, ids)) is .Err(e) {
+                    let _ = wire.Server.stop(move server, 0)
+                    fail e
+                }
+                Result<wire.Server, str>.Ok(move server)
+            } catch {
+                Failure { text } => Result<wire.Server, str>.Err(text),
+                wire.Error { text, .. } => Result<wire.Server, str>.Err(text),
+            }
+            match move opened {
+                .Ok(server) => {
+                    d.servers.push(Hosted { face: .Pages(d.world.page_owners.len()), server: move server })
+                    d.world.bundles.push(bundle)
+                    d.world.page_owners.push((own.clone(), s.text(cfg, "ServerConfig.NetAddr.Endpoint").to_owned()))
+                },
+                .Err(text) => {
+                    let f = d.world.log.fields()
+                    f.str("error", text)
+                    d.world.log.put_bare(ERROR, "$EXTENSIONS_GO:61", "Failed to start extension", own, f.done())
+                    fail Failure { text: "failed to start extensions: $text" }
+                },
+            }
+        }
+        d.world.log.put(INFO, "$EXTENSIONS_GO:65", "Extension started.", own, "")
+    }
+}
+
+/// Starts the servers of one `otlp` receiver.
+fn Draft.open_receiver(mut d: Draft, s: otelcol.conf.Schema, c: otelcol.conf.Cfg, id: str, lines: Vec<Vec<u64>>, ids: Vec<str>) needs { Sys } fails { Failure } {
+    let own = d.world.own(id, "receiver", "", "")
+    if s.has(c, "Protocols.GRPC") {
+        let body = s.at(c, "Protocols.GRPC")
+        let server_config = grpc_server_of(s, body)
+        let guards = helpers_of(s, body, .GrpcServer, ids) catch { Failure { text } => {
+            // Go loads the certificates first.
+            if server_config.tls is .Some(t) { t.check() catch { wire.Error { text: worse, .. } => fail Failure { text: worse } } }
+            fail Failure { text }
+        } }
+        let methods: Vec<str> = []
+        for sig in SIGNALS { if lines[slot(sig)].len() > 0 { methods.push(grpc_method(sig)) } }
+        let server = try { wire.Server.open_grpc(server_config, wire.ServerOptions { methods: move methods })? } catch {
+            wire.Error { text, .. } => fail Failure { text },
+        }
+        let f = d.world.log.fields()
+        f.str("endpoint", server.addr())
+        d.world.log.put(INFO, "$RECEIVER_GO:150", "Starting GRPC server", own, f.done())
+        let at = d.world.add_receiver(s, id, own, "grpc", s.text(body, "NetAddr.Endpoint").to_owned(), lines, [], guards)
+        d.servers.push(Hosted { face: .Grpc(at), server: move server })
+    }
+    if s.has(c, "Protocols.HTTP") {
+        let body = s.at(c, "Protocols.HTTP.ServerConfig")
+        let guards = helpers_of(s, body, .HttpServer, ids)?
+        if s.has(body, "CORS") {
+            if s.at(body, "CORS.AllowedOrigins").kids.len() == 0 && s.at(body, "CORS.AllowedHeaders").kids.len() > 0 {
+                d.world.log.put(WARN, "confighttp@v0.167.0/server.go:318", "The CORS configuration specifies allowed headers but no allowed origins, and is therefore ignored.", own, "")
+            }
+        }
+        check_listener(s, body)?
+        let options = wire.ServerOptions { head_phase: guards.len() > 0, faults_to_handler: true }
+        let server = try { wire.Server.open_http(http_server_of(s, body), options)? } catch { wire.Error { text, .. } => fail Failure { text } }
+        let f = d.world.log.fields()
+        f.str("endpoint", server.addr())
+        d.world.log.put(INFO, "$RECEIVER_GO:205", "Starting HTTP server", own, f.done())
+        let paths: Vec<str> = []
+        for name in ["TracesURLPath", "MetricsURLPath", "LogsURLPath"] { paths.push(s.text(c, "Protocols.HTTP.$name").to_owned()) }
+        paths.push("/v1development/profiles")
+        for i in 0..4 { if lines[i].len() == 0 { paths[i] = "" } }
+        let at = d.world.add_receiver(s, id, own, "http", s.text(body, "NetAddr.Endpoint").to_owned(), lines, paths, guards)
+        d.servers.push(Hosted { face: .Http(at), server: move server })
+    }
+}
+
+fn World.add_receiver(mut w: World, s: otelcol.conf.Schema, id: str, own: str, transport: str, move endpoint: str, lines: Vec<Vec<u64>>, move paths: Vec<str>, guards: Vec<str>) -> u64 {
+    let r = Receiver {
+        id: id.clone(), own: own.clone(), endpoint, transport: transport.clone(), lines: lines.clone(), paths, guards: [], reject: s.gate("receiver.otlp.rejectInvalidUTF8"),
+        sanitize: s.gate("receiver.otlp.sanitizeInvalidUTF8"), split: s.gate("receiverhelper.newReceiverMetrics"),
+        m_accepted: [], m_refused: [], m_failed: [], m_requests: NO_METER,
+    }
+    for g in guards {
+        for i in 0..w.limiters.len() { if w.limiters[i].name == "extension:$g" { r.guards.push(i) } }
+    }
+    for sig in SIGNALS {
+        let word = item_word(sig)
+        let tags: Vec<(str, str)> = [("receiver", id.clone()), ("transport", transport.clone())]
+        r.m_accepted.push(w.meters.named("otelcol_receiver_accepted_$word", tags.clone()))
+        r.m_refused.push(w.meters.named("otelcol_receiver_refused_$word", tags.clone()))
+        r.m_failed.push(w.meters.named("otelcol_receiver_failed_$word", tags.clone()))
+        if r.split { r.m_requests = w.meters.named("otelcol_receiver_requests", tags.clone()) }
+    }
+    w.receivers.push(move r)
+    w.receivers.len() - 1
+}
+
+/// Says why a component did not start and gives the error of the whole.
+fn World.start_failed(w: World, id: str, kind: str, text: str) -> Failure needs { Sys } {
+    let f = w.log.fields()
+    f.str("error", text)
+    f.str("type", kind)
+    f.str("id", id)
+    w.log.put_bare(ERROR, "graph/graph.go:490", "Failed to start component", "", f.done())
+    Failure { text: "cannot start pipelines: failed to start ${quoted(id)} ${std.text.lower(kind)}: $text" }
+}
+
+fn Draft.open_components(mut d: Draft, s: otelcol.conf.Schema, c: otelcol.conf.Config, plan: otelcol.graph.Plan, ids: Vec<str>) needs { Sys } fails { Failure } {
+    for e in plan.exporters {
+        let .Some(cfg) = otelcol.conf.Named.find(c.exporters, e.id) else { continue }
+        try { d.world.open_exporter(s, cfg, e.id, e.signal, ids)? } catch { Failure { text } => fail d.world.start_failed(e.id, "Exporter", text) }
+    }
+    for b in 0..d.world.batchers.len() {
+        d.world.log.put(WARN, "batchprocessor@v0.167.0/batch_processor.go:172", "The batch processor is deprecated. Use exporter-level batching or the queue_batch processor. See https://opentelemetry.io/blog/2026/collector-batching-migration/", d.world.batchers[b].own, "")
+    }
+    let done: Vec<str> = []
+    for r in plan.receivers {
+        if done.contains(r.id) || otelcol.conf.id_type(r.id) != "otlp" { continue }
+        done.push(r.id.clone())
+        let .Some(cfg) = otelcol.conf.Named.find(c.receivers, r.id) else { continue }
+        let lines: Vec<Vec<u64>> = [[], [], [], []]
+        for x in plan.receivers { if x.id == r.id { lines[slot(signal_of(x.signal))] = x.pipes.clone() } }
+        try { d.open_receiver(s, cfg, r.id, lines, ids)? } catch { Failure { text } => fail d.world.start_failed(r.id, "Receiver", text) }
+    }
+}
+
+fn pages_of(s: otelcol.conf.Schema, c: otelcol.conf.Config, plan: otelcol.graph.Plan, ids: Vec<str>, began: str) -> Pages {
+    let p = Pages { began: began.clone() }
+    for i in 0..plan.pipes.len() {
+        let x: view otelcol.graph.Pipe = plan.pipes[i]
+        let row = PipeRow { id: x.id.clone(), signal: x.signal.clone(), mutates: false, receivers: [], processors: x.processors.clone(), exporters: [] }
+        for r in plan.receivers { if r.pipes.contains(i) { row.receivers.push(r.id.clone()) } }
+        for j in plan.joints { if j.targets.contains(i) { row.receivers.push("${j.id} (connector)") } }
+        for e in x.exporters { row.exporters.push(plan.exporters[e].id.clone()) }
+        for j in x.joints { row.exporters.push("${plan.joints[j].id} (connector)") }
+        for id in x.processors {
+            if otelcol.conf.id_type(id) == "batch" { row.mutates = true }
+            if otelcol.conf.id_type(id) == "queue_batch" {
+                if otelcol.conf.Named.find(c.processors, id) is .Some(q) { if s.has(q, "Batch") { row.mutates = true } }
+            }
+        }
+        p.pipes.push(move row)
+    }
+    p.pipes.sort_by({ a, b => a.id.cmp(b.id) })
+    p.extensions = ids.clone()
+    p.extensions.sort()
+    for g in s.gates { p.gates.push(GateRow { cells: [g.id.clone(), "${g.enabled}", g.about.clone(), g.stage.clone(), g.from.clone(), g.to.clone(), g.url.clone()] }) }
+    for id in ids {
+        if otelcol.conf.id_type(id) != "zpages" { continue }
+        if otelcol.conf.Named.find(c.extensions, id) is .Some(z) { if s.flag(z, "Expvar.Enabled") { p.expvar = true } }
+    }
+    p
+}
+
+/// The pipelines in an order where each comes before the ones it feeds.
+fn upstream_first(plan: otelcol.graph.Plan) -> Vec<u64> {
+    let n = plan.pipes.len()
+    let feeders: Vec<u64> = Vec.filled(n, 0u64)
+    for j in plan.joints { for t in j.targets { feeders[t] += j.sources.len() } }
+    let out: Vec<u64> = []
+    while out.len() < n {
+        let before_ = out.len()
+        for i in 0..n {
+            if feeders[i] != 0 || out.contains(i) { continue }
+            out.push(i)
+            for j in plan.joints { if j.sources.contains(i) { for t in j.targets { feeders[t] -= 1 } } }
+        }
+        if out.len() == before_ { break }
+    }
+    out
+}
+
+/// Says what the configuration sources had to say.
+fn replay(log: Log, notes: [otelcol.conf.Note]) needs { Host, std.os.Libc } {
+    for n in notes {
+        let f = log.fields()
+        f.str("name", n.name)
+        let at: view str = if n.warning { "68" } else { "71" }
+        log.put(if n.warning { WARN } else { INFO }, "envprovider@v1.73.0/provider.go:$at", n.msg, "", f.done())
+    }
+}
+
+/// The same on stderr, when no service came up to say it.
+pub fn replay_plainly(notes: [otelcol.conf.Note]) needs { Host, std.os.Libc } {
+    let log = Log.new(INFO, false, [2], "", .None)
+    replay(log, notes)
+    Log.close(move log)
+}
+
+/// Feature gates that switch something in Go and nothing here.
+const IDLE_GATES: [str; 2] = ["service.partialReload", "telemetry.newPipelineTelemetry"]
+
+fn warn_gates(log: Log, s: otelcol.conf.Schema) needs { Host, std.os.Libc } {
+    for id in IDLE_GATES {
+        if !s.gate(id) { continue }
+        let f = log.fields()
+        f.str("gate", id)
+        log.put(WARN, "", "This feature gate has no effect in this build", "", f.done())
+    }
+}
+
+/// Builds and starts a collector from a configuration that passed its checks.
+pub fn Service.start(s: otelcol.conf.Schema, c: otelcol.conf.Config, notes: [otelcol.conf.Note]) -> Service needs { Sys, otelcol.conf.Sources } fails { Failure } {
+    let t = s.at(c.service, "Telemetry")
+    if s.has(t, "Resource.DetectionDevelopment") { check_environment() }
+    let resource = try { resource_of(s, t)? } catch { Failure { text } => fail Failure { text: "failed to create resource: $text" } }
+    let log = try { log_of(s, t, resource)? } catch { Failure { text } => fail Failure { text: "failed to create logger: $text" } }
+    for _ in 0..log_lanes(s, t) { log.taps.push(std.sync.Channel.new(2048)) }
+    warn_old_logs(log, s, t)
+    warn_gates(log, s)
+    let meters = Meters.new()
+    meters.level = s.int(t, "Metrics.Level")
+    // Bad views are told with the bad readers.
+    if meters.level >= 0 {
+        meters.readers = s.at(t, "Metrics.MeterProvider.Readers").kids.len()
+        for c in s.at(t, "Metrics.MeterProvider.Views").kids {
+            let v = try { view_of(s, c)? } catch { Failure { .. } => continue }
+            if v.trouble() != "" { v.shaping = .Usual }
+            meters.views.push(move v)
+        }
+    }
+    let d = Draft { world: World.blank(move log, move meters, resource, s.text(t, "Resource.Resource.SchemaUrl").to_owned()), servers: Vec.new_linear() }
+    d.world.memory = available_memory()
+    let unset: Option<str> = .None
+    try { d.world.open_log_pushes(s, t)? } catch { Failure { text } => { unset = .Some(text) } }
+    if unset is .Some(text) {
+        let why = "failed to create logger: $text"
+        Draft.drop(move d)
+        fail Failure { text: why }
+    }
+    warn_telemetry(d.world.log, s, t)
+    let plan: Option<otelcol.graph.Plan> = .None
+    let early: Option<str> = .None
+    try {
+        d.open_metrics(s, t)?
+        warn_traces(d.world.log, s, t)
+        d.world.open_tracing(s, t)?
+        let p = otelcol.graph.Plan.new(c, s)?
+        d.world.meters.check_plan(p)?
+        plan = .Some(p)
+    } catch {
+        Failure { text } => { early = .Some(text) },
+        otelcol.conf.ConfErr { msg, .. } => { early = .Some(msg) },
+    }
+    let ids: Vec<str> = texts_of_ids(s.at(c.service, "Extensions"))
+    if early is .Some(text) {
+        let f = d.world.log.fields()
+        f.str("error", text)
+        d.world.log.put(ERROR, "$SERVICE_GO:157", "error found during service initialization", "", f.done())
+        d.world.push_last()
+        let why = text.clone()
+        Draft.drop(move d)
+        fail Failure { text: why }
+    }
+    let p = plan ?? otelcol.graph.Plan {}
+    d.world.lay_out(s, c, p)
+    for id in ids {
+        let own = d.world.own(id, "extension", "", "")
+        d.world.say_stability(s, "extensions", id, own)
+        if otelcol.conf.id_type(id) != "memory_limiter" { continue }
+        if otelcol.conf.Named.find(c.extensions, id) is .Some(cfg) { let _ = d.world.limiter(s, cfg, "extension:$id", own) }
+    }
+    d.world.pages = pages_of(s, c, p, ids, iso8601(wall_ns()))
+    replay(d.world.log, notes)
+    let f = d.world.log.fields()
+    f.str("Version", VERSION)
+    f.uint("NumCPU", cpus())
+    f.flag("FIPS140", false)
+    d.world.log.put(INFO, "$SERVICE_GO:234", "Starting otelcorecol...", "", f.done())
+    let late: Option<str> = .None
+    try {
+        d.open_extensions(s, c, ids)?
+        d.open_components(s, c, p, ids)?
+    } catch { Failure { text } => { late = .Some(text) } }
+    if late is .Some(text) {
+        d.world.log.put(INFO, "$SERVICE_GO:313", "Starting shutdown...", "", "")
+        d.world.log.put(INFO, "$EXTENSIONS_GO:72", "Stopping extensions...", "", "")
+        d.world.leave_pages()
+        d.world.log.put(INFO, "$SERVICE_GO:327", "Shutdown complete.", "", "")
+        d.world.push_last()
+        let more = d.world.last_errors()
+        let why = if more == "" { text.clone() } else { "$text; $more" }
+        Draft.drop(move d)
+        fail Failure { text: why }
+    }
+    let Draft { world, servers } = move d
+    let v = Service.launch(Service { world: std.sync.Shared.new(move world), workers: Vec.new_linear(), servers, order: upstream_first(p) })
+    v.say(INFO, "$SERVICE_GO:258", "Everything is ready. Begin running and processing data.", "")
+    v
+}
+
+fn texts_of_ids(list: otelcol.conf.Cfg) -> Vec<str> { texts(list) }
+
+/// What `launch` needs to know about the world, read out before the threads start.
+priv struct Census { batchers: u64, limiters: u64, metric_pushes: u64, log_pushes: u64, span_pushes: u64, helpers: Vec<(bool, bool, u64)> }
+
+/// Starts the threads.
+fn Service.launch(move v: Service) -> Service needs { Sys } {
+    let Service { world, workers, servers, order } = move v
+    let n = std.sync.Shared.with(world) { w =>
+        let helpers: Vec<(bool, bool, u64)> = []
+        for i in 0..w.helpers.len() { helpers.push((w.helpers[i].queued, w.helpers[i].batching.is_some(), w.helpers[i].consumers)) }
+        Census { batchers: w.batchers.len(), limiters: w.limiters.len(), metric_pushes: w.metric_pushes.len(), log_pushes: w.log_pushes.len(), span_pushes: w.span_pushes.len(), helpers }
+    }
+    for i in 0..n.log_pushes { hire(mut workers, world, .PushLogs(i), "logs") }
+    for i in 0..n.metric_pushes { hire(mut workers, world, .PushMetrics(i), "metrics") }
+    for i in 0..n.span_pushes { hire(mut workers, world, .PushSpans(i), "traces") }
+    for i in 0..n.helpers.len() {
+        let (queued, batching, consumers) = n.helpers[i]
+        if !queued { continue }
+        if batching { hire(mut workers, world, .Gather(i), "gather") }
+        for _ in 0..consumers { hire(mut workers, world, if batching { .Load(i) } else { .Consume(i) }, "export") }
+    }
+    for i in 0..n.batchers { hire(mut workers, world, .Batch(i), "batch") }
+    for i in 0..n.limiters { hire(mut workers, world, .Limit(i), "limit") }
+    for i in 0..servers.len() {
+        let face = servers[i].face
+        host(mut workers, world, i, face, mut servers[i].server)
+    }
+    Service { world: move world, workers: move workers, servers: move servers, order }
+}
+
+/// What ends the collector though it started: a server that cannot take connections.
+pub fn Service.fault(v: Service) -> Option<str> {
+    for i in 0..v.servers.len() { if v.servers[i].server.broken() is .Some(why) { return .Some(why) } }
+    .None
+}
+
+/// Writes to the service's log.
+pub fn Service.say(v: Service, level: i64, caller: str, msg: str, more: str) needs { Sys } {
+    std.sync.Shared.with(v.world) { w => w.log.put(level, caller, msg, "", more) }
+}
+
+/// Fields for `say` with one text value.
+pub fn Service.field(v: Service, name: str, value: str) -> str {
+    std.sync.Shared.with(v.world) { w =>
+        let f = w.log.fields()
+        f.str(name, value)
+        f.done()
+    }
+}
+
+/// Stops the servers that `wanted` picks, last one first, and waits for their threads.
+fn Service.close_servers(mut v: Service, kind: u64) needs { Sys } {
+    let i = v.servers.len()
+    while i > 0 {
+        i -= 1
+        let this: u64 = match v.servers[i].face { .Grpc(_) | .Http(_) => 0, .Pages(_) => 1, .Metrics(_) => 2 }
+        if this != kind { continue }
+        // Servers after this one keep their numbers: kinds are opened in the reverse order of closing.
+        match try v.servers.remove(i) {
+            .Ok(x) => {
+                let Hosted { server, .. } = move x
+                let _ = wire.Server.stop(move server, if kind == 0 { 60_000_000_000 } else { 0 })
+                dismiss(mut v.workers, .Serve(i))
+            },
+            .Err(_) => (),
+        }
+    }
+}
+
+/// Ends the queue of a helper: what is in it is sent once more, without retries.
+fn Service.close_helper(mut v: Service, i: u64) needs { Sys } {
+    std.sync.Shared.with(v.world) { w =>
+        let h: view Helper = w.helpers[i]
+        h.stop.notify_all()
+        std.sync.Channel.close(h.jobs)
+    }
+    dismiss(mut v.workers, .Consume(i))
+    dismiss(mut v.workers, .Gather(i))
+    std.sync.Shared.with(v.world) { w => w.helpers[i].close_loads() }
+    dismiss(mut v.workers, .Load(i))
+}
+
+fn Helper.close_loads(h: Helper) { std.sync.Channel.close(h.loads) }
+
+/// What the zPages say at their end.
+fn World.leave_pages(w: World) needs { Host, std.os.Libc } {
+    for x in w.page_owners { w.log.put(WARN, "$ZPAGES_GO:135", "zPages span processor registration is not available", x.0, "") }
+}
+
+/// Stops everything, sources first, and waits for data on its way to leave. Gives back what failed.
+pub fn Service.stop(move v: Service) -> str needs { Sys } {
+    v.say(INFO, "$SERVICE_GO:313", "Starting shutdown...", "")
+    v.close_servers(0)
+    for line in v.order {
+        let stops = std.sync.Shared.with(v.world) { w => w.lines[line].stops.clone() }
+        for x in stops {
+            match x {
+                .Batch(i) => {
+                    std.sync.Shared.with(v.world) { w => w.batchers[i].close_lane() }
+                    dismiss(mut v.workers, .Batch(i))
+                },
+                .Queue(i) => v.close_helper(i),
+                _ => (),
+            }
+        }
+    }
+    let helpers = std.sync.Shared.with(v.world) { w => w.helpers.len() }
+    for i in 0..helpers { v.close_helper(i) }
+    v.say(INFO, "$EXTENSIONS_GO:72", "Stopping extensions...", "")
+    let limiters = std.sync.Shared.with(v.world) { w =>
+        for i in 0..w.limiters.len() { w.limiters[i].end() }
+        w.limiters.len()
+    }
+    for i in 0..limiters { dismiss(mut v.workers, .Limit(i)) }
+    std.sync.Shared.with(v.world) { w =>
+        w.leave_pages()
+    }
+    v.close_servers(1)
+    v.say(INFO, "$SERVICE_GO:327", "Shutdown complete.", "")
+    let lanes = std.sync.Shared.with(v.world) { w =>
+        w.close_spans()
+        w.span_pushes.len()
+    }
+    for i in 0..lanes { dismiss(mut v.workers, .PushSpans(i)) }
+    v.close_servers(2)
+    let pushes = std.sync.Shared.with(v.world) { w =>
+        for i in 0..w.metric_pushes.len() { w.metric_pushes[i].end() }
+        w.metric_pushes.len()
+    }
+    for i in 0..pushes { dismiss(mut v.workers, .PushMetrics(i)) }
+    std.sync.Shared.with(v.world) { w => w.log.close_taps() }
+    let Service { world, workers, servers, .. } = move v
+    Vec.drain_with(move workers) { move x =>
+        let Worker { thread, .. } = move x
+        std.sys.Thread.join(move thread)
+    }
+    Vec.drain_with(move servers) { move x =>
+        let Hosted { server, .. } = move x
+        let _ = wire.Server.stop(move server, 0)
+    }
+    let errors = std.sync.Shared.with(world) { w => w.last_errors() }
+    leave(move world)
+    errors
+}
+
+fn Batcher.close_lane(b: Batcher) { std.sync.Channel.close(b.lane) }
+
+fn MetricPush.end(p: MetricPush) { p.stop.notify_all() }
+
+fn Log.close_taps(l: Log) { for i in 0..l.taps.len() { std.sync.Channel.close(l.taps[i]) } }
+
+fn Limiter.end(l: Limiter) { l.stop.notify_all() }
+
+test "pipelines stop before the ones they feed" {
+    let pipe = otelcol.graph.Pipe { id: "", signal: "", processors: [] }
+    let plan = otelcol.graph.Plan { pipes: [pipe.clone(), pipe.clone(), pipe.clone()] }
+    plan.joints = [
+        otelcol.graph.Joint { id: "", from: "", to: "", sources: [2], targets: [0] },
+        otelcol.graph.Joint { id: "", from: "", to: "", sources: [0, 2], targets: [1] },
+    ]
+    assert upstream_first(plan) == [2, 0, 1]
+}

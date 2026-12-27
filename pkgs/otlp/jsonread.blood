@@ -1,0 +1,676 @@
+/// A pull reader with the grammar, leniency and error texts of jsoniter v1.1.12 as pdata uses it.
+namespace otlp
+
+/// The reader's failure state. The end of input is a failure that any later error replaces, while
+/// the first other error stays.
+@derive(Copy, Eq)
+priv enum Fault {
+    Clear,
+    Eof,
+    Real,
+}
+
+/// A string value: a range of the input, or of `Json.text` when it had to be decoded.
+@derive(Copy)
+priv struct Text {
+    from: u64
+    to: u64
+    decoded: bool
+}
+
+priv struct Json {
+    head: u64
+    fault: Fault
+    error: std.bytes.Bytes
+    text: std.bytes.Bytes
+    /// The open containers of a value being skipped.
+    open: Vec<u8>
+}
+
+/// The nesting jsoniter allows in a skipped value.
+priv const SKIP_LIMIT: u64 = 10000
+
+pub fn Json.new() -> Json {
+    Json { head: 0, fault: Fault.Clear, error: std.bytes.Bytes.new(), text: std.bytes.Bytes.new(), open: [] }
+}
+
+pub fn Json.view(j: Json, data: [u8], t: Text) -> [u8] from { j, data } {
+    if t.decoded { j.text.view_range(t.from, t.to) } else { data[t.from..t.to] }
+}
+
+pub fn Json.failed(j: Json) -> bool { j.fault == Fault.Real }
+
+/// Records an error at the current position with the bytes around it.
+pub fn Json.report(mut j: Json, data: [u8], operation: str, message: [u8]) {
+    if j.fault == Fault.Real { return }
+    let near = if j.head > 10 { j.head - 10 } else { 0 }
+    let far = if j.head > 50 { j.head - 50 } else { 0 }
+    let e = std.bytes.Bytes.new()
+    e.push_str(operation)
+    e.push_str(": ")
+    e.push_bytes(message)
+    e.push_str(", error found in #")
+    e.push_u64(j.head - near)
+    e.push_str(" byte of ...|")
+    e.push_bytes(data[near..if data.len() - j.head > 10 { j.head + 10 } else { data.len() }])
+    e.push_str("|..., bigger context ...|")
+    e.push_bytes(data[far..if data.len() - j.head > 50 { j.head + 50 } else { data.len() }])
+    e.push_str("|...")
+    j.fail(e)
+}
+
+/// Records an error that Go stores without a position.
+pub fn Json.fail(mut j: Json, move e: std.bytes.Bytes) {
+    j.error = move e
+    j.fault = Fault.Real
+}
+
+pub fn Json.report_str(mut j: Json, data: [u8], operation: str, message: str) {
+    j.report(data, operation, std.bytes.of_str(message))
+}
+
+priv fn Json.report_byte(mut j: Json, data: [u8], operation: str, message: str, b: u8) {
+    let m = std.bytes.of_str(message)
+    m.push(b)
+    j.report(data, operation, m)
+}
+
+/// The error of a finished read.
+pub fn Json.take_error(mut j: Json) -> Error {
+    if j.fault == Fault.Eof { return err("EOF") }
+    let e = std.bytes.Bytes.new()
+    std.mem.swap(mut e, mut j.error)
+    error_of(e.into_vec())
+}
+
+/// An error from Go's text, which may not be UTF-8.
+priv fn error_of(move text: Vec<u8>) -> Error {
+    match try std.bytes.to_str(text) {
+        .Ok(msg) => Error { msg: move msg, raw: [] },
+        .Err(_) => Error { msg: std.text.from_utf8_lossy(text), raw: move text },
+    }
+}
+
+priv fn Json.at_end(mut j: Json, data: [u8]) -> u8 {
+    if j.fault == Fault.Clear {
+        j.head = data.len()
+        j.fault = Fault.Eof
+    }
+    0
+}
+
+priv fn Json.byte(mut j: Json, data: [u8]) -> u8 {
+    if j.head >= data.len() { return j.at_end(data) }
+    let b = data[j.head]
+    j.head += 1
+    b
+}
+
+/// The next byte that is not white space, or 0 at the end of input.
+priv fn Json.token(mut j: Json, data: [u8]) -> u8 {
+    let i = j.head
+    while i < data.len() {
+        let b = data[i]
+        if b != ' ' && b != '\n' && b != '\t' && b != '\r' {
+            j.head = i + 1
+            return b
+        }
+        i += 1
+    }
+    j.at_end(data)
+}
+
+priv fn Json.unread(mut j: Json) { if j.fault == Fault.Clear { j.head -= 1 } }
+
+pub fn Json.peek(mut j: Json, data: [u8]) -> u8 {
+    let c = j.token(data)
+    j.unread()
+    c
+}
+
+priv fn Json.expect(mut j: Json, data: [u8], word: str) {
+    for i in 0..word.len() {
+        if j.byte(data) != word.byte(i) {
+            j.report_str(data, if word.len() == 3 { "skipThreeBytes" } else { "skipFourBytes" }, "expect $word")
+            return
+        }
+    }
+}
+
+priv const NO_TEXT: Text = Text { from: 0, to: 0, decoded: false }
+
+/// The name of the next field of an object; empty at its end, for null, and after an error. Like
+/// Go, this also takes a field named "" for the end.
+pub fn Json.field(mut j: Json, data: [u8]) -> Text {
+    let c = j.token(data)
+    if c == 'n' {
+        j.expect(data, "ull")
+        return NO_TEXT
+    }
+    if c == '}' { return NO_TEXT }
+    if c == '{' {
+        let d = j.token(data)
+        if d == '}' { return NO_TEXT }
+        if d != '"' {
+            j.report_byte(data, "ReadObject", "expect \" after {, but found ", d)
+            return NO_TEXT
+        }
+        j.unread()
+    } else if c != ',' {
+        j.report_byte(data, "ReadObject", "expect { or , or } or n, but found ", c)
+        return NO_TEXT
+    }
+    j.key(data)
+}
+
+priv fn Json.key(mut j: Json, data: [u8]) -> Text {
+    let name = j.string(data)
+    let c = j.token(data)
+    if c != ':' { j.report_byte(data, "ReadObject", "expect : after object field, but found ", c) }
+    name
+}
+
+/// Whether an array has another element.
+pub fn Json.element(mut j: Json, data: [u8]) -> bool {
+    let c = j.token(data)
+    if c == ',' { return true }
+    if c == '[' {
+        if j.token(data) == ']' { return false }
+        j.unread()
+        return true
+    }
+    if c == 'n' {
+        j.expect(data, "ull")
+    } else if c != ']' {
+        j.report_byte(data, "ReadArray", "expect [ or , or ] or n, but found ", c)
+    }
+    false
+}
+
+/// A string, or "" for null.
+pub fn Json.string(mut j: Json, data: [u8]) -> Text {
+    let c = j.token(data)
+    if c == '"' {
+        let i = j.head
+        while i < data.len() {
+            let b = data[i]
+            if b == '"' {
+                let t = Text { from: j.head, to: i, decoded: false }
+                j.head = i + 1
+                return t
+            }
+            if b == '\\' { break }
+            if b < 0x20 {
+                j.report_str(data, "ReadString", "invalid control character found: $b")
+                return NO_TEXT
+            }
+            i += 1
+        }
+        return j.decoded_string(data)
+    }
+    if c == 'n' {
+        j.expect(data, "ull")
+        return NO_TEXT
+    }
+    j.report_byte(data, "ReadString", "expects \" or n, but found ", c)
+    NO_TEXT
+}
+
+priv fn Json.decoded_string(mut j: Json, data: [u8]) -> Text {
+    j.text.clear()
+    while j.fault == Fault.Clear {
+        let c = j.byte(data)
+        if c == '"' { return Text { from: 0, to: j.text.len(), decoded: true } }
+        if c == '\\' {
+            let e = j.byte(data)
+            j.escape(data, e)
+        } else {
+            j.text.push_byte(c)
+        }
+    }
+    j.report_str(data, "readStringSlowPath", "unexpected end of input")
+    NO_TEXT
+}
+
+priv fn Json.escape(mut j: Json, data: [u8], first: u8) {
+    let c = first
+    // A surrogate followed by another kind of escape goes round again with that escape.
+    while c == 'u' {
+        let r = j.hex4(data)
+        if r < 0xD800 || r > 0xDFFF {
+            push_rune(mut j.text, r)
+            return
+        }
+        c = j.byte(data)
+        if j.fault != Fault.Clear { return }
+        if c != '\\' {
+            j.unread()
+            push_rune(mut j.text, r)
+            return
+        }
+        c = j.byte(data)
+        if j.fault != Fault.Clear { return }
+        if c != 'u' {
+            push_rune(mut j.text, r)
+            break
+        }
+        let s = j.hex4(data)
+        if j.fault != Fault.Clear { return }
+        if r < 0xDC00 && s >= 0xDC00 && s <= 0xDFFF {
+            push_rune(mut j.text, 0x10000 + ((r - 0xD800) << 10 | s - 0xDC00))
+        } else {
+            push_rune(mut j.text, r)
+            push_rune(mut j.text, s)
+        }
+        return
+    }
+    let b: u8 = match c {
+        '"' | '\\' | '/' => c,
+        'b' => 8,
+        'f' => 12,
+        'n' => 10,
+        'r' => 13,
+        't' => 9,
+        _ => {
+            j.report_str(data, "readEscapedChar", "invalid escape char after \\")
+            return
+        }
+    }
+    j.text.push_byte(b)
+}
+
+priv fn Json.hex4(mut j: Json, data: [u8]) -> u32 {
+    let r: u32 = 0
+    for _ in 0..4 {
+        let c = j.byte(data)
+        if j.fault != Fault.Clear { return r }
+        match std.enc.hex_nibble(c) {
+            .Some(d) => r = r * 16 + d.to_u32(),
+            .None => {
+                j.report_byte(data, "readU4", "expects 0~9 or a~f, but found ", c)
+                return r
+            }
+        }
+    }
+    r
+}
+
+/// The bytes between two quotes, without decoding escapes.
+pub fn Json.raw_string(mut j: Json, data: [u8]) -> Text {
+    let c = j.token(data)
+    if c != '"' {
+        j.report_byte(data, "ReadStringAsSlice", "expects \" or n, but found ", c)
+        return NO_TEXT
+    }
+    for i in j.head..data.len() {
+        if data[i] == '"' {
+            let t = Text { from: j.head, to: i, decoded: false }
+            j.head = i + 1
+            return t
+        }
+    }
+    // An unterminated string gets the zero byte that reading past the end returns.
+    j.text.clear()
+    j.text.push_bytes(data[j.head..data.len()])
+    j.text.push_byte(0)
+    j.head = data.len()
+    j.at_end(data)
+    Text { from: 0, to: j.text.len(), decoded: true }
+}
+
+pub fn Json.bool(mut j: Json, data: [u8]) -> bool {
+    let c = j.token(data)
+    if c == 't' {
+        j.expect(data, "rue")
+        return true
+    }
+    if c == 'f' {
+        j.expect(data, "alse")
+    } else {
+        j.report_byte(data, "ReadBool", "expect t or f, but found ", c)
+    }
+    false
+}
+
+priv fn starts_number(c: u8) -> bool { c == '-' || is_digit(c) }
+
+/// The digits of an unsigned integer of `bits` bits whose first byte `c` has been read.
+@overflow(wrap)
+priv fn Json.digits(mut j: Json, data: [u8], c: u8, bits: u64) -> u64 {
+    if c == '0' {
+        j.assert_integer(data)
+        return 0
+    }
+    let name = if bits == 32 { "readUint32" } else { "readUint64" }
+    if !is_digit(c) {
+        // Go prints the lookup table's invalid mark instead of the character.
+        j.report_byte(data, name, "unexpected character: ", 0xFF)
+        return 0
+    }
+    let mask: u64 = if bits == 32 { 0xFFFF_FFFF } else { 0xFFFF_FFFF_FFFF_FFFF }
+    let v = (c - '0').to_u64()
+    let i = j.head
+    // Eight digits are read ahead when more than ten bytes are left; an overflow is reported from there.
+    if data.len() - i > 10 {
+        for _ in 0..7 {
+            if !is_digit(data[i]) { break }
+            v = v * 10 + (data[i] - '0').to_u64()
+            i += 1
+        }
+        j.head = i
+        if !is_digit(data[i]) {
+            j.assert_integer(data)
+            return v
+        }
+    }
+    while i < data.len() {
+        if !is_digit(data[i]) {
+            j.head = i
+            j.assert_integer(data)
+            return v
+        }
+        let next = (v * 10 + (data[i] - '0').to_u64()) & mask
+        if v > mask / 10 - 1 && next < v {
+            j.report_str(data, name, "overflow")
+            return 0
+        }
+        v = next
+        i += 1
+    }
+    j.at_end(data)
+    v
+}
+
+priv fn Json.assert_integer(mut j: Json, data: [u8]) {
+    if j.head < data.len() && data[j.head] == '.' { j.report_str(data, "assertInteger", "can not decode float as int") }
+}
+
+/// An integer as a number or a string, as the bits of an i64 or u64.
+pub fn Json.integer(mut j: Json, data: [u8], bits: u64, signed: bool) -> u64 {
+    let name = if signed { if bits == 32 { "ReadInt32" } else { "ReadInt64" } } else if bits == 32 { "ReadUint32" } else { "ReadUint64" }
+    let c = j.peek(data)
+    if c == '"' {
+        let t = j.string(data)
+        let p = if signed { parse_int(j.view(data, t), bits) } else { parse_uint(j.view(data, t), bits) }
+        if p.fault == PARSE_OK { return p.bits }
+        j.report_number(data, name, if signed { "ParseInt" } else { "ParseUint" }, t, p.fault)
+        return 0
+    }
+    if !starts_number(c) {
+        j.report_str(data, name, "unsupported value type")
+        return 0
+    }
+    let first = j.token(data)
+    if !signed { return j.digits(data, first, bits) }
+    let neg = first == '-'
+    let v = if neg {
+        let d = j.byte(data)
+        j.digits(data, d, bits)
+    } else {
+        j.digits(data, first, bits)
+    }
+    let limit: u64 = if bits == 32 { 0x7FFF_FFFF } else { 0x7FFF_FFFF_FFFF_FFFF }
+    if v > limit && !(neg && v == limit + 1) {
+        j.report_str(data, name, "overflow: $v")
+        return 0
+    }
+    if neg && v != 0 { (v ^ 0xFFFF_FFFF_FFFF_FFFF) + 1 } else { v }
+}
+
+priv fn Json.report_number(mut j: Json, data: [u8], name: str, func: str, t: Text, fault: u32) {
+    if j.failed() { return }
+    let m = std.bytes.Bytes.new()
+    push_num_error(mut m, func, j.view(data, t), fault)
+    j.report(data, name, m.view_of())
+}
+
+/// A float64 as a number or a string, as its bits.
+pub fn Json.double(mut j: Json, data: [u8]) -> u64 {
+    let c = j.peek(data)
+    if c == '"' {
+        let t = j.string(data)
+        let p = parse_float(j.view(data, t), false)
+        if p.fault == PARSE_OK { return p.bits }
+        j.report_number(data, "ReadUint64", "ParseFloat", t, p.fault)
+        return 0
+    }
+    if !starts_number(c) {
+        j.report_str(data, "ReadUint64", "unsupported value type")
+        return 0
+    }
+    j.float(data, false)
+}
+
+priv fn ends_number(c: u8) -> bool { c == ',' || c == ']' || c == '}' || c == ' ' || c == '\t' || c == '\n' }
+
+/// The bits of a JSON number. `narrow` gives the checks and names of Go's ReadFloat32.
+priv fn Json.float(mut j: Json, data: [u8], narrow: bool) -> u64 {
+    let sign: u64 = 0
+    if j.token(data) == '-' { sign = NEG_ZERO } else { j.unread() }
+    let name = if narrow { "readFloat32" } else { "readFloat64" }
+    let i = j.head
+    if i >= data.len() { return j.slow_float(data, narrow) ^ sign }
+    let c = data[i]
+    if ends_number(c) {
+        j.report_str(data, name, "empty number")
+        return 0
+    }
+    if c == '.' {
+        j.report_str(data, name, "leading dot is invalid")
+        return 0
+    }
+    if !is_digit(c) { return j.slow_float(data, narrow) ^ sign }
+    if c == '0' && i + 1 < data.len() && is_digit(data[i + 1]) {
+        j.report_str(data, name, "leading zero is invalid")
+        return 0
+    }
+    // Short numbers are exact as an integer or an integer over a small power of ten.
+    let v: u64 = 0
+    let places: u64 = 0
+    let dot = false
+    while i < data.len() && v < 0x3_3333_3333_3333 {
+        let d = data[i]
+        if is_digit(d) {
+            v = v * 10 + (d - '0').to_u64()
+            if dot { places += 1 }
+        } else if d == '.' && !dot {
+            dot = true
+        } else {
+            if !ends_number(d) || (dot && (places == 0 || places > 6)) { break }
+            j.head = i
+            return std.f64.to_bits(v.to_f64() / POW10[places]) ^ sign
+        }
+        i += 1
+    }
+    j.slow_float(data, narrow) ^ sign
+}
+
+priv const POW10: [f64; 7] = [1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0]
+
+/// The run of number characters from the current position.
+priv fn Json.number_text(mut j: Json, data: [u8]) -> Text {
+    let from = j.head
+    let i = from
+    while i < data.len() {
+        let c = data[i]
+        if !is_digit(c) && c != '+' && c != '-' && c != '.' && c != 'e' && c != 'E' { break }
+        i += 1
+    }
+    if i < data.len() { j.head = i } else { j.at_end(data) }
+    if i == from { j.report_str(data, "readNumberAsString", "invalid number") }
+    Text { from, to: i, decoded: false }
+}
+
+priv fn Json.slow_float(mut j: Json, data: [u8], narrow: bool) -> u64 {
+    let t = j.number_text(data)
+    if j.failed() { return 0 }
+    let s = data[t.from..t.to]
+    let dot = s.len()
+    for i in 0..s.len() {
+        if s[i] == '.' {
+            dot = i
+            break
+        }
+    }
+    let problem = if s[0] == '-' {
+        "-- is not valid"
+    } else if dot + 1 == s.len() {
+        "dot can not be last character"
+    } else if dot < s.len() && !is_digit(s[dot + 1]) {
+        "missing digit after dot"
+    } else {
+        ""
+    }
+    if problem.len() > 0 {
+        j.report_str(data, if narrow { "readFloat32SlowPath" } else { "readFloat64SlowPath" }, problem)
+        return 0
+    }
+    let p = parse_float(s, narrow)
+    if p.fault == PARSE_OK { return p.bits }
+    let e = std.bytes.Bytes.new()
+    push_num_error(mut e, "ParseFloat", s, p.fault)
+    j.fail(e)
+    0
+}
+
+/// Skips one value of any kind.
+pub fn Json.skip(mut j: Json, data: [u8]) {
+    j.open.clear()
+    loop {
+        let c = j.token(data)
+        let entered = false
+        if c == '"' {
+            j.skip_string(data)
+        } else if c == 'n' {
+            j.expect(data, "ull")
+        } else if c == 't' {
+            j.expect(data, "rue")
+        } else if c == 'f' {
+            j.expect(data, "alse")
+        } else if c == '0' {
+            j.unread()
+            j.float(data, true)
+        } else if c == '-' || is_digit(c) {
+            j.skip_number(data)
+        } else if c == '[' || c == '{' {
+            if j.open.len() >= SKIP_LIMIT {
+                j.report_str(data, "incrementDepth", "exceeded max depth")
+                return
+            }
+            let d = j.token(data)
+            if c == '[' {
+                entered = d != ']'
+                if entered { j.unread() }
+            } else if d == '"' {
+                j.unread()
+                j.key(data)
+                entered = true
+            } else if d != '}' {
+                j.report_byte(data, "ReadObjectCB", "expect \" after {, but found ", d)
+            }
+            if entered { j.open.push(c) }
+        } else {
+            j.report_str(data, "Skip", "do not know how to skip: $c")
+        }
+        if j.failed() { return }
+        if entered { continue }
+        // The value is complete; close what ends with it.
+        loop {
+            if j.open.len() == 0 { return }
+            let list = j.open[j.open.len() - 1] == '['
+            let d = j.token(data)
+            if d == ',' {
+                if !list { j.key(data) }
+                break
+            }
+            if list && d != ']' {
+                j.report_byte(data, "ReadArrayCB", "expect ] in the end, but found ", d)
+            } else if !list && d != '}' {
+                j.report_str(data, "ReadObjectCB", "object not ended with }")
+            }
+            if j.failed() { return }
+            j.open.truncate(j.open.len() - 1)
+        }
+        if j.failed() { return }
+    }
+}
+
+priv fn Json.skip_string(mut j: Json, data: [u8]) {
+    for i in j.head..data.len() {
+        let c = data[i]
+        if c == '"' {
+            j.head = i + 1
+            return
+        }
+        if c == '\\' { break }
+        if c < 0x20 {
+            j.report_str(data, "trySkipString", "invalid control character found: $c")
+            return
+        }
+    }
+    j.unread()
+    let _ = j.string(data)
+}
+
+/// Skips a number after its first byte. Anything out of the ordinary goes through ReadFloat64 and,
+/// when that fails, through big.Float.
+priv fn Json.skip_number(mut j: Json, data: [u8]) {
+    let dot = false
+    for i in j.head..data.len() {
+        let c = data[i]
+        if is_digit(c) { continue }
+        if c == '.' {
+            if dot {
+                j.report_str(data, "validateNumber", "more than one dot found in number")
+                return
+            }
+            if i + 1 == data.len() { break }
+            if !is_digit(data[i + 1]) {
+                j.report_str(data, "validateNumber", "missing digit after dot")
+                return
+            }
+            dot = true
+            continue
+        }
+        if (ends_number(c) || c == '\r') && i != j.head {
+            j.head = i
+            return
+        }
+        break
+    }
+    j.unread()
+    j.float(data, false)
+    if !j.failed() { return }
+    j.fault = Fault.Clear
+    let t = j.number_text(data)
+    if j.failed() { return }
+    j.check_big_float(data[t.from..t.to])
+}
+
+/// The errors of math/big.ParseFloat in base 10.
+priv fn Json.check_big_float(mut j: Json, s: [u8]) {
+    let i: u64 = if s[0] == '+' || s[0] == '-' { 1 } else { 0 }
+    let digits = false
+    let dot = false
+    while i < s.len() {
+        if is_digit(s[i]) { digits = true } else if s[i] == '.' && !dot { dot = true } else { break }
+        i += 1
+    }
+    if digits && i < s.len() && (s[i] == 'e' || s[i] == 'E') {
+        i += 1
+        if i < s.len() && (s[i] == '+' || s[i] == '-') { i += 1 }
+        digits = i < s.len() && is_digit(s[i])
+        while i < s.len() && is_digit(s[i]) { i += 1 }
+    }
+    let e = std.bytes.Bytes.new()
+    if !digits {
+        e.push_str("number has no digits")
+    } else if i < s.len() {
+        e.push_str("expected end of string, found '")
+        e.push_byte(s[i])
+        e.push_byte(0x27)
+    } else {
+        return
+    }
+    j.fail(e)
+}

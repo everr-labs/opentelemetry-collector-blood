@@ -1,0 +1,172 @@
+/// zstd compression with a choice of effort. `std.compress.zstd` has one level, which is quick.
+/// The levels here take longer and make less.
+namespace zstdlevel
+
+priv enum Error { Corrupt }
+
+/// Each one compresses better than the one before, and takes longer.
+@derive(Copy, Eq)
+pub enum Effort { More, High, Best }
+
+priv const BLOCK: u64 = 131_072
+/// Positions are kept as 32-bit numbers.
+priv const MOST: u64 = 0xffff_0000
+
+/// One literal run, match length and offset code. Packed in place while it is encoded.
+@derive(Copy)
+priv struct SeqCode { priv a: u32, priv b: u32, priv c: u32, priv pad: u32 }
+
+/// Tables and buffers, kept from block to block and from call to call.
+priv struct CompScratch {
+    chains: Chains
+    lits: buf<u8>
+    blk: Vec<u8>
+    sbuf: buf<u8>
+    tmp: Vec<u8>
+    r0: u64
+    r1: u64
+    r2: u64
+    seq_buf: buf<SeqCode>
+    huff_pw: buf<u64>
+    huff_pkgs: buf<u16>
+    prev_huff_valid: bool
+    prev_huff_lens: buf<u8>
+    prev_huff_codes: buf<u32>
+    prev_fse_mask: u64
+    prev_fse_log: [u64; 3]
+    prev_fse_size: [u64; 3]
+    prev_fse_delta: buf<u64>
+    prev_fse_occ: buf<u16>
+    prev_fse_cost: buf<u16>
+}
+
+pub struct Scratch { priv sc: CompScratch }
+
+pub fn Scratch.new() -> Scratch {
+    Scratch { sc: CompScratch {
+        chains: Chains { heads: std.buf.new<u32>(), next: std.buf.new<u32>(), hash_log: 0, mask: 0, filled: 0 },
+        lits: std.buf.new<u8>(), blk: [], sbuf: std.buf.new<u8>(), tmp: [], r0: 1, r1: 4, r2: 8,
+        seq_buf: std.buf.new<SeqCode>(), huff_pw: std.buf.new<u64>(), huff_pkgs: std.buf.new<u16>(),
+        prev_huff_valid: false, prev_huff_lens: std.buf.new<u8>(), prev_huff_codes: std.buf.new<u32>(),
+        prev_fse_mask: 0, prev_fse_log: [0; 3], prev_fse_size: [0; 3],
+        prev_fse_delta: std.buf.new<u64>(), prev_fse_occ: std.buf.new<u16>(), prev_fse_cost: std.buf.new<u16>(),
+    } }
+}
+
+priv fn plan_of(e: Effort) -> Plan {
+    match e {
+        .More => Plan { window_log: 23, hash_log: 17, depth: 5, ahead: 1, enough: 48 },
+        .High => Plan { window_log: 24, hash_log: 18, depth: 10, ahead: 1, enough: 96 },
+        .Best => Plan { window_log: 25, hash_log: 20, depth: 40, ahead: 2, enough: 256 },
+    }
+}
+
+priv fn zstd_grow_u8(mut b: buf<u8>, _used: u64, new_cap: u64) { b = std.buf.filled<u8>(new_cap, 0u8) }
+
+priv fn chains_reset(mut c: Chains, plan: Plan, len: u64) {
+    let span = min_u64(len, 1u64 << plan.window_log)
+    // A power of two that holds the window.
+    let ring = 1u64 << (log2(max_u64(span, 1024) - 1) + 1)
+    let log = min_u64(plan.hash_log, max_u64(log2(ring), 10))
+    let size = 1u64 << log
+    if c.heads.len() < size { c.heads = std.buf.filled<u32>(size, 0u32) } else {
+        let h: [u32] = c.heads.slice_mut(0, size)
+        for i in 0..size { h[i] = 0u32 }
+    }
+    // Old links are never reached: a head leads only to positions of this call.
+    if c.next.len() < ring { c.next = std.buf.filled<u32>(ring, 0u32) }
+    c.hash_log = log
+    c.mask = ring - 1
+    c.filled = 0
+}
+
+/// Writes one compressed block into `sc.blk`. False when plain bytes are not longer.
+priv fn encode_block(input: [u8], start: u64, plan: Plan, window: u64, keep: bool, mut sc: CompScratch) -> bool fails { Error } {
+    let size = input.len - start
+    let r0 = sc.r0; let r1 = sc.r1; let r2 = sc.r2
+    let (lits_len, count) = find_matches(input, start, plan, window, mut sc.chains, mut sc.lits, mut sc.seq_buf, mut r0, mut r1, mut r2)
+    if count == 0 || lits_len + count + 3 >= size { return false }
+    sc.blk.truncate(0)
+    let lits: [u8] = sc.lits.slice_u8(0, lits_len)
+    let new_hlens: [u8; 256] = [0u8; 256]
+    let new_hcodes: [u32; 256] = [0u32; 256]
+    let no_u8: [u8] = []
+    let no_u16: [u16] = []
+    let no_u32: [u32] = []
+    let no_u64: [u64] = []
+    let prev_hl: [u8] = if sc.prev_huff_valid { sc.prev_huff_lens.slice_u8(0, 256) } else { no_u8 }
+    let prev_hc: [u32] = if sc.prev_huff_valid { sc.prev_huff_codes.slice(0, 256) } else { no_u32 }
+    let wrote_huff = false
+    if lits_len < 64 && !sc.prev_huff_valid {
+        let (head, wide) = lit_header(0, lits_len)
+        put(mut sc.blk, head, wide)
+        append_bytes(mut sc.blk, lits, 0, lits_len)
+    } else {
+        wrote_huff = emit_literal_section_fast(
+            mut sc.blk, lits, lits_len, mut sc.sbuf, mut sc.huff_pw, mut sc.huff_pkgs,
+            sc.prev_huff_valid, prev_hl, prev_hc, mut new_hlens, mut new_hcodes,
+        )
+    }
+    let ft = FseTriple { ll: fse_table_new(), of: fse_table_new(), ml: fse_table_new() }
+    let seen = sc.prev_fse_mask != 0
+    let pd: [u64] = if seen { sc.prev_fse_delta.slice(0, 192) } else { no_u64 }
+    let po: [u16] = if seen { sc.prev_fse_occ.slice(0, 1728) } else { no_u16 }
+    let pc: [u16] = if seen { sc.prev_fse_cost.slice(0, 192) } else { no_u16 }
+    let seqs: [SeqCode] = sc.seq_buf.slice_mut(0, count)
+    let modes = emit_sequences_quad(
+        mut sc.blk, mut seqs, count, sc.prev_fse_mask, sc.prev_fse_log, sc.prev_fse_size, pd, po, pc, mut ft, mut sc.tmp,
+    )?
+    if modes == 0 || sc.blk.len() == 0 || sc.blk.len() >= size { return false }
+    sc.r0 = r0; sc.r1 = r1; sc.r2 = r2
+    if !keep { return true }
+    if wrote_huff {
+        if sc.prev_huff_lens.len() < 256 { sc.prev_huff_lens = std.buf.filled<u8>(256, 0u8) }
+        if sc.prev_huff_codes.len() < 256 { sc.prev_huff_codes = std.buf.filled<u32>(256, 0u32) }
+        let dl: [u8] = sc.prev_huff_lens.slice_u8_mut(0, 256)
+        let dc: [u32] = sc.prev_huff_codes.slice_mut(0, 256)
+        for s in 0..256u64 { dl[s] = new_hlens[s]; dc[s] = new_hcodes[s] }
+        sc.prev_huff_valid = true
+    }
+    // How each stream was coded: 1 one symbol, 2 its own table, 3 the last table, 0 the fixed one.
+    let ll = modes & 3
+    let of = (modes >> 4) & 3
+    let ml = (modes >> 8) & 3
+    if ll == 1 || ll == 2 { fse_save_prev(0, mut ft.ll, mut sc) } else if ll == 0 { sc.prev_fse_mask = sc.prev_fse_mask & ~1u64 }
+    if of == 1 || of == 2 { fse_save_prev(1, mut ft.of, mut sc) } else if of == 0 { sc.prev_fse_mask = sc.prev_fse_mask & ~2u64 }
+    if ml == 1 || ml == 2 { fse_save_prev(2, mut ft.ml, mut sc) } else if ml == 0 { sc.prev_fse_mask = sc.prev_fse_mask & ~4u64 }
+    true
+}
+
+/// Appends one frame with a checksum that holds `src`, and gives its size.
+pub fn compress_into(src: [u8], effort: Effort, mut s: Scratch, mut out: Vec<u8>) -> u64 {
+    if src.len < 64 || src.len > MOST { return std.compress.zstd.compress_into(src, mut out) }
+    let base = out.len()
+    let plan = plan_of(effort)
+    let opts = std.compress.zstd.EncodeOptions { window_log: plan.window_log, checksum: true, content_size: .Some(src.len) }
+    std.compress.zstd.write_frame_header(opts, 0, true, mut out)
+    chains_reset(mut s.sc.chains, plan, src.len)
+    if s.sc.lits.len() < BLOCK { s.sc.lits = std.buf.filled<u8>(BLOCK, 0u8) }
+    s.sc.r0 = 1; s.sc.r1 = 4; s.sc.r2 = 8
+    comp_reset_entropy(mut s.sc)
+    let window = min_u64(src.len, 1u64 << plan.window_log)
+    let at: u64 = 0
+    while at < src.len {
+        let size = min_u64(src.len - at, BLOCK)
+        let end = at + size
+        let last: u64 = if end == src.len { 1 } else { 0 }
+        let block = src[at..end]
+        if is_all_same(block) {
+            put(mut out, (size << 3) | 2 | last, 3)
+            out.push(block[0])
+        } else if size >= 16 && (encode_block(src[0..end], at, plan, window, last == 0, mut s.sc) ?? false) {
+            put(mut out, (s.sc.blk.len() << 3) | 4 | last, 3)
+            append_bytes(mut out, s.sc.blk.view_of(), 0, s.sc.blk.len())
+        } else {
+            put(mut out, (size << 3) | last, 3)
+            append_bytes(mut out, src, at, size)
+        }
+        at = end
+    }
+    put(mut out, std.hash.xxh64(src, 0) & 0xffff_ffff, 4)
+    out.len() - base
+}

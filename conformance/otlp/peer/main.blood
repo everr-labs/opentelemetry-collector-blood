@@ -1,0 +1,236 @@
+/// Runs every operation of the otlp package over a corpus file and writes the results for the
+/// oracle to compare.
+namespace otlppeer
+
+const PROTO: u8 = 0
+const JSON: u8 = 1
+const RESPONSE: u8 = 2
+const RESPONSE_JSON: u8 = 3
+const STATUS: u8 = 4
+const MERGE: u8 = 6
+const STATUS_MSG: u8 = 7
+
+priv struct Out { b: std.bytes.Bytes }
+
+priv fn Out.item(mut o: Out, op: u8, data: [u8]) {
+    o.b.push_byte(op)
+    o.b.push_byte(0)
+    o.b.push_u32_le(data.len().to_u32())
+    o.b.push_bytes(data)
+}
+
+priv fn Out.error(mut o: Out, op: u8, e: otlp.Error) {
+    o.b.push_byte(op)
+    o.b.push_byte(1)
+    if e.raw.len() > 0 {
+        o.b.push_u32_le(e.raw.len().to_u32())
+        o.b.push_bytes(e.raw)
+    } else {
+        o.b.push_u32_le(e.msg.len().to_u32())
+        o.b.push_str(e.msg)
+    }
+}
+
+priv fn signal(b: u8) -> otlp.Signal {
+    match b {
+        0 => otlp.Signal.Traces,
+        1 => otlp.Signal.Metrics,
+        2 => otlp.Signal.Logs,
+        _ => otlp.Signal.Profiles,
+    }
+}
+
+priv fn Out.proto(mut o: Out, sig: otlp.Signal, param: u64, data: [u8]) {
+    match try otlp.scan(sig, data) {
+        .Ok(info) => {
+            let b = std.bytes.Bytes.new()
+            b.push_u64_le(info.items)
+            b.push_u64_le(info.metrics)
+            b.push_u64_le(info.resources)
+            b.push_byte(if info.canonical { 1 } else { 0 })
+            o.item(1, b.view_of())
+        }
+        .Err(e) => o.error(1, e),
+    }
+    match try otlp.canonicalize(sig, data) {
+        .Ok(v) => o.item(2, v),
+        .Err(e) => {
+            o.error(2, e)
+            return
+        }
+    }
+    let size = std.bytes.Bytes.new()
+    size.push_u64_le(otlp.bytes_size(sig, data))
+    o.item(3, size.view_of())
+    o.item(10, [if otlp.invalid_utf8(sig, data) { 1u8 } else { 0u8 }])
+    o.item(11, otlp.sanitize_utf8(sig, data))
+    let r = otlp.reject_utf8(sig, data)
+    let rejected = std.bytes.Bytes.new()
+    rejected.push_u64_le(r.rejected)
+    rejected.push_bytes(r.data)
+    o.item(12, rejected.view_of())
+    match try otlp.to_json(sig, data) {
+        .Ok(v) => o.item(7, v),
+        .Err(e) => o.error(7, e),
+    }
+    o.item(8, otlp.debug_text(sig, data, false))
+    o.item(9, otlp.debug_text(sig, data, true))
+    if param == 0 { return }
+    if sig != otlp.Signal.Profiles {
+        let s = otlp.split_items(sig, data, param)
+        let b = std.bytes.Bytes.new()
+        b.push_u64_le(s.head_items)
+        b.push_u64_le(s.rest_items)
+        b.push_u32_le(s.head.len().to_u32())
+        b.push_bytes(s.head)
+        b.push_bytes(s.rest)
+        o.item(4, b.view_of())
+    }
+    o.queue(5, otlp.split_queue_report(sig, data, otlp.SizerKind.Items, param))
+    o.queue(6, otlp.split_queue_report(sig, data, otlp.SizerKind.Bytes, 20 + param * 131 % (data.len() + 50)))
+}
+
+priv fn Out.queue(mut o: Out, op: u8, q: otlp.QueueSplit) {
+    let b = std.bytes.Bytes.new()
+    for i in 0..q.parts.len() {
+        b.push_u64_le(q.parts[i].items)
+        b.push_u32_le(q.parts[i].data.len().to_u32())
+        b.push_bytes(q.parts[i].data)
+    }
+    b.push_str(q.error)
+    o.item(op, b.view_of())
+}
+
+priv fn Out.merge(mut o: Out, sig: otlp.Signal, p: [u8]) {
+    let n = 4 + std.bytes.load_u32_le(p, 0).to_u64()
+    match try otlp.merge(sig, p[4..n], p[n..p.len()]) {
+        .Ok(v) => o.item(50, v),
+        .Err(e) => o.error(50, e),
+    }
+}
+
+priv fn Out.response(mut o: Out, sig: otlp.Signal, r: otlp.Response) {
+    o.item(30, otlp.encode_response(r))
+    o.item(31, otlp.response_to_json(sig, r))
+}
+
+/// A decoding error of protobuf-go, whose text is not compared.
+priv fn Out.rejected(mut o: Out, op: u8) { o.error(op, otlp.Error { msg: "rejected", raw: [] }) }
+
+priv fn Out.reply(mut o: Out, op: u8, r: otlp.Reply) {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(r.http)
+    b.push_str(r.content_type)
+    b.push_byte(0)
+    if r.retry_after is .Some(s) { b.push_i64(s) }
+    b.push_byte(0)
+    b.push_bytes(r.body)
+    o.item(op, b.view_of())
+}
+
+priv fn Out.status(mut o: Out, p: [u8]) {
+    match try otlp.decode_status(p) {
+        .Ok(s) => {
+            o.item(40, otlp.encode_status(s))
+            match try otlp.status_to_json(s) {
+                .Ok(v) => o.item(41, v),
+                .Err(_) => o.rejected(41),
+            }
+            let b = std.bytes.Bytes.new()
+            let delay = otlp.retry_delay(s)
+            b.push_byte(if delay is .Some(_) { 1 } else { 0 })
+            b.push_u64_le((delay ?? 0).to_u64())
+            o.item(43, b.view_of())
+            o.item(47, std.bytes.of_str(otlp.details_text(s)))
+            if s.code != 0 {
+                o.reply(42, otlp.reply_status(false, s))
+                o.reply(46, otlp.reply_status(true, s))
+            }
+        }
+        .Err(_) => o.rejected(40),
+    }
+}
+
+/// The best time of one call in a few rounds of about 50 ms.
+priv fn measure(name: str, size: u64, f: || -> u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let best = std.f64.INFINITY
+    let sum: u64 = 0
+    for _ in 0..8u64 {
+        let calls: u64 = 0
+        let start = std.perf.now_ns()
+        let end = start
+        while end - start < 50_000_000 {
+            for _ in 0..8u64 { sum = sum.wrapping_add(f()) }
+            calls += 8
+            end = std.perf.now_ns()
+        }
+        let ns = (end - start).to_f64() / calls.to_f64()
+        if ns < best { best = ns }
+    }
+    let line = "blood  "
+    line.push(name)
+    while line.len() < 42 { line.push(" ") }
+    std.text.push_f64_ties_even(mut line, best / 1000.0, 1)
+    line.push(" us  ")
+    std.text.push_f64_ties_even(mut line, size.to_f64() * 1000.0 / best, 0)
+    std.sys.Stdio.write_out("$line MB/s${if sum == 1 { " " } else { "" }}\n")?
+}
+
+priv fn bench(name: str, data: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError, otlp.Error } {
+    let sig = otlp.Signal.Traces
+    let n = data.len()
+    std.sys.Stdio.write_out("$name order: $n bytes\n")?
+    let js = otlp.to_json(sig, data)?
+    measure("scan", n, || match try otlp.scan(sig, data) { .Ok(i) => i.items, .Err(_) => 0 })?
+    measure("canonicalize", n, || match try otlp.canonicalize(sig, data) { .Ok(v) => v.len(), .Err(_) => 0 })?
+    measure("bytes_size", n, || otlp.bytes_size(sig, data))?
+    measure("to_json", n, || match try otlp.to_json(sig, data) { .Ok(v) => v.len(), .Err(_) => 0 })?
+    measure("from_json", n, || match try otlp.from_json(sig, js) { .Ok(v) => v.len(), .Err(_) => 0 })?
+    measure("split_items at 100", n, || otlp.split_items(sig, data, 100).head.len())?
+    measure("debug_text detailed", n, || otlp.debug_text(sig, data, true).len())?
+}
+
+pub fn main() fails { std.sys.IoError, otlp.Error } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args[0] == "bench" {
+            for name in ["pdata", "sdk"] {
+                let data = std.sys.Fs.read("${args[1]}/bench-$name")?
+                bench(name, data)?
+            }
+            return
+        }
+        let data = std.sys.Fs.read(args[0])?
+        let o = Out { b: std.bytes.Bytes.with_capacity(data.len() * 4) }
+        let pos: u64 = 0
+        while pos + 10 <= data.len() {
+            let kind = data[pos]
+            let sig = signal(data[pos + 1])
+            let param = std.bytes.load_u32_le(data, pos + 2).to_u64()
+            let n = std.bytes.load_u32_le(data, pos + 6).to_u64()
+            let p = data[pos + 10..pos + 10 + n]
+            if kind == PROTO { o.proto(sig, param, p) }
+            if kind == JSON {
+                match try otlp.from_json(sig, p) {
+                    .Ok(v) => o.item(20, v),
+                    .Err(e) => o.error(20, e),
+                }
+            }
+            if kind == MERGE { o.merge(sig, p) }
+            if kind == RESPONSE || kind == RESPONSE_JSON {
+                match try { if kind == RESPONSE { otlp.decode_response(sig, p)? } else { otlp.response_from_json(sig, p)? } } {
+                    .Ok(r) => o.response(sig, r),
+                    .Err(e) => o.error(30, e),
+                }
+            }
+            if kind == STATUS { o.status(p) }
+            if kind == STATUS_MSG {
+                o.reply(44, otlp.reply_message(false, param.to_u32(), p))
+                o.reply(45, otlp.reply_message(true, param.to_u32(), p))
+            }
+            o.b.push_byte(0)
+            pos += 10 + n
+        }
+        std.sys.Fs.write(args[1], o.b.into_vec())?
+    }
+}

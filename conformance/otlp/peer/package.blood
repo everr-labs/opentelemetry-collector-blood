@@ -1,0 +1,5 @@
+Package {
+    name: "otlppeer"
+    entry: "otlppeer.main"
+    deps: [Dep { name: "otlp", source: .Path { path: "../otlp" }, caps: [] }]
+}

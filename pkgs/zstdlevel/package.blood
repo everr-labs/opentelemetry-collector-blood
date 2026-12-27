@@ -1,0 +1,6 @@
+/// `zstdlevel`: zstd compression with a choice of effort, for the levels that `std.compress.zstd` does not have.
+Package {
+    name: "zstdlevel"
+    src: "."
+    caps: []
+}

@@ -1,0 +1,124 @@
+/// `github.com/rs/cors` as confighttp configures it: credentials allowed, methods GET, POST and
+/// HEAD.
+namespace wire
+
+priv struct Wildcard { prefix: str, suffix: str }
+
+priv struct Cors {
+    on: bool, all_origins: bool, origins: Vec<str>, wild: Vec<Wildcard>,
+    all_headers: bool, headers: Vec<str>, exposed: str, max_age: str,
+}
+
+priv fn cors_new(cfg: Option<CorsConfig>) -> Cors {
+    let c = Cors { on: false, all_origins: false, origins: [], wild: [], all_headers: false, headers: [], exposed: "", max_age: "" }
+    let .Some(cc) = cfg else { return c }
+    if cc.allowed_origins.is_empty() { return c }
+    c.on = true
+    for o in cc.allowed_origins {
+        let low = std.text.lower(o)
+        if low == "*" {
+            c.all_origins = true
+            c.origins.clear()
+            c.wild.clear()
+            break
+        }
+        let b: [u8] = low
+        let star = b.find_byte(0, b.len(), '*')
+        if star < b.len() { c.wild.push(Wildcard { prefix: low[0..star].clone(), suffix: low[star + 1..low.len()].clone() }) } else { c.origins.push(low.clone()) }
+    }
+    if cc.allowed_headers.is_empty() { c.headers = ["accept", "content-type", "x-requested-with"] } else {
+        for h in cc.allowed_headers {
+            if h == "*" { c.all_headers = true }
+            c.headers.push(std.text.lower(h))
+        }
+        c.headers.sort()
+        c.headers.dedup()
+    }
+    let shown: Vec<str> = Vec.new()
+    for h in cc.exposed_headers { shown.push(canonical_name(h)) }
+    c.exposed = join_text(shown, ", ")
+    if cc.max_age > 0 { c.max_age = "${cc.max_age}" }
+    if cc.max_age < 0 { c.max_age = "0" }
+    c
+}
+
+/// `http.CanonicalHeaderKey`.
+priv fn canonical_name(name: str) -> str {
+    let b: [u8] = name
+    for c in b { if !is_token_byte(c) { return name.clone() } }
+    let out: str = ""
+    let up = true
+    for c in b {
+        out.push_byte(if up { std.text.ascii_upper(c) } else { std.text.ascii_lower(c) })
+        up = c == '-'
+    }
+    out
+}
+
+priv fn cors_origin_ok(c: Cors, origin: str) -> bool {
+    if c.all_origins { return true }
+    let o = std.text.lower(origin)
+    for a in c.origins { if a == o { return true } }
+    for w in c.wild {
+        if o.len() >= w.prefix.len() + w.suffix.len() && o.starts_with(w.prefix) && o.ends_with(w.suffix) { return true }
+    }
+    false
+}
+
+@inline priv fn cors_method_ok(m: str) -> bool { m == "GET" || m == "POST" || m == "HEAD" || m == "OPTIONS" }
+
+/// Names have to be lower case, sorted and unique, as browsers send them.
+priv fn cors_headers_ok(c: Cors, h: HeaderList) -> bool {
+    let last: i64 = -1
+    let empty: u64 = 0
+    for i in 0..h.len() {
+        if h.name(i) != "Access-Control-Request-Headers" { continue }
+        let v = h.value(i)
+        let from: u64 = 0
+        while from <= v.len() {
+            let to = v.find_byte(from, v.len(), ',')
+            let a = from
+            let b = to
+            from = to + 1
+            if b > a && (v[a] == ' ' || v[a] == '\t') { a += 1 }
+            if b > a && (v[b - 1] == ' ' || v[b - 1] == '\t') { b -= 1 }
+            if a == b {
+                empty += 1
+                if empty > 16 { return false }
+                continue
+            }
+            let pos: i64 = -1
+            for k in 0..c.headers.len() { if std.bytes.eq(c.headers[k], v[a..b]) { pos = k.to_i64() } }
+            if pos < 0 || pos <= last { return false }
+            last = pos
+        }
+    }
+    true
+}
+
+/// Adds the CORS response headers. True when the request was a preflight, which is then answered.
+priv fn cors_apply(c: Cors, h: Head, mut r: Reply) -> bool {
+    let origin = h.headers.get("Origin") ?? h.headers.text_buf[0..0]
+    let has_origin = !origin.is_empty()
+    let ok = has_origin && cors_origin_ok(c, origin)
+    let asked = h.headers.get("Access-Control-Request-Method") ?? h.headers.text_buf[0..0]
+    if h.method == "OPTIONS" && !asked.is_empty() {
+        r.status = 204
+        r.headers.add("Vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers")
+        if !ok || !cors_method_ok(asked) { return true }
+        let wants = h.headers.find("Access-Control-Request-Headers", 0)
+        if wants is .Some(_) && !c.all_headers && !cors_headers_ok(c, h.headers) { return true }
+        r.headers.set("Access-Control-Allow-Origin", if c.all_origins { "*" } else { origin })
+        r.headers.set("Access-Control-Allow-Methods", asked)
+        if wants is .Some(i) { if h.headers.value(i).len() > 0 { r.headers.set("Access-Control-Allow-Headers", h.headers.value(i)) } }
+        r.headers.set("Access-Control-Allow-Credentials", "true")
+        if !c.max_age.is_empty() { r.headers.set("Access-Control-Max-Age", c.max_age) }
+        return true
+    }
+    r.headers.add("Vary", "Origin")
+    if !ok || !cors_method_ok(h.method) { return false }
+    r.headers.set("Access-Control-Allow-Origin", if c.all_origins { "*" } else { origin })
+    if !c.exposed.is_empty() { r.headers.set("Access-Control-Expose-Headers", c.exposed) }
+    r.headers.set("Access-Control-Allow-Credentials", "true")
+    false
+}

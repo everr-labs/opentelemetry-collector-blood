@@ -1,0 +1,162 @@
+/// Deflate at Go's level -2, `HuffmanOnly`: every byte gets a code by how often it occurs, and
+/// nothing is searched for. The standard encoder has no such level.
+namespace wire
+
+priv struct BitOut { bits: u64, used: u64 }
+
+priv fn bits_out(mut out: Vec<u8>, mut b: BitOut, value: u64, count: u64) {
+    b.bits |= value << b.used
+    b.used += count
+    while b.used >= 8 {
+        out.push((b.bits & 255).to_u8())
+        b.bits = b.bits >> 8
+        b.used -= 8
+    }
+}
+
+/// Code lengths of at most `limit` bits for the symbols that occur. A lone symbol gets one bit.
+priv fn code_lengths(counts: [u64], limit: u8) -> Vec<u8> {
+    let n = counts.len
+    let lens: Vec<u8> = Vec.filled(n, 0u8)
+    let weigh: Vec<u64> = []
+    for c in counts { weigh.push(c) }
+    loop {
+        let order: Vec<u64> = []
+        for i in 0..n { if weigh[i] != 0 { order.push((weigh[i] << 16) | i) } }
+        if order.len() == 0 { return lens }
+        if order.len() == 1 { lens[order[0] & 0xffff] = 1; return lens }
+        order.sort()
+        // The leaves in order and the inner nodes, which come out in order by themselves.
+        let leaves = order.len()
+        let sums: Vec<u64> = []
+        let up: Vec<u64> = Vec.filled(2 * leaves - 1, 0u64)
+        let leaf: u64 = 0
+        let node: u64 = 0
+        while sums.len() < leaves - 1 {
+            let sum: u64 = 0
+            for _ in 0..2 {
+                if leaf < leaves && (node >= sums.len() || order[leaf] >> 16 <= sums[node]) {
+                    sum += order[leaf] >> 16
+                    up[leaf] = leaves + sums.len()
+                    leaf += 1
+                } else {
+                    sum += sums[node]
+                    up[leaves + node] = leaves + sums.len()
+                    node += 1
+                }
+            }
+            sums.push(sum)
+        }
+        let deep: Vec<u8> = Vec.filled(2 * leaves - 1, 0u8)
+        let most: u8 = 0
+        let i = 2 * leaves - 2
+        while i > 0 {
+            i -= 1
+            deep[i] = deep[up[i]].saturating_add(1)
+            if i < leaves { lens[order[i] & 0xffff] = deep[i]; most = std.num.max<u8>(most, deep[i]) }
+        }
+        if most <= limit { return lens }
+        // Too deep: closer weights make a flatter tree.
+        for i in 0..n { if weigh[i] != 0 { weigh[i] = weigh[i] / 2 + 1 } }
+    }
+}
+
+/// The codes of RFC 1951 for these lengths, with their bits reversed, as they are sent.
+priv fn code_words(lens: [u8]) -> Vec<u64> {
+    let counts: [u64; 17] = [0; 17]
+    for n in lens { if n != 0 { counts[n.to_u64()] += 1 } }
+    let next: [u64; 17] = [0; 17]
+    let code: u64 = 0
+    for bits in 1..16u64 { code = (code + counts[bits - 1]) << 1; next[bits] = code }
+    let words: Vec<u64> = []
+    for n in lens {
+        if n == 0 { words.push(0); continue }
+        let c = next[n.to_u64()]
+        next[n.to_u64()] += 1
+        let back: u64 = 0
+        for _ in 0..n { back = (back << 1) | (c & 1); c = c >> 1 }
+        words.push(back)
+    }
+    words
+}
+
+priv const LENGTH_ORDER: [u64; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// Appends `src` as deflate blocks of 64 KiB, each coded or stored, whichever is shorter.
+priv fn huffman_only(src: [u8], mut out: Vec<u8>) {
+    let b = BitOut { bits: 0, used: 0 }
+    let at: u64 = 0
+    loop {
+        let size = std.num.min<u64>(src.len - at, 65_535)
+        let block = src[at..at + size]
+        at += size
+        let last: u64 = if at == src.len { 1 } else { 0 }
+        let counts: Vec<u64> = Vec.filled(257, 0u64)
+        for c in block { counts[c.to_u64()] += 1 }
+        counts[256] = 1
+        let lens = code_lengths(counts, 15)
+        // The lengths of 257 literal codes and one distance code, with runs shortened.
+        let all: Vec<u8> = lens.clone()
+        all.push(1)
+        let parts: Vec<(u64, u64, u64)> = []
+        let i: u64 = 0
+        while i < all.len() {
+            let v = all[i]
+            let run: u64 = 1
+            while i + run < all.len() && all[i + run] == v { run += 1 }
+            i += run
+            if v != 0 { parts.push((v.to_u64(), 0, 0)); run -= 1 }
+            while run != 0 {
+                if v == 0 && run >= 11 { let n = std.num.min<u64>(run, 138); parts.push((18, n - 11, 7)); run -= n }
+                else if v == 0 && run >= 3 { parts.push((17, run - 3, 3)); run = 0 }
+                else if v != 0 && run >= 3 { let n = std.num.min<u64>(run, 6); parts.push((16, n - 3, 2)); run -= n }
+                else { parts.push((v.to_u64(), 0, 0)); run -= 1 }
+            }
+        }
+        let used: Vec<u64> = Vec.filled(19, 0u64)
+        for p in parts { used[p.0] += 1 }
+        let short = code_lengths(used, 7)
+        let sent: u64 = 19
+        while sent > 4 && short[LENGTH_ORDER[sent - 1]] == 0 { sent -= 1 }
+        let bits: u64 = 3 + 14 + 3 * sent
+        for p in parts { bits += short[p.0].to_u64() + p.2 }
+        for s in 0..257u64 { bits += counts[s] * lens[s].to_u64() }
+        if bits / 8 >= size + 4 {
+            bits_out(mut out, mut b, last, 3)
+            if b.used != 0 { bits_out(mut out, mut b, 0, 8 - b.used) }
+            bits_out(mut out, mut b, size, 16)
+            bits_out(mut out, mut b, size ^ 0xffff, 16)
+            out.push_bytes(block)
+        } else {
+            bits_out(mut out, mut b, last | 4, 3)
+            bits_out(mut out, mut b, 0, 10)
+            bits_out(mut out, mut b, sent - 4, 4)
+            for k in 0..sent { bits_out(mut out, mut b, short[LENGTH_ORDER[k]].to_u64(), 3) }
+            let words = code_words(short)
+            for p in parts {
+                bits_out(mut out, mut b, words[p.0], short[p.0].to_u64())
+                bits_out(mut out, mut b, p.1, p.2)
+            }
+            let codes = code_words(lens)
+            for c in block { bits_out(mut out, mut b, codes[c.to_u64()], lens[c.to_u64()].to_u64()) }
+            bits_out(mut out, mut b, codes[256], lens[256].to_u64())
+        }
+        if last == 1 { break }
+    }
+    if b.used != 0 { bits_out(mut out, mut b, 0, 8 - b.used) }
+}
+
+/// The checksum at the end of a zlib stream.
+priv fn adler32(src: [u8]) -> u32 {
+    let a: u64 = 1
+    let b: u64 = 0
+    let at: u64 = 0
+    while at < src.len {
+        // As many bytes as cannot overflow the sums before they are reduced.
+        let end = std.num.min<u64>(at + 5552, src.len)
+        while at < end { a += src[at].to_u64(); b += a; at += 1 }
+        a = a % 65_521
+        b = b % 65_521
+    }
+    ((b << 16) | a).to_u32()
+}

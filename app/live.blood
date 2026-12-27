@@ -1,0 +1,51 @@
+/// The process side of configuration: environment, files and remote sources.
+namespace otelcol
+
+/// The message of Go's `syscall.Errno` for an I/O failure.
+pub fn errno_text(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "no such file or directory",
+        .Denied => "permission denied",
+        .Exists => "file exists",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .Invalid => "invalid argument",
+        .NotEmpty => "directory not empty",
+        .NotPermitted => "operation not permitted",
+        _ => std.sys.IoKind.message(kind),
+    }
+}
+
+pub layer otelcol.conf.Sources.Live: otelcol.conf.Sources needs { std.sys.Env, std.sys.Fs, wire.Host } {
+    fn env(name: str) -> Option<str> { std.sys.Env.var(name) }
+
+    fn file(path: str) -> str fails { otelcol.conf.SourceErr } {
+        try { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) } catch {
+            std.sys.IoError { kind, .. } => {
+                let verb = if kind is .IsDir { "read" } else { "open" }
+                fail otelcol.conf.SourceErr { msg: "$verb $path: ${errno_text(kind)}" }
+            }
+        }
+    }
+
+    fn fetch(uri: str) -> str fails { otelcol.conf.SourceErr } {
+        try { let _ = otelcol.conf.parse_url(uri)? } catch {
+            // Go leaves the address out of this one, since it can hold a password.
+            otelcol.conf.BadUrl { msg } => {
+                let about = "parse ${otelcol.conf.quote(uri)}: "
+                fail otelcol.conf.SourceErr { msg: "invalid uri: ${if msg.starts_with(about) { otelcol.conf.cut(msg, about.len(), msg.len()) } else { msg.clone() }}" }
+            }
+        }
+        let shown = otelcol.conf.quote(wire.redacted(uri))
+        let client = try { wire.HttpClient.open(wire.HttpClientConfig {})? } catch {
+            wire.Error { text, .. } => fail otelcol.conf.SourceErr { msg: "unable to configure http transport layer: $text" }
+        }
+        let out = wire.HttpResponse.new()
+        let sent = try client.send(wire.HttpRequest { method: "GET", url: uri.clone(), body: "" }, mut out)
+        wire.HttpClient.close(move client)
+        if sent is .Err(e) { fail otelcol.conf.SourceErr { msg: "unable to download the file via HTTP GET for uri $shown: ${e.text}" } }
+        if out.status != 200 { fail otelcol.conf.SourceErr { msg: "failed to load resource from uri $shown. status code: ${out.status}" } }
+        if out.body_error != "" { fail otelcol.conf.SourceErr { msg: "fail to read the response body from uri $shown: ${out.body_error}" } }
+        std.text.from_utf8_lossy(out.body)
+    }
+}

@@ -1,0 +1,341 @@
+/// Command-line parsing with the rules and messages of cobra and pflag.
+namespace otelcol.cli
+
+@derive(Copy, Eq)
+pub enum Verb { Root, Validate, PrintConfig, Components, FeatureGate, Help, Completion, Bash, Zsh, Fish, PowerShell }
+
+pub struct Usage { pub msg: str }
+
+pub struct Options {
+    pub verb: Verb = .Root
+    pub configs: Vec<str> = []
+    pub sets: Vec<str> = []
+    pub format: str = "yaml"
+    pub mode: str = "redacted"
+    pub validate: bool = true
+    pub help: bool = false
+    pub version: bool = false
+    pub no_descriptions: bool = false
+    pub rest: Vec<str> = []
+}
+
+@derive(Copy, Eq)
+priv enum Kind { Text, Switch }
+
+fn Verb.path(v: Verb) -> view str {
+    match v {
+        .Root => "otelcorecol",
+        .Validate => "otelcorecol validate",
+        .PrintConfig => "otelcorecol print-config",
+        .Components => "otelcorecol components",
+        .FeatureGate => "otelcorecol featuregate",
+        .Help => "otelcorecol help",
+        .Completion => "otelcorecol completion",
+        .Bash => "otelcorecol completion bash",
+        .Zsh => "otelcorecol completion zsh",
+        .Fish => "otelcorecol completion fish",
+        .PowerShell => "otelcorecol completion powershell",
+    }
+}
+
+fn child_of(v: Verb, name: str) -> Option<Verb> {
+    match v {
+        .Root => match name {
+            "validate" => .Some(.Validate),
+            "print-config" | "print-initial-config" => .Some(.PrintConfig),
+            "components" => .Some(.Components),
+            "featuregate" => .Some(.FeatureGate),
+            "help" => .Some(.Help),
+            "completion" => .Some(.Completion),
+            _ => .None,
+        },
+        .Completion => match name {
+            "bash" => .Some(.Bash),
+            "zsh" => .Some(.Zsh),
+            "fish" => .Some(.Fish),
+            "powershell" => .Some(.PowerShell),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// The flag `name` of a command. `built_in` adds the ones a command gains only once it was found.
+fn flag_kind(v: Verb, name: str, built_in: bool) -> Option<Kind> {
+    let runs = v is .Root | .Validate | .PrintConfig
+    match name {
+        "config" | "set" | "feature-gates" if runs => .Some(.Text),
+        "format" | "mode" if v is .PrintConfig => .Some(.Text),
+        "validate" if v is .PrintConfig => .Some(.Switch),
+        "no-descriptions" if v is .Bash | .Zsh | .Fish | .PowerShell => .Some(.Switch),
+        "help" if built_in => .Some(.Switch),
+        "version" if built_in && v is .Root => .Some(.Switch),
+        _ => .None,
+    }
+}
+
+/// Whether `arg`, seen before the command is known, takes the next argument with it.
+fn takes_next(v: Verb, arg: str) -> bool {
+    if arg.contains("=") { return false }
+    if arg.starts_with("--") { return !(flag_kind(v, arg[2..], false) is .Some(.Switch)) }
+    arg.starts_with("-") && arg.len() == 2
+}
+
+/// The arguments that are neither flags nor their values.
+fn bare_words(v: Verb, args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let s: view str = args[i]
+        i += 1
+        if s == "--" { break }
+        if takes_next(v, s) {
+            if args.len() - i <= 1 { break }
+            i += 1
+        } else if s != "" && !s.starts_with("-") {
+            out.push(s.to_owned())
+        }
+    }
+    out
+}
+
+fn without_first(v: Verb, args: [str], word: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let found = false
+    let i: u64 = 0
+    while i < args.len() {
+        let s: view str = args[i]
+        if !found {
+            if s == "--" {
+                for k in i..args.len() { out.push(args[k].clone()) }
+                return out
+            }
+            if takes_next(v, s) {
+                out.push(s.to_owned())
+                if i + 1 < args.len() { out.push(args[i + 1].clone()) }
+                i += 2
+                continue
+            }
+            if s == word {
+                found = true
+                i += 1
+                continue
+            }
+        }
+        out.push(s.to_owned())
+        i += 1
+    }
+    out
+}
+
+fn distance(a: str, b: str) -> u64 {
+    let row: Vec<u64> = [j for j in 0..b.len() + 1]
+    for i in 0..a.len() {
+        let diagonal = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let up = row[j + 1]
+            let same = std.text.ascii_lower(a.byte(i)) == std.text.ascii_lower(b.byte(j))
+            let swap = if same { diagonal } else { diagonal + 1 }
+            row[j + 1] = std.num.min(swap, std.num.min(up, row[j]) + 1)
+            diagonal = up
+        }
+    }
+    row[b.len()]
+}
+
+fn unknown_command(word: str) -> Usage {
+    let near = ""
+    for name in ["featuregate", "components", "validate", "print-config", "completion"] {
+        if distance(word, name) <= 2 || name.starts_with(std.text.lower(word)) {
+            near.push("\t")
+            near.push(name)
+            near.push("\n")
+        }
+    }
+    let hint = if near == "" { "" } else { "\n\nDid you mean this?\n$near" }
+    Usage { msg: "unknown command ${otelcol.conf.quote(word)} for \"otelcorecol\"$hint" }
+}
+
+/// The command `args` name, with what is left of them.
+fn find_verb(move args: Vec<str>) -> (Verb, Vec<str>) fails { Usage } {
+    let verb: Verb = .Root
+    let left = move args
+    loop {
+        let words = bare_words(verb, left)
+        if words.len() == 0 { return (verb, move left) }
+        let .Some(next) = child_of(verb, words[0]) else {
+            if verb is .Root { fail unknown_command(words[0]) }
+            return (verb, move left)
+        }
+        left = without_first(verb, left, words[0])
+        verb = next
+    }
+}
+
+/// The command `help` is asked about.
+pub fn verb_of(words: Vec<str>) -> Verb fails { Usage } {
+    let (verb, _) = find_verb(words.clone())?
+    verb
+}
+
+fn parse_bool(s: str) -> Option<bool> {
+    match s {
+        "1" | "t" | "T" | "TRUE" | "true" | "True" => .Some(true),
+        "0" | "f" | "F" | "FALSE" | "false" | "False" => .Some(false),
+        _ => .None,
+    }
+}
+
+/// Applies a `--feature-gates` list, noting what Go prints for gates that no longer change.
+fn set_gates(mut s: otelcol.conf.Schema, list: str, mut notices: Vec<str>) fails { Usage } {
+    if list == "" { return }
+    let faults: Vec<str> = []
+    let i: u64 = 0
+    for item in list.split(",") {
+        if item == "" {
+            faults.push("empty feature gate identifier at index $i")
+            i += 1
+            continue
+        }
+        i += 1
+        let on = !item.starts_with("-")
+        let id = if item.starts_with("-") || item.starts_with("+") { otelcol.conf.cut(item, 1, item.len()) } else { item.clone() }
+        let at = s.gates.find_index({ g => g.id == id })
+        let .Some(k) = at else {
+            let known = [g.id.clone() for g in s.gates]
+            faults.push("no such feature gate ${otelcol.conf.quote(id)}. valid gates: [${std.text.join(known, " ")}]")
+            continue
+        }
+        if s.gates[k].stage != "Stable" {
+            s.gates[k].enabled = on
+        } else if on {
+            let version = if s.gates[k].to.starts_with("v") { otelcol.conf.cut(s.gates[k].to, 1, s.gates[k].to.len()) } else { s.gates[k].to.clone() }
+            notices.push("Feature gate ${otelcol.conf.quote(id)} is stable and already enabled. It will be removed in version $version and continued use of the gate after version $version will result in an error.")
+        } else {
+            faults.push("feature gate ${otelcol.conf.quote(id)} is stable, can not be disabled")
+        }
+    }
+    if faults.len() > 0 { fail Usage { msg: std.text.join(faults, "; ") } }
+}
+
+/// Stores one flag's value.
+fn Options.store(
+    mut o: Options, name: str, value: str, mut s: otelcol.conf.Schema, mut notices: Vec<str>,
+) fails { Usage } {
+    let label = match name {
+        "help" => "-h, --help",
+        "version" => "-v, --version",
+        _ => "--$name",
+    }
+    let refuse = "invalid argument ${otelcol.conf.quote(value)} for \"$label\" flag: "
+    match name {
+        "config" => o.configs.push(value.clone()),
+        "set" => {
+            if !value.contains("=") { fail Usage { msg: "${refuse}missing equal sign" } }
+            let at = value.find("=") ?? 0
+            let key = otelcol.conf.trim_space(otelcol.conf.cut(value, 0, at).replace(".", "::"))
+            let val = otelcol.conf.trim_space(otelcol.conf.cut(value, at + 1, value.len()))
+            o.sets.push("yaml:$key: $val")
+        },
+        "feature-gates" => {
+            try { set_gates(mut s, value, mut notices)? } catch { Usage { msg } => fail Usage { msg: "$refuse$msg" } }
+        },
+        "format" => o.format = value.clone(),
+        "mode" => o.mode = value.clone(),
+        _ => {
+            let .Some(on) = parse_bool(value) else {
+                fail Usage { msg: "${refuse}strconv.ParseBool: parsing ${otelcol.conf.quote(value)}: invalid syntax" }
+            }
+            match name {
+                "help" => o.help = on,
+                "version" => o.version = on,
+                "validate" => o.validate = on,
+                _ => o.no_descriptions = on,
+            }
+        },
+    }
+}
+
+fn short_name(v: Verb, c: u8) -> Option<view str> {
+    if c == 'h' { return .Some("help") }
+    if c == 'v' && v is .Root { return .Some("version") }
+    .None
+}
+
+/// Parses the arguments after the program name. Feature gates take effect in `schema`, and `notices`
+/// gets the lines they print.
+pub fn Options.parse(
+    move args: Vec<str>, mut schema: otelcol.conf.Schema, mut notices: Vec<str>,
+) -> Options fails { Usage } {
+    let (verb, left) = find_verb(move args)?
+    let o = Options { verb }
+    let i: u64 = 0
+    while i < left.len() {
+        let s = left[i].clone()
+        i += 1
+        if s.len() < 2 || s.byte(0) != '-' {
+            o.rest.push(move s)
+            continue
+        }
+        if s == "--" {
+            while i < left.len() {
+                o.rest.push(left[i].clone())
+                i += 1
+            }
+            break
+        }
+        if s.byte(1) != '-' {
+            for k in 1..s.len() {
+                let .Some(name) = short_name(verb, s.byte(k)) else {
+                    let cluster = otelcol.conf.cut(s, k, s.len())
+                    let letter = otelcol.conf.cut(s, k, k + 1)
+                    fail Usage { msg: "unknown shorthand flag: '$letter' in -$cluster" }
+                }
+                if s.len() > k + 2 && s.byte(k + 1) == '=' {
+                    o.store(name, otelcol.conf.cut(s, k + 2, s.len()), mut schema, mut notices)?
+                    break
+                }
+                o.store(name, "true", mut schema, mut notices)?
+            }
+            continue
+        }
+        let body = otelcol.conf.cut(s, 2, s.len())
+        if body.byte(0) == '-' || body.byte(0) == '=' { fail Usage { msg: "bad flag syntax: $s" } }
+        let eq = body.find("=") ?? body.len()
+        let name = otelcol.conf.cut(body, 0, eq)
+        let .Some(kind) = flag_kind(verb, name, true) else { fail Usage { msg: "unknown flag: --$name" } }
+        if eq < body.len() {
+            o.store(name, otelcol.conf.cut(body, eq + 1, body.len()), mut schema, mut notices)?
+        } else if kind is .Switch {
+            o.store(name, "true", mut schema, mut notices)?
+        } else if i < left.len() {
+            i += 1
+            o.store(name, left[i - 1], mut schema, mut notices)?
+        } else {
+            fail Usage { msg: "flag needs an argument: --$name" }
+        }
+    }
+    o
+}
+
+/// Refuses positional arguments the command does not take.
+pub fn Options.check_words(o: Options) fails { Usage } {
+    let n = o.rest.len()
+    match o.verb {
+        .Validate | .PrintConfig | .Components => if n > 0 { fail Usage { msg: "accepts 0 arg(s), received $n" } },
+        .FeatureGate => if n > 1 { fail Usage { msg: "accepts at most 1 arg(s), received $n" } },
+        .Bash | .Zsh | .Fish | .PowerShell => if n > 0 {
+            fail Usage { msg: "unknown command ${otelcol.conf.quote(o.rest[0])} for ${otelcol.conf.quote(o.verb.path())}" }
+        },
+        _ => (),
+    }
+}
+
+test "commands are found among flags" {
+    assert child_of(.Root, "validate") is .Some(.Validate)
+    assert bare_words(.Root, ["validate", "--config", "a"]).len() == 1
+    let (verb, left) = find_verb(["validate", "--config", "a"])?
+    assert verb is .Validate
+    assert left.len() == 2
+}

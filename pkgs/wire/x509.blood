@@ -1,0 +1,281 @@
+/// The parts of an X.509 certificate the error texts and client-certificate info need.
+namespace wire
+
+priv struct Cert {
+    subject: str, common_name: str, dns_names: Vec<str>, ips: Vec<str>, has_san: bool,
+    not_before: i64, not_after: i64,
+    /// Extended key usages: whether the extension is there, and which of the two TLS ones it lists.
+    has_eku: bool, server_auth: bool, client_auth: bool,
+}
+
+@derive(Copy)
+priv struct Tlv { tag: u8, from: u64, to: u64, next: u64 }
+
+/// Reads one DER element. `.None` on anything malformed or out of bounds.
+priv fn der_at(d: [u8], at: u64, end: u64) -> Option<Tlv> {
+    if at + 2 > end { return .None }
+    let tag = d[at]
+    let first = d[at + 1].to_u64()
+    let from = at + 2
+    let len = first
+    if first >= 0x80 {
+        let n = first & 0x7f
+        if n == 0 || n > 4 || from + n > end { return .None }
+        len = 0
+        for i in 0..n { len = (len << 8) | d[from + i].to_u64() }
+        from += n
+    }
+    if len > end - from { return .None }
+    .Some(Tlv { tag, from, to: from + len, next: from + len })
+}
+
+priv fn two_digits(d: [u8], at: u64) -> i64 {
+    if d[at] < '0' || d[at] > '9' || d[at + 1] < '0' || d[at + 1] > '9' { return 0 }
+    ((d[at] - '0') * 10 + (d[at + 1] - '0')).to_i64()
+}
+
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let yoe = y - era * 400
+    let mp = (month + 9) % 12
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146_097 + doe - 719_468
+}
+
+priv fn der_time(d: [u8], t: Tlv) -> i64 {
+    let at = t.from
+    let year: i64 = 0
+    if t.tag == 0x17 {
+        if t.to - t.from < 12 { return 0 }
+        let yy = two_digits(d, at)
+        year = if yy >= 50 { 1900 + yy } else { 2000 + yy }
+        at += 2
+    } else {
+        if t.to - t.from < 14 { return 0 }
+        year = two_digits(d, at) * 100 + two_digits(d, at + 2)
+        at += 4
+    }
+    let days = days_from_civil(year, two_digits(d, at), two_digits(d, at + 2))
+    days * 86_400 + two_digits(d, at + 4) * 3600 + two_digits(d, at + 6) * 60 + two_digits(d, at + 8)
+}
+
+/// `time.Time.Format(time.RFC3339)` at a fixed zone offset.
+priv fn rfc3339(unix: i64, offset: i64) -> str {
+    let t = unix + offset
+    let days = if t >= 0 { t / 86_400 } else { (t - 86_399) / 86_400 }
+    let secs = t - days * 86_400
+    let z = days + 719_468
+    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    let out: str = ""
+    push_padded(mut out, year, 4)
+    out.push("-")
+    push_padded(mut out, month, 2)
+    out.push("-")
+    push_padded(mut out, day, 2)
+    out.push("T")
+    push_padded(mut out, secs / 3600, 2)
+    out.push(":")
+    push_padded(mut out, secs / 60 % 60, 2)
+    out.push(":")
+    push_padded(mut out, secs % 60, 2)
+    if offset == 0 { out.push("Z"); return out }
+    let abs = if offset < 0 { -offset } else { offset }
+    out.push(if offset < 0 { "-" } else { "+" })
+    push_padded(mut out, abs / 3600, 2)
+    out.push(":")
+    push_padded(mut out, abs / 60 % 60, 2)
+    out
+}
+
+priv fn push_padded(mut out: str, n: i64, width: u64) {
+    let digits = "$n"
+    for _ in digits.len()..std.num.max(width, digits.len()) { out.push("0") }
+    out.push(digits)
+}
+
+priv fn same_oid(d: [u8], t: Tlv, oid: [u8]) -> bool { t.tag == 6 && std.bytes.eq(d[t.from..t.to], oid) }
+
+/// The slot of an attribute type in Go's `pkix.Name`, in the order `Name.String()` prints them.
+priv fn name_slot(d: [u8], t: Tlv) -> u64 {
+    if t.tag != 6 || t.to - t.from != 3 || d[t.from] != 0x55 || d[t.from + 1] != 4 { return 9 }
+    match d[t.from + 2] { 5 => 0, 3 => 1, 17 => 2, 9 => 3, 8 => 4, 7 => 5, 11 => 6, 10 => 7, 6 => 8, _ => 9 }
+}
+
+priv const NAME_LABELS: [str; 9] = ["SERIALNUMBER", "CN", "POSTALCODE", "STREET", "ST", "L", "OU", "O", "C"]
+
+priv fn push_name_value(mut out: str, v: str) {
+    let b: [u8] = v
+    for i in 0..b.len() {
+        let c = b[i]
+        let special = c == ',' || c == '+' || c == '"' || c == '\\' || c == '<' || c == '>' || c == ';'
+            || (c == ' ' && (i == 0 || i + 1 == b.len())) || (c == '#' && i == 0)
+        if special { out.push("\\") }
+        if c < 0x80 { out.push_byte(c); continue }
+        // Continuation bytes travel with their leading byte.
+        if c & 0xc0 == 0x80 { continue }
+        let n: u64 = std.bytes.utf8_step(b, i) catch { std.Malformed { .. } => 1 }
+        out.push_utf8(b[i..i + n]) catch { std.Malformed { .. } => () }
+    }
+}
+
+priv fn parse_name(d: [u8], name: Tlv, mut cert: Cert) {
+    let slots: Vec<str> = Vec.new()
+    for _ in 0..9u64 { slots.push("") }
+    let at = name.from
+    while der_at(d, at, name.to) is .Some(rdn) {
+        at = rdn.next
+        let inner = rdn.from
+        while der_at(d, inner, rdn.to) is .Some(pair) {
+            inner = pair.next
+            let .Some(oid) = der_at(d, pair.from, pair.to) else { break }
+            let .Some(val) = der_at(d, oid.next, pair.to) else { break }
+            let slot = name_slot(d, oid)
+            if slot >= 9 { continue }
+            let text = owned(d[val.from..val.to])
+            if slot == 1 { cert.common_name = text.clone() }
+            let cur: str = slots[slot].clone()
+            // CN and SERIALNUMBER keep the last value, the others collect all of them.
+            if cur.is_empty() || slot < 2 { cur = "${NAME_LABELS[slot]}=" } else { cur.push("+${NAME_LABELS[slot]}=") }
+            push_name_value(mut cur, text)
+            slots.set(slot, move cur) catch { std.NotFound => () }
+        }
+    }
+    let out: str = ""
+    for s in slots {
+        if s.is_empty() { continue }
+        if !out.is_empty() { out.push(",") }
+        out.push(s)
+    }
+    cert.subject = move out
+}
+
+priv fn parse_cert(d: [u8]) -> Option<Cert> {
+    let cert = Cert {
+        subject: "", common_name: "", dns_names: [], ips: [], has_san: false, not_before: 0, not_after: 0,
+        has_eku: false, server_auth: false, client_auth: false,
+    }
+    let .Some(outer) = der_at(d, 0, d.len()) else { return .None }
+    let .Some(tbs) = der_at(d, outer.from, outer.to) else { return .None }
+    let at = tbs.from
+    let .Some(first) = der_at(d, at, tbs.to) else { return .None }
+    if first.tag == 0xa0 { at = first.next }
+    for _ in 0..3u64 {
+        let .Some(skip) = der_at(d, at, tbs.to) else { return .None }
+        at = skip.next
+    }
+    let .Some(validity) = der_at(d, at, tbs.to) else { return .None }
+    let .Some(nb) = der_at(d, validity.from, validity.to) else { return .None }
+    let .Some(na) = der_at(d, nb.next, validity.to) else { return .None }
+    cert.not_before = der_time(d, nb)
+    cert.not_after = der_time(d, na)
+    let .Some(subject) = der_at(d, validity.next, tbs.to) else { return .None }
+    parse_name(d, subject, mut cert)
+    at = subject.next
+    while der_at(d, at, tbs.to) is .Some(part) {
+        at = part.next
+        if part.tag != 0xa3 { continue }
+        let .Some(list) = der_at(d, part.from, part.to) else { break }
+        let e = list.from
+        while der_at(d, e, list.to) is .Some(ext) {
+            e = ext.next
+            let .Some(oid) = der_at(d, ext.from, ext.to) else { break }
+            let .Some(val) = der_at(d, oid.next, ext.to) else { break }
+            if val.tag == 1 {
+                let .Some(after_critical) = der_at(d, val.next, ext.to) else { break }
+                val = after_critical
+            }
+            if same_oid(d, oid, [0x55, 0x1d, 0x11]) { parse_san(d, val, mut cert) }
+            if same_oid(d, oid, [0x55, 0x1d, 0x25]) { parse_eku(d, val, mut cert) }
+        }
+    }
+    .Some(move cert)
+}
+
+priv fn parse_san(d: [u8], val: Tlv, mut cert: Cert) {
+    cert.has_san = true
+    let .Some(seq) = der_at(d, val.from, val.to) else { return }
+    let at = seq.from
+    while der_at(d, at, seq.to) is .Some(n) {
+        at = n.next
+        if n.tag == 0x82 { cert.dns_names.push(owned(d[n.from..n.to])) }
+        if n.tag == 0x87 && n.to - n.from == 4 {
+            cert.ips.push(std.sys.format_ipv4([d[n.from], d[n.from + 1], d[n.from + 2], d[n.from + 3]]))
+        }
+        if n.tag == 0x87 && n.to - n.from == 16 {
+            let o: [u8; 16] = [0; 16]
+            for i: u64 in 0..16 { o[i] = d[n.from + i] }
+            cert.ips.push(std.sys.format_ipv6(o))
+        }
+    }
+}
+
+priv fn parse_eku(d: [u8], val: Tlv, mut cert: Cert) {
+    cert.has_eku = true
+    let .Some(seq) = der_at(d, val.from, val.to) else { return }
+    let at = seq.from
+    while der_at(d, at, seq.to) is .Some(o) {
+        at = o.next
+        if same_oid(d, o, [0x55, 0x1d, 0x25, 0x00]) { cert.server_auth = true; cert.client_auth = true }
+        if same_oid(d, o, [0x2b, 6, 1, 5, 5, 7, 3, 1]) { cert.server_auth = true }
+        if same_oid(d, o, [0x2b, 6, 1, 5, 5, 7, 3, 2]) { cert.client_auth = true }
+    }
+}
+
+/// `x509.matchHostnames`: one `*` may stand for the whole first label.
+priv fn match_hostname(pattern: str, host: str) -> bool {
+    let p = std.text.ascii_lower_str(pattern)
+    let h = std.text.ascii_lower_str(host)
+    let hb: [u8] = h
+    let hend = if hb.len() > 0 && hb[hb.len() - 1] == '.' { hb.len() - 1 } else { hb.len() }
+    let pb: [u8] = p
+    if pb.len() == 0 || hend == 0 { return false }
+    if std.bytes.eq(pb, hb[0..hend]) { return true }
+    if pb.len() < 3 || pb[0] != '*' || pb[1] != '.' { return false }
+    let dot = hb.find_byte(0, hend, '.')
+    dot > 0 && dot < hend && std.bytes.eq(pb[1..pb.len()], hb[dot..hend])
+}
+
+/// What `Certificate.Verify` says about a leaf that OpenSSL refused for `host`.
+priv fn verify_text(leaf: [u8], host: str, now: i64, zone: i64) -> str {
+    let .Some(c) = parse_cert(leaf) else { return "x509: malformed certificate" }
+    if now < c.not_before {
+        return "x509: certificate has expired or is not yet valid: current time ${rfc3339(now, zone)} is before ${rfc3339(c.not_before, 0)}"
+    }
+    if now > c.not_after {
+        return "x509: certificate has expired or is not yet valid: current time ${rfc3339(now, zone)} is after ${rfc3339(c.not_after, 0)}"
+    }
+    let bare = host.clone()
+    if host.starts_with("[") && host.ends_with("]") { bare = host[1..host.len() - 1].clone() }
+    let is_ip = try { let _ = std.sys.IpAddr.parse(bare)?; true } catch { std.Malformed { .. } => false }
+    let ok = false
+    if is_ip { for ip in c.ips { if ip == bare { ok = true } } } else { for n in c.dns_names { if match_hostname(n, host) { ok = true } } }
+    if !ok && !host.is_empty() {
+        if !c.has_san && match_hostname(c.common_name, host) {
+            return "x509: certificate relies on legacy Common Name field, use SANs instead"
+        }
+        if is_ip && c.ips.is_empty() {
+            return "x509: cannot validate certificate for $host because it doesn't contain any IP SANs"
+        }
+        let valid = join_text(if is_ip { c.ips.clone() } else { c.dns_names.clone() }, ", ")
+        if valid.is_empty() { return "x509: certificate is not valid for any names, but wanted to match $host" }
+        return "x509: certificate is valid for $valid, not $host"
+    }
+    if c.has_eku && !c.server_auth { return "x509: certificate specifies an incompatible key usage" }
+    "x509: certificate signed by unknown authority"
+}
+
+/// The same for the certificate of a client.
+priv fn verify_client_text(leaf: [u8], now: i64, zone: i64) -> str {
+    let .Some(c) = parse_cert(leaf) else { return "x509: malformed certificate" }
+    if now < c.not_before || now > c.not_after { return verify_text(leaf, "", now, zone) }
+    "x509: certificate signed by unknown authority"
+}

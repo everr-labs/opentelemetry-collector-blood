@@ -1,0 +1,209 @@
+/// The client half of the peer: opens one client from `key=value` arguments and runs the commands
+/// it reads from standard input. Every command is `verb k=v&k=v` with percent-encoded values.
+namespace peer
+
+priv fn unpercent(s: str) -> str {
+    let b: [u8] = s
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '%' && i + 2 < b.len() {
+            out.push(((std.enc.hex_nibble(b[i + 1]) ?? 0) << 4) | (std.enc.hex_nibble(b[i + 2]) ?? 0))
+            i += 3
+            continue
+        }
+        out.push(if b[i] == '+' { ' ' } else { b[i] })
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn command(line: str) -> (str, Args) {
+    let b: [u8] = line
+    let cut = b.find_byte(0, b.len(), ' ')
+    let items: Vec<str> = Vec.new()
+    let rest: str = if cut < b.len() { line[cut + 1..b.len()].clone() } else { "" }
+    for p in std.text.split_views(rest, "&") { items.push(unpercent(p.to_owned())) }
+    (line[0..cut].clone(), Args { items: move items })
+}
+
+priv fn client_tls(a: Args) -> wire.TlsClientConfig {
+    let c = tls_common(a)
+    c.ca_pem = arg(a, "ca_pem")
+    c.include_system_ca_certs_pool = on(a, "system_ca")
+    wire.TlsClientConfig { common: move c, insecure: on(a, "insecure"), insecure_skip_verify: on(a, "skip_verify"), server_name_override: arg(a, "server_name") }
+}
+
+priv fn grpc_client_config(a: Args) -> wire.GrpcClientConfig {
+    let k: Option<wire.KeepaliveClientConfig> = .Some(wire.KeepaliveClientConfig { time: millis(a, "ka_time", 10_000_000_000), timeout: millis(a, "ka_timeout", 10_000_000_000), permit_without_stream: on(a, "permit") })
+    if on(a, "no_keepalive") { k = .None }
+    let balancer = if args_of(a, "balancer").is_empty() { "round_robin" } else { arg(a, "balancer") }
+    let pick: Option<wire.PickFirstConfig> = if arg(a, "shuffle").is_empty() { .None } else { .Some(wire.PickFirstConfig { shuffle_address_list: on(a, "shuffle") }) }
+    wire.GrpcClientConfig {
+        endpoint: arg(a, "endpoint"), authority: arg(a, "authority"), balancer_name: balancer, pick_first: pick, compression: arg(a, "compression"),
+        headers: headers_of(a, "header"), keepalive: k, tls: client_tls(a), user_agent: arg(a, "user_agent"), wait_for_ready: on(a, "wait_for_ready"),
+        max_recv_msg_size: num(a, "max_recv", 4_194_304),
+    }
+}
+
+priv fn pattern(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.zeroed_u8(n)
+    for i in 0..n { v[i] = ((i * 7 + i / 251) % 256).to_u8() }
+    v
+}
+
+priv fn list_hex(h: wire.HeaderList) -> str {
+    let out: Vec<str> = Vec.new()
+    for i in 0..h.len() { out.push("${std.enc.hex_str(std.bytes.of_str(h.name(i).to_owned()))}:${std.enc.hex_str(h.value(i))}") }
+    let s = ""
+    for i in 0..out.len() { if i > 0 { s.push(",") }; s.push(out[i]) }
+    s
+}
+
+priv fn body_text(b: [u8]) -> str {
+    if b.len() < 20000 { return "body=${std.enc.hex_str(b)}" }
+    let h: u32 = 2166136261
+    for c in b { h = ((h ^ c.to_u32()).to_u64() * 16777619 & 0xffff_ffff).to_u32() }
+    "big=${b.len()}:$h"
+}
+
+priv fn request_body(a: Args) -> Vec<u8> {
+    let n = num(a, "size", -1)
+    if n >= 0 { return pattern(n.to_u64()) }
+    std.bytes.of_str(arg(a, "body"))
+}
+
+priv fn grpc_one(c: wire.GrpcClient, a: Args, body: [u8], mut r: wire.CallResult) -> str needs { wire.Host } {
+    let o = wire.CallOptions { timeout_ns: millis(a, "timeout", 0), headers: headers_of(a, "h") }
+    if !arg(a, "do").is_empty() { o.headers.push(wire.Header { name: "x-do", value: arg(a, "do") }) }
+    if !arg(a, "wfr").is_empty() { o.wait_for_ready = .Some(on(a, "wfr")) }
+    if !args_of(a, "compression").is_empty() { o.compression = .Some(arg(a, "compression")) }
+    let method = if arg(a, "method").is_empty() { "/test.Echo/Unary" } else { arg(a, "method") }
+    let start = std.perf.now_ns()
+    wire.GrpcClient.call(c, method, body, o, mut r)
+    let ms = (std.perf.now_ns() - start) / 1_000_000
+    "R code=${r.code} msg=${std.enc.hex_str(std.bytes.of_str(r.message))} details=${std.enc.hex_str(r.details)} h=${list_hex(r.headers)} t=${list_hex(r.trailers)} ms=$ms ${body_text(r.body.view_of())}"
+}
+
+priv fn bench_time(a: Args) -> (u64, u64) { (num(a, "threads", 1).to_u64(), std.perf.now_ns() + num(a, "ms", 1000).to_u64() * 1_000_000) }
+
+/// Echo calls from many threads for a while; the reply counts those that came back whole.
+priv fn grpc_bench(c: wire.GrpcClient, a: Args) -> str needs { wire.Host } {
+    let (threads, end) = bench_time(a)
+    let hands = Vec.new_linear<std.sys.Thread<u64>>()
+    for _ in 0..threads {
+        let hand = std.sys.Thread.spawn((c.share(), request_body(a), end)) { move x =>
+            let (c, body, end) = move x
+            let r = wire.CallResult.new()
+            let o = wire.CallOptions { timeout_ns: 0, headers: [] }
+            let n: u64 = 0
+            while std.perf.now_ns() < end {
+                wire.GrpcClient.call(c, "/test.Echo/Unary", body, o, mut r)
+                if r.code == 0 && r.body.len() == body.len() { n += 1 }
+            }
+            wire.GrpcClient.close(move c)
+            n
+        }
+        match move hand {
+            .Ok(t) => hands.push_linear(move t),
+            .Err(e) => { let (c, _, _) = move e.arg; wire.GrpcClient.close(move c) },
+        }
+    }
+    let total: u64 = 0
+    Vec.drain_with(move hands) { move t => total += std.sys.Thread.join(move t) }
+    "B $total"
+}
+
+/// Many calls from many threads; the reply counts the results.
+priv fn grpc_many(c: wire.GrpcClient, a: Args) -> str needs { wire.Host } {
+    let threads = num(a, "threads", 1).to_u64()
+    let each = num(a, "n", 1).to_u64()
+    let hands = Vec.new_linear<std.sys.Thread<Vec<str>>>()
+    for _ in 0..threads {
+        let hand = std.sys.Thread.spawn((c.share(), a.clone(), each)) { move x =>
+            let (c, a, each) = move x
+            let seen: Vec<str> = Vec.new()
+            let r = wire.CallResult.new()
+            let body = request_body(a)
+            let want = if arg(a, "do").is_empty() { body.len() } else { 0 }
+            for _ in 0..each {
+                let _ = grpc_one(c, a, body, mut r)
+                let same = arg(a, "do").is_empty() && r.code == 0 && std.bytes.eq(r.body.view_of(), body)
+                seen.push(if r.code != 0 { "${r.code} ${r.message}" } else if same || want == 0 { "0 " } else { "0 wrong body" })
+            }
+            wire.GrpcClient.close(move c)
+            seen
+        }
+        match move hand {
+            .Ok(t) => hands.push_linear(move t),
+            .Err(e) => { let (c, _, _) = move e.arg; wire.GrpcClient.close(move c) },
+        }
+    }
+    let all: Vec<str> = Vec.new()
+    Vec.drain_with(move hands) { move t => for s in std.sys.Thread.join(move t) { all.push(s.clone()) } }
+    count_text(all)
+}
+
+priv fn count_text(all: Vec<str>) -> str {
+    let v = all.clone()
+    v.sort()
+    let out = "M"
+    let i: u64 = 0
+    while i < v.len() {
+        let n: u64 = 0
+        while i + n < v.len() && v[i + n] == v[i] { n += 1 }
+        out.push(" $n=${std.enc.hex_str(std.bytes.of_str(v[i]))}")
+        i += n
+    }
+    out
+}
+
+priv fn run_grpc_client(a: Args) -> u8 needs { wire.Host, std.sys.Stdio } {
+    let cfg = grpc_client_config(a)
+    if cfg.validate() is .Some(why) { say("INVALID ${std.enc.hex_str(std.bytes.of_str(why))}"); return 0 }
+    let opened: Result<wire.GrpcClient, wire.Error> = try { .Ok(wire.GrpcClient.open(cfg)?) } catch { wire.Error { kind, text } => .Err(wire.Error { kind, text }) }
+    match move opened {
+        .Err(e) => { say("ERROR ${std.enc.hex_str(std.bytes.of_str(e.text))}"); 0 },
+        .Ok(c) => { say("READY"); grpc_commands(move c); 0 },
+    }
+}
+
+priv fn grpc_commands(move c: wire.GrpcClient) needs { wire.Host, std.sys.Stdio } {
+    let pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    let r = wire.CallResult.new()
+    let running = Vec.new_linear<std.sys.Thread<str>>()
+    loop {
+        let .Some(line) = read_line(mut pending) else { break }
+        let (verb, a) = command(line)
+        match verb {
+            "call" => { let body = request_body(a); say(grpc_one(c, a, body, mut r)) },
+            "go" => {
+                let hand = std.sys.Thread.spawn((c.share(), a)) { move x =>
+                    let (c, a) = move x
+                    let r = wire.CallResult.new()
+                    let body = request_body(a)
+                    let s = grpc_one(c, a, body, mut r)
+                    wire.GrpcClient.close(move c)
+                    s
+                }
+                match move hand {
+                    .Ok(t) => running.push_linear(move t),
+                    .Err(e) => { let (c, _) = move e.arg; wire.GrpcClient.close(move c) },
+                }
+            },
+            "join" => {
+                let done = std.mem.replace(mut running, Vec.new_linear<std.sys.Thread<str>>())
+                Vec.drain_with(move done) { move t => say(std.sys.Thread.join(move t)) }
+                say("JOINED")
+            },
+            "many" => say(grpc_many(c, a)),
+            "bench" => say(grpc_bench(c, a)),
+            "shutdown" => { wire.GrpcClient.shutdown(c); say("SHUTDOWN") },
+            "close" => break,
+            _ => say("UNKNOWN $verb"),
+        }
+    }
+    Vec.drain_with(move running) { move t => let _ = std.sys.Thread.join(move t); () }
+    wire.GrpcClient.close(move c)
+    say("CLOSED")
+}

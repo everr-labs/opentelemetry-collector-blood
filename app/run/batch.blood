@@ -1,0 +1,169 @@
+/// The `batch` processor.
+namespace otelcol.run
+
+/// Telemetry gathered for one combination of metadata values.
+priv struct Shard { key: str, data: Vec<u8>, items: u64, due: u64, meta: Vec<(str, Vec<str>)> }
+
+pub struct Batcher {
+    pub own: str
+    pub line: u64
+    /// The stop after this one.
+    pub next: u64
+    pub sig: otlp.Signal
+    pub timeout: u64
+    pub size: u64
+    pub max: u64
+    pub keys: Vec<str>
+    pub key_limit: u64
+    /// Whether what follows never waits, so the caller can send full batches itself.
+    pub inline: bool
+    pub room: u64
+    /// Full batches for the batcher's thread. Closing it ends the thread.
+    pub lane: std.sync.Channel<Parcel>
+    pub shards: std.sync.Mutex<Vec<Shard>>
+    pub m_size: u64
+    pub m_bytes: u64
+    pub m_full: u64
+    pub m_timeout: u64
+    pub m_keys: u64
+}
+
+pub fn Batcher.close(move b: Batcher) {
+    let Batcher { lane, shards, .. } = move b
+    std.sync.Channel.release(move lane)
+    let _ = std.sync.Mutex.into_inner(move shards)
+}
+
+fn Batcher.new_shard(b: Batcher, move key: str, move meta: Vec<(str, Vec<str>)>) -> Shard {
+    Shard { key, data: [], items: 0, due: std.perf.now_ns() + b.timeout, meta }
+}
+
+/// Metadata values as a map key; lengths keep the boundaries apart.
+fn partition_key(keys: [str], meta: [(str, Vec<str>)]) -> (str, Vec<(str, Vec<str>)>) {
+    let key = ""
+    let kept: Vec<(str, Vec<str>)> = []
+    for k in keys {
+        let values: Vec<str> = []
+        for m in meta { if m.0 == k { values = m.1.clone() } }
+        key.push("${values.len()};")
+        for v in values { key.push("${v.len()}:$v") }
+        kept.push((k.clone(), move values))
+    }
+    (key, kept)
+}
+
+/// Moves what is due out of a shard: all of it, or full pieces when a maximum is set.
+fn Batcher.take(b: Batcher, mut s: Shard, all: bool, mut out: Vec<Parcel>) {
+    let timed = b.timeout > 0 && b.size > 0
+    while s.items > 0 && (all || !timed || s.items >= b.size) {
+        if b.max > 0 && s.items > b.max {
+            let cut = otlp.split_items(b.sig, s.data, b.max)
+            s.data = move cut.rest
+            s.items = cut.rest_items
+            out.push(Parcel { sig: b.sig, data: move cut.head, items: cut.head_items, meta: s.meta.clone() })
+        } else {
+            let room = s.data.len()
+            let data = std.mem.replace(mut s.data, Vec.with_capacity(room + room / 8))
+            out.push(Parcel { sig: b.sig, data: move data, items: s.items, meta: s.meta.clone() })
+            s.items = 0
+        }
+        // A timeout sends one piece and starts over.
+        if all { break }
+    }
+    s.due = std.perf.now_ns() + b.timeout
+}
+
+/// Adds a parcel to its shard and gives back the batches that are full now. False when it needs a
+/// shard more than allowed.
+fn Batcher.absorb(b: Batcher, mut shards: Vec<Shard>, key: str, meta: Vec<(str, Vec<str>)>, move p: Parcel) -> (bool, Vec<Parcel>) {
+    let full: Vec<Parcel> = []
+    let k: u64 = 0
+    while k < shards.len() && shards[k].key != key { k += 1 }
+    if k == shards.len() {
+        if b.keys.len() > 0 && b.key_limit > 0 && shards.len() >= b.key_limit { return (false, full) }
+        shards.push(b.new_shard(key.clone(), meta.clone()))
+    }
+    if p.items > 0 {
+        if shards[k].items == 0 && shards[k].data.cap() < p.data.len() {
+            shards[k].data = std.mem.replace(mut p.data, [])
+        } else {
+            shards[k].data.append_copy(p.data)
+        }
+        shards[k].items += p.items
+    }
+    if b.timeout == 0 || b.size == 0 || shards[k].items >= b.size { b.take(mut shards[k], false, mut full) }
+    (true, full)
+}
+
+fn Batcher.put(b: Batcher, key: str, meta: Vec<(str, Vec<str>)>, move p: Parcel) -> (bool, Vec<Parcel>) {
+    std.sync.Mutex.with(b.shards) { mut shards => b.absorb(mut shards, key, meta, move p) }
+}
+
+fn World.batch_take(w: World, i: u64, move p: Parcel) -> Option<Fault> needs { Sys } {
+    let b: view Batcher = w.batchers[i]
+    let (key, meta) = partition_key(b.keys, p.meta)
+    let (taken, full) = b.put(key, meta, move p)
+    if !taken {
+        return .Some(Fault { text: "Permanent error: too many batcher metadata-value combinations", permanent: true })
+    }
+    for one in move full {
+        if b.inline {
+            w.batch_send(b, move one, b.m_full)
+        } else {
+            match b.lane.send(move one) { .Ok(_) => (), .Err(_) => () }
+        }
+    }
+    .None
+}
+
+fn World.batch_send(w: World, b: Batcher, move p: Parcel, trigger: u64) needs { Sys } {
+    let items = p.items.to_i64()
+    let bytes = p.data.len().to_i64()
+    match w.deliver(b.line, b.next, move p) {
+        .Some(f) => {
+            let more = w.log.fields()
+            more.str("error", f.text)
+            w.log.put(WARN, "batchprocessor@v0.167.0/batch_processor.go:273", "Sender failed", b.own, more.done())
+        },
+        .None => {
+            w.measure(trigger, 1)
+            w.measure(b.m_size, items)
+            w.measure(b.m_bytes, bytes)
+        },
+    }
+}
+
+/// The batcher's thread: sends what is due by time, and full batches the callers left to it.
+pub fn World.batch_loop(w: World, i: u64) needs { Sys } {
+    let b: view Batcher = w.batchers[i]
+    let timed = b.timeout > 0 && b.size > 0
+    loop {
+        let now = std.perf.now_ns()
+        let due = b.shards.with { mut shards =>
+            let first = now + if timed { b.timeout } else { 3_600_000_000_000 }
+            if timed { for s in shards { if s.due < first { first = s.due } } }
+            first
+        }
+        let got = b.lane.recv_timeout(if due > now { due - now } else { 1 })
+        if got is .Err(.Closed) { break }
+        if got is .Err(_) {
+            w.batch_flush(b, false)
+            continue
+        }
+        let next: Option<Parcel> = got.ok()
+        if move next is .Some(p) { w.batch_send(b, move p, b.m_full) }
+    }
+    w.batch_flush(b, true)
+}
+
+fn World.batch_flush(w: World, b: Batcher, last: bool) needs { Sys } {
+    let due = b.shards.with { mut shards =>
+        let now = std.perf.now_ns()
+        let out: Vec<Parcel> = []
+        for k in 0..shards.len() {
+            if last || shards[k].due <= now { b.take(mut shards[k], true, mut out) }
+        }
+        out
+    }
+    for one in move due { w.batch_send(b, move one, b.m_timeout) }
+}

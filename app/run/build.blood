@@ -1,0 +1,431 @@
+/// From a checked configuration to the parts of a running collector.
+namespace otelcol.run
+
+fn quoted(s: str) -> str { otelcol.conf.quote(s) }
+
+/// The fields that name a component in the log.
+fn World.own(w: World, id: str, kind: str, pipe: str, signal: str) -> str {
+    let f = w.log.fields()
+    f.str("otelcol.component.id", id)
+    f.str("otelcol.component.kind", kind)
+    if pipe != "" { f.str("otelcol.pipeline.id", pipe) }
+    if signal != "" { f.str("otelcol.signal", signal) }
+    f.done()
+}
+
+/// Notes how stable a component is, as `builders` does.
+fn World.say_stability(w: World, s: otelcol.conf.Schema, class: str, id: str, own: str) needs { Sys } {
+    let .Some(c) = s.component(class, otelcol.conf.id_type(id)) else { return }
+    if c.name != c.canonical {
+        w.log.put(WARN, "builders/builders.go:40", "\"${c.name}\" alias is deprecated; use \"${c.canonical}\" instead", own, "")
+    }
+    if c.stability.len() == 0 { return }
+    match c.stability[0] {
+        "Stable" => w.log.put(DEBUG, "builders/builders.go:26", "Stable component.", own, ""),
+        "Beta" => w.log.put(DEBUG, "builders/builders.go:26", "Beta component. May change in the future.", own, ""),
+        "Alpha" => w.log.put(DEBUG, "builders/builders.go:26", "Alpha component. May change in the future.", own, ""),
+        "Deprecated" => w.log.put(INFO, "builders/builders.go:28", "Deprecated component. Will be removed in future releases.", own, ""),
+        _ => (),
+    }
+}
+
+/// A world with its log and metrics and nothing else in it yet.
+pub fn World.blank(move log: Log, move meters: Meters, facts: [Fact], move schema_url: str) -> World {
+    let gauges = Gauges.register(mut meters)
+    let semantic = Semantic.register(mut meters)
+    let resource: Vec<(str, str)> = [(f.name.clone(), f.label.clone()) for f in facts]
+    let typed: Vec<(str, str)> = [(f.name.clone(), f.json.clone()) for f in facts]
+    World {
+        log, meters, resource, facts: move typed, schema_url, gauges, semantic, memory: 0, lines: [], joints: [], batchers: Vec.new_linear(), limiters: [], helpers: Vec.new_linear(),
+        receivers: [], keys: [], debugs: Vec.new_linear(), grpcs: Vec.new_linear(), https: Vec.new_linear(), proms: [], pages: Pages {}, page_owners: [], bundles: [],
+        own_grpc: Vec.new_linear(), own_http: Vec.new_linear(), metric_pushes: Vec.new_linear(), log_pushes: [], span_pushes: [], tracing: Vec.new_linear(), complaints: std.sync.Mutex.new([]),
+        started: std.perf.now_ns(),
+    }
+}
+
+pub fn World.close(move w: World) needs { Sys } {
+    let World { log, meters, batchers, helpers, debugs, grpcs, https, own_grpc, own_http, metric_pushes, tracing, complaints, .. } = move w
+    Vec.drain_with(move tracing) { move x => Tracing.close(move x) }
+    let _ = std.sync.Mutex.into_inner(move complaints)
+    Vec.drain_with(move own_grpc) { move x => OwnGrpc.close(move x) }
+    Vec.drain_with(move own_http) { move x => OwnHttp.close(move x) }
+    Vec.drain_with(move metric_pushes) { move x => MetricPush.close(move x) }
+    Vec.drain_with(move batchers) { move b => Batcher.close(move b) }
+    Vec.drain_with(move helpers) { move h => Helper.close(move h) }
+    Vec.drain_with(move debugs) { move d => DebugOut.close(move d) }
+    Vec.drain_with(move grpcs) { move g => GrpcOut.close(move g) }
+    Vec.drain_with(move https) { move h => HttpOut.close(move h) }
+    Meters.close(move meters)
+    Log.close(move log)
+}
+
+/// Adds a queue in front of `sink`; `labels` tell its metrics apart and `more` those about sending.
+fn World.add_helper(
+    mut w: World, id: str, move own: str, sig: otlp.Signal, sink: Sink, note: str, timeout: i64, move retry: Option<Backoff>,
+    q: Option<Queueing>, processor: bool, more: [(str, str)],
+) -> u64 {
+    let word = item_word(sig)
+    let kind = signal_name(sig).to_owned()
+    let plain: Vec<(str, str)> = if processor { [("processor", id.clone()), ("data_type", kind.clone())] } else { [("exporter", id.clone())] }
+    let typed: Vec<(str, str)> = plain.clone()
+    if !processor { typed.push(("data_type", kind.clone())) }
+    let sending: Vec<(str, str)> = plain.clone()
+    for m in more { sending.push((m.0.clone(), m.1.clone())) }
+    let base: view str = if processor { "otelcol_processor_queuebatch" } else { "otelcol_exporter" }
+    let batch = if processor { "${base}_batch" } else { "${base}_queue_batch" }
+    let m_flight = w.meters.named("${base}_in_flight_requests", typed.clone())
+    let m_sent = w.meters.named(if processor { "${base}_sent_items" } else { "${base}_sent_$word" }, sending.clone())
+    let m_failed = w.meters.named(if processor { "${base}_send_failed_items" } else { "${base}_send_failed_$word" }, sending.clone())
+    let h = Helper {
+        id: id.clone(), own, sig, note: note.clone(), sink, timeout, retry, queued: false, sizer: .Requests, room: 0, block: false,
+        wait: false, consumers: 1, batching: .None, exact: false, waits: false, used: std.sync.Atomic.new(0i64), jobs: std.sync.Channel.unbounded(),
+        loads: std.sync.Channel.new(1), freed: std.sync.Channel.new(1), partitions: std.sync.Atomic.new(0i64), stop: std.sync.WaitFlag.new(),
+        m_flight, m_sent, m_failed, m_lost: NO_METER, m_enqueue: NO_METER, m_enqueue_bytes: NO_METER, m_batch: NO_METER,
+        m_batch_bytes: NO_METER, m_size: NO_METER, m_room: NO_METER, m_parts: NO_METER, m_parts_room: NO_METER,
+    }
+    if q is .Some(x) {
+        h.queued = true
+        h.sizer = x.sizer
+        h.room = x.room
+        h.block = x.block
+        h.wait = x.wait
+        h.waits = x.wait || x.block
+        h.consumers = x.consumers
+        h.exact = x.sizer == .Bytes || (if x.batching is .Some(b) { b.bytes } else { false })
+        h.m_lost = w.meters.named(if processor { "${base}_enqueue_failed_items" } else { "${base}_enqueue_failed_$word" }, plain.clone())
+        h.m_enqueue = w.meters.named("${base}_enqueue_size", plain.clone())
+        h.m_enqueue_bytes = w.meters.named("${base}_enqueue_size_bytes", plain.clone())
+        let sized = typed.clone()
+        if processor {
+            sized.push(("sizer", match x.sizer { .Requests => "requests", .Items => "items", .Bytes => "bytes" }))
+        }
+        h.m_size = w.meters.named("${base}_queue_size", sized.clone())
+        h.m_room = w.meters.named("${base}_queue_capacity", sized.clone())
+        if x.batching is .Some(b) {
+            h.m_batch = w.meters.named("${batch}_send_size", sending.clone())
+            h.m_batch_bytes = w.meters.named("${batch}_send_size_bytes", sending.clone())
+            if b.keys.len() > 0 {
+                h.m_parts = w.meters.named("${base}${if processor { "" } else { "_queue_batch" }}_partition_cache_size", typed.clone())
+                h.m_parts_room = w.meters.named("${base}${if processor { "" } else { "_queue_batch" }}_partition_cache_capacity", typed.clone())
+                for k in b.keys { if !w.keys.contains(k) { w.keys.push(k.clone()) } }
+            }
+            h.batching = .Some(Batching {
+                flush: b.flush, min: b.min, max: b.max, bytes: b.bytes, keys: b.keys.clone(), cache: b.cache, idle: b.idle,
+            })
+        }
+    } else {
+        h.waits = match sink { .Nop | .Debug(_) => false, _ => true }
+    }
+    w.helpers.push(move h)
+    w.helpers.len() - 1
+}
+
+/// Finds the memory limiter `name`, or makes it.
+fn World.limiter(mut w: World, s: otelcol.conf.Schema, c: otelcol.conf.Cfg, name: str, own: str) -> u64 needs { Sys } {
+    for i in 0..w.limiters.len() { if w.limiters[i].name == name { return i } }
+    let limit = s.uint(c, "MemoryLimitMiB") * MIB
+    let spike = s.uint(c, "MemorySpikeLimitMiB") * MIB
+    if limit == 0 {
+        let total = w.memory
+        let part = s.uint(c, "MemoryLimitPercentage")
+        let spike_part = s.uint(c, "MemorySpikePercentage")
+        let f = w.log.fields()
+        f.uint("total_memory_mib", total / MIB)
+        f.uint("limit_percentage", part)
+        f.uint("spike_limit_percentage", spike_part)
+        w.log.put(INFO, "$LIMITER_GO:187", "Using percentage memory limiter", own, f.done())
+        limit = part * total / 100
+        spike = spike_part * total / 100
+    }
+    if spike == 0 { spike = limit / 5 }
+    let every = s.int(c, "CheckInterval")
+    let f = w.log.fields()
+    f.uint("limit_mib", limit / MIB)
+    f.uint("spike_limit_mib", spike / MIB)
+    f.seconds("check_interval", every)
+    w.log.put(INFO, "$LIMITER_GO:110", "Memory limiter configured", own, f.done())
+    w.limiters.push(Limiter {
+        name: name.clone(), own: own.clone(), every, limit, spike, collect: s.has(c, "GarbageCollector"),
+        soft_gap: s.int(c, "MinGCIntervalWhenSoftLimited"), hard_gap: s.int(c, "MinGCIntervalWhenHardLimited"),
+        soft_gap_max: s.int(c, "MaxGCIntervalWhenSoftLimited"), hard_gap_max: s.int(c, "MaxGCIntervalWhenHardLimited"),
+        refusing: std.sync.Atomic.new(false), stop: std.sync.WaitFlag.new(), accepted: [], refused: [], incoming: [], outgoing: [], spent: [],
+    })
+    w.limiters.len() - 1
+}
+
+/// The metrics of the memory limiter as a processor.
+fn World.meter_limiter(mut w: World, i: u64, id: str) {
+    if w.limiters[i].accepted.len() > 0 { return }
+    for sig in SIGNALS {
+        let word = item_word(sig)
+        let own: Vec<(str, str)> = [("processor", id.clone())]
+        let typed: Vec<(str, str)> = [("processor", id.clone()), ("otel_signal", signal_name(sig).to_owned())]
+        let counted = sig != otlp.Signal.Profiles
+        let accepted = if counted { w.meters.named("otelcol_processor_memory_limiter_accepted_$word", own.clone()) } else { NO_METER }
+        let refused = if counted { w.meters.named("otelcol_processor_memory_limiter_refused_$word", own.clone()) } else { NO_METER }
+        let incoming = w.meters.named("otelcol_processor_incoming_items", typed.clone())
+        let outgoing = w.meters.named("otelcol_processor_outgoing_items", typed.clone())
+        let spent = w.meters.named("otelcol_processor_internal_duration", typed.clone())
+        w.limiters[i].accepted.push(accepted)
+        w.limiters[i].refused.push(refused)
+        w.limiters[i].incoming.push(incoming)
+        w.limiters[i].outgoing.push(outgoing)
+        w.limiters[i].spent.push(spent)
+    }
+}
+
+fn refusal(what: str, why: str) -> Failure { Failure { text: "failed to build pipelines: $what$why" } }
+
+/// Fails when a view asks the impossible of a metric that a component of the plan has.
+fn Meters.check_plan(m: Meters, p: otelcol.graph.Plan) fails { Failure } {
+    let why = m.clashes("service")
+    if why != "" { fail refusal("", why) }
+    let why = m.clashes("exporter/exporterhelper")
+    if why != "" { for e in p.exporters { if otelcol.conf.id_type(e.id) != "nop" { fail refusal("failed to create ${otelcol.conf.quote(e.id)} exporter for data type ${otelcol.conf.quote(e.signal)}: ", why) } } }
+    for x in p.pipes {
+        for id in x.processors {
+            let start = "failed to create ${otelcol.conf.quote(id)} processor, in pipeline ${otelcol.conf.quote(x.id)}: "
+            match otelcol.conf.id_type(id) {
+                "batch" => {
+                    let why = m.clashes("processor/batchprocessor")
+                    if why != "" { fail refusal("${start}error creating batch processor telemetry: ", why) }
+                },
+                "queue_batch" => {
+                    let why = m.clashes("processor/queuebatchprocessor")
+                    if why != "" { fail refusal(start, why) }
+                },
+                _ => for name in ["memorylimiterprocessor", "processorhelper"] {
+                    let why = m.clashes("processor/$name")
+                    if why != "" { fail refusal(start, why) }
+                },
+            }
+        }
+    }
+    let why = m.clashes("receiver/receiverhelper")
+    if why != "" { for r in p.receivers { if otelcol.conf.id_type(r.id) != "nop" { fail refusal("failed to create ${otelcol.conf.quote(r.id)} receiver for data type ${otelcol.conf.quote(r.signal)}: ", why) } } }
+}
+
+fn World.add_batcher(mut w: World, s: otelcol.conf.Schema, c: otelcol.conf.Cfg, id: str, move own: str, line: u64, next: u64, sig: otlp.Signal) -> u64 {
+    let tags: Vec<(str, str)> = [("processor", id.clone())]
+    let m_size = w.meters.named("otelcol_processor_batch_batch_send_size", tags.clone())
+    let m_bytes = w.meters.named("otelcol_processor_batch_batch_send_size_bytes", tags.clone())
+    let m_full = w.meters.named("otelcol_processor_batch_batch_size_trigger_send", tags.clone())
+    let m_timeout = w.meters.named("otelcol_processor_batch_timeout_trigger_send", tags.clone())
+    let m_keys = w.meters.named("otelcol_processor_batch_metadata_cardinality", tags.clone())
+    let keys = [std.text.lower(k.text) for k in s.at(c, "MetadataKeys").kids]
+    keys.sort()
+    for k in keys { if !w.keys.contains(k) { w.keys.push(k.clone()) } }
+    let every = s.int(c, "Timeout")
+    w.batchers.push(Batcher {
+        own, line, next, sig, timeout: if every > 0 { every.to_u64() } else { 0 }, size: s.uint(c, "SendBatchSize"),
+        max: s.uint(c, "SendBatchMaxSize"), keys, key_limit: s.uint(c, "MetadataCardinalityLimit"), inline: false, room: 4,
+        lane: std.sync.Channel.new(4), shards: std.sync.Mutex.new([]), m_size, m_bytes, m_full, m_timeout, m_keys,
+    })
+    w.batchers.len() - 1
+}
+
+/// Whether nothing from stop `at` on ever makes its caller wait.
+fn World.calm(w: World, line: u64, at: u64) -> bool {
+    let l: view Line = w.lines[line]
+    if at < l.stops.len() {
+        return match l.stops[at] {
+            .Batch(_) | .Limit(_) => w.calm(line, at + 1),
+            .Queue(i) => !w.helpers[i].waits,
+            _ => true,
+        }
+    }
+    for o in l.outs {
+        let ok = match o {
+            .Queue(i) => !w.helpers[i].waits,
+            .Joint(j) => w.calm_joint(j),
+            _ => true,
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+fn World.calm_joint(w: World, j: u64) -> bool {
+    let to: view Vec<u64> = w.joints[j]
+    for l in to { if !w.calm(l, 0) { return false } }
+    true
+}
+
+/// Puts the pipelines together. Exporters get their helpers here and their connections later.
+fn World.lay_out(mut w: World, s: otelcol.conf.Schema, c: otelcol.conf.Config, plan: otelcol.graph.Plan) needs { Sys } {
+    let outs: Vec<Stop> = []
+    let debugs: u64 = 0
+    let grpcs: u64 = 0
+    let https: u64 = 0
+    for e in plan.exporters {
+        let own = w.own(e.id, "exporter", "", e.signal)
+        w.say_stability(s, "exporters", e.id, own)
+        let .Some(cfg) = otelcol.conf.Named.find(c.exporters, e.id) else { continue }
+        let sig = signal_of(e.signal)
+        let kind = otelcol.conf.id_type(e.id)
+        if kind == "nop" {
+            outs.push(.Nothing)
+            continue
+        }
+        let q: Option<Queueing> = .None
+        let note = ""
+        let retry: Option<Backoff> = .None
+        if kind != "debug" {
+            retry = backoff_of(s, cfg)
+            if retry.is_none() { note.push(" Try enabling retry_on_failure config option to retry on retryable errors.") }
+        }
+        if s.has(cfg, "QueueConfig") {
+            q = .Some(queueing_of(s, s.at(cfg, "QueueConfig")))
+        } else {
+            note.push(" Try enabling sending_queue to survive temporary failures.")
+        }
+        let more: Vec<(str, str)> = []
+        let timeout: i64 = 0
+        let sink: Sink = match kind {
+            "debug" => {
+                debugs += 1
+                .Debug(debugs - 1)
+            },
+            "otlp" | "otlp_grpc" => {
+                grpcs += 1
+                timeout = s.int(cfg, "TimeoutConfig.Timeout")
+                let endpoint = s.text(cfg, "ClientConfig.Endpoint")
+                let (host, port) = otelcol.conf.split_host(endpoint) ?? (endpoint.to_owned(), "")
+                more.push(("server.address", move host))
+                if port != "" && digits(port, 0, port.len()) is .Some(_) { more.push(("server.port", move port)) }
+                .Grpc(grpcs - 1)
+            },
+            _ => {
+                https += 1
+                if (try otelcol.conf.parse_url(signal_url(s, cfg, e.signal))) is .Ok(u) {
+                    let (host, port) = otelcol.conf.split_host(u.host) ?? (bare_host(u.host), "")
+                    more.push(("server.address", move host))
+                    if u.path != "" { more.push(("url.path", u.path.clone())) }
+                    if port != "" && digits(port, 0, port.len()) is .Some(_) { more.push(("server.port", move port)) }
+                }
+                .Http(https - 1)
+            },
+        }
+        outs.push(.Queue(w.add_helper(e.id, move own, sig, sink, note, timeout, move retry, q, false, more)))
+    }
+    for j in plan.joints {
+        let own = w.own(j.id, "connector", "", j.from)
+        let f = w.log.fields()
+        f.join(own)
+        f.str("otelcol.signal.output", j.to)
+        w.say_stability(s, "connectors", j.id, f.done())
+        w.joints.push(j.targets.clone())
+    }
+    for i in 0..plan.pipes.len() {
+        let p: view otelcol.graph.Pipe = plan.pipes[i]
+        let sig = signal_of(p.signal)
+        let stops: Vec<Stop> = []
+        for k in 0..p.processors.len() {
+            let id = p.processors[k].clone()
+            let own = w.own(id, "processor", p.id, p.signal)
+            w.say_stability(s, "processors", id, own)
+            let .Some(cfg) = otelcol.conf.Named.find(c.processors, id) else { continue }
+            let next = stops.len() + 1
+            match otelcol.conf.id_type(id) {
+                "batch" => stops.push(.Batch(w.add_batcher(s, cfg, id, move own, i, next, sig))),
+                "memory_limiter" => {
+                    let f = w.log.fields()
+                    f.str("otelcol.component.kind", "processor")
+                    let at = w.limiter(s, cfg, id, f.done())
+                    w.meter_limiter(at, id)
+                    stops.push(.Limit(at))
+                },
+                _ => {
+                    let q = queueing_of(s, cfg)
+                    stops.push(.Queue(w.add_helper(id, move own, sig, .Next(i, next), "", 0, .None, .Some(move q), true, [])))
+                },
+            }
+        }
+        let ends: Vec<Stop> = []
+        for e in p.exporters { ends.push(outs[e]) }
+        for j in p.joints { ends.push(.Joint(j)) }
+        w.lines.push(Line { id: p.id.clone(), sig, stops: move stops, outs: move ends })
+    }
+    for r in plan.receivers {
+        w.say_stability(s, "receivers", r.id, w.own(r.id, "receiver", "", r.signal))
+    }
+    for i in 0..plan.pipes.len() {
+        let p: view otelcol.graph.Pipe = plan.pipes[i]
+        if !p.processors.any({ id => otelcol.conf.id_type(id) == "batch" }) { continue }
+        for e in p.exporters {
+            let .Queue(k) = outs[e] else { continue }
+            if w.helpers[k].batching.is_none() { continue }
+            let f = w.log.fields()
+            f.str("pipeline", p.id)
+            f.str("exporter", w.helpers[k].id)
+            w.log.put(WARN, "graph/graph.go:120", "Pipeline has both a batch processor and an exporter with batching enabled; this will cause double batching", "", f.done())
+        }
+    }
+    for b in 0..w.batchers.len() {
+        let calm = w.calm(w.batchers[b].line, w.batchers[b].next)
+        w.batchers[b].inline = calm
+    }
+}
+
+/// Where an `otlp_http` exporter sends a signal.
+fn signal_url(s: otelcol.conf.Schema, c: otelcol.conf.Cfg, signal: str) -> str {
+    let own = s.text(c, match signal {
+        "traces" => "TracesEndpoint",
+        "metrics" => "MetricsEndpoint",
+        "logs" => "LogsEndpoint",
+        _ => "ProfilesEndpoint",
+    })
+    if own != "" { return own.to_owned() }
+    let base = s.text(c, "ClientConfig.Endpoint")
+    let version: view str = if signal == "profiles" { "v1development" } else { "v1" }
+    "$base${if base.ends_with("/") { "" } else { "/" }}$version/$signal"
+}
+
+/// Connects one exporter.
+fn World.open_exporter(mut w: World, s: otelcol.conf.Schema, c: otelcol.conf.Cfg, id: str, signal: str, extensions: Vec<str>) needs { Sys } fails { Failure } {
+    match otelcol.conf.id_type(id) {
+        "nop" => return,
+        "debug" => {
+            let apart = !s.flag(c, "UseInternalLogger")
+            let outs: Vec<i32> = []
+            if apart { outs = if s.has(c, "OutputPaths") { open_sinks(s.at(c, "OutputPaths"))? } else { [1] } }
+            w.debugs.push(DebugOut {
+                level: s.int(c, "Verbosity"), apart, log: Log.new(INFO, false, move outs, "", .None),
+                sampler: Sampler { tick: 1_000_000_000, initial: s.int(c, "SamplingInitial"), thereafter: s.int(c, "SamplingThereafter") },
+                seen: std.sync.Mutex.new(Map.new()),
+            })
+        },
+        "otlp" | "otlp_grpc" => {
+            let body = s.at(c, "ClientConfig")
+            let client = try { wire.GrpcClient.open(grpc_client_of(s, body))? } catch { wire.Error { text, .. } => fail Failure { text } }
+            if (try helpers_of(s, body, .GrpcClient, extensions)) is .Err(e) {
+                wire.GrpcClient.close(move client)
+                fail e
+            }
+            w.grpcs.push(GrpcOut { client: std.sync.Mutex.new(move client), wait: s.flag(body, "WaitForReady") })
+        },
+        _ => {
+            let body = s.at(c, "ClientConfig")
+            let client = try { wire.HttpClient.open(http_client_of(s, body))? } catch { wire.Error { text, .. } => fail Failure { text } }
+            if (try helpers_of(s, body, .HttpClient, extensions)) is .Err(e) {
+                wire.HttpClient.close(move client)
+                fail e
+            }
+            w.https.push(HttpOut { client: std.sync.Mutex.new(move client), url: signal_url(s, c, signal), json: s.text(c, "Encoding") == "json", packed: !["", "none"].any({ k => k == s.text(c, "ClientConfig.Compression") }), agent: user_agent() })
+        },
+    }
+    if s.has(c, "QueueConfig") {
+        if s.has(c, "QueueConfig.StorageID") { fail Failure { text: storage_problem(s.text(c, "QueueConfig.StorageID"), extensions) } }
+    }
+}
+
+/// No extension here can store anything.
+fn storage_problem(id: str, extensions: Vec<str>) -> str {
+    if extensions.contains(id) { "requested extension is not a storage extension" } else { "no storage client extension found" }
+}
+
+/// The host of a URL without a port: Go's `url.Hostname`.
+fn bare_host(s: str) -> str {
+    if s.starts_with("[") && s.ends_with("]") { return otelcol.conf.cut(s, 1, s.len() - 1) }
+    s.clone()
+}

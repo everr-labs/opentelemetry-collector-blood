@@ -1,0 +1,154 @@
+/// OpenSSL 3 or later. Handles are plain addresses; every one is freed by the code that made it.
+namespace wire
+
+@repr(transparent) @derive(Copy) pub struct SslCtx { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Ssl { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Bio { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct X509 { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct EvpKey { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct SslHandle { priv raw: u64 }
+
+pub shareable extern service Ossl {
+    fn server_method() -> SslHandle = "TLS_server_method";
+    fn client_method() -> SslHandle = "TLS_client_method";
+    fn ctx_new(m: SslHandle) -> Option<SslCtx> = "SSL_CTX_new";
+    fn ctx_free(c: SslCtx) = "SSL_CTX_free";
+    fn ctx_ctrl(c: SslCtx, cmd: i32, larg: i64, parg: u64) -> i64 = "SSL_CTX_ctrl";
+    fn ctx_ctrl_text(c: SslCtx, cmd: i32, larg: i64, @ptr parg: [u8]) -> i64 = "SSL_CTX_ctrl";
+    fn ctx_set_options(c: SslCtx, bits: u64) -> u64 = "SSL_CTX_set_options";
+    fn ctx_set_security_level(c: SslCtx, level: i32) = "SSL_CTX_set_security_level";
+    fn ctx_set_cipher_list(c: SslCtx, @ptr list: [u8]) -> i32 = "SSL_CTX_set_cipher_list";
+    fn ctx_use_certificate(c: SslCtx, x: X509) -> i32 = "SSL_CTX_use_certificate";
+    fn ctx_use_key(c: SslCtx, k: EvpKey) -> i32 = "SSL_CTX_use_PrivateKey";
+    fn ctx_check_key(c: SslCtx) -> i32 = "SSL_CTX_check_private_key";
+    fn ctx_set_ciphersuites(c: SslCtx, @ptr list: [u8]) -> i32 = "SSL_CTX_set_ciphersuites";
+    fn ctx_get_certificate(c: SslCtx) -> Option<X509> = "SSL_CTX_get0_certificate";
+    fn x509_get_pubkey(x: X509) -> Option<EvpKey> = "X509_get_pubkey";
+    fn key_id(k: EvpKey) -> i32 = "EVP_PKEY_get_base_id";
+    fn store_ctx_get_error(c: u64) -> i32 = "X509_STORE_CTX_get_error";
+    fn ctx_set_verify(c: SslCtx, mode: i32, cb: Option<std.ffi.CFn<fn(i32, u64) -> i32>>) = "SSL_CTX_set_verify";
+    fn ctx_store(c: SslCtx) -> SslHandle = "SSL_CTX_get_cert_store";
+    fn ctx_default_roots(c: SslCtx) -> i32 = "SSL_CTX_set_default_verify_paths";
+    fn ctx_add_client_ca(c: SslCtx, x: X509) -> i32 = "SSL_CTX_add_client_CA";
+    fn ctx_set_alpn(c: SslCtx, @ptr protos: [u8], n: u32) -> i32 = "SSL_CTX_set_alpn_protos";
+    fn ctx_set_alpn_select(c: SslCtx, cb: std.ffi.CFn<fn(u64, std.ffi.MutPtr<u64>, std.ffi.MutPtr<u8>, std.ffi.Ptr<u8>, u32, u64) -> i32>, arg: u64) = "SSL_CTX_set_alpn_select_cb";
+    fn store_add(s: SslHandle, x: X509) -> i32 = "X509_STORE_add_cert";
+    fn store_set_flags(s: SslHandle, flags: u64) -> i32 = "X509_STORE_set_flags";
+    fn store_load_file(s: SslHandle, @ptr path: [u8]) -> i32 = "X509_STORE_load_file";
+    fn store_ctx_set_error(c: u64, code: i32) = "X509_STORE_CTX_set_error";
+
+    fn bio_from(@ptr buf: [u8], n: i32) -> Option<Bio> = "BIO_new_mem_buf";
+    fn bio_free(b: Bio) -> i32 = "BIO_free";
+    fn bio_over_ssl() -> SslHandle = "BIO_f_ssl";
+    fn bio_new(kind: SslHandle) -> Option<Bio> = "BIO_new";
+    fn bio_ctrl_ssl(b: Bio, cmd: i32, larg: i64, s: Ssl) -> i64 = "BIO_ctrl";
+    fn ssl_set_bio(s: Ssl, r: Bio, w: Bio) = "SSL_set_bio";
+    fn read_x509(b: Bio, out: u64, cb: u64, arg: u64) -> Option<X509> = "PEM_read_bio_X509";
+    fn read_key(b: Bio, out: u64, cb: u64, arg: u64) -> Option<EvpKey> = "PEM_read_bio_PrivateKey";
+    fn x509_free(x: X509) = "X509_free";
+    fn key_free(k: EvpKey) = "EVP_PKEY_free";
+    fn x509_der(x: X509, mut out: CPtr) -> i32 = "i2d_X509";
+    fn mem_free(p: u64, @ptr file: [u8], line: i32) = "CRYPTO_free";
+
+    fn ssl_new(c: SslCtx) -> Option<Ssl> = "SSL_new";
+    fn ssl_free(s: Ssl) = "SSL_free";
+    fn ssl_set_fd(s: Ssl, fd: i32) -> i32 = "SSL_set_fd";
+    fn ssl_accept_state(s: Ssl) = "SSL_set_accept_state";
+    fn ssl_connect_state(s: Ssl) = "SSL_set_connect_state";
+    fn ssl_handshake(s: Ssl) -> i32 = "SSL_do_handshake";
+    fn ssl_read(s: Ssl, @ptr mut buf: [u8], n: i32) -> i32 = "SSL_read";
+    fn ssl_peek(s: Ssl, @ptr mut buf: [u8], n: i32) -> i32 = "SSL_peek";
+    fn ssl_write(s: Ssl, @ptr buf: [u8], n: i32) -> i32 = "SSL_write";
+    fn ssl_shutdown(s: Ssl) -> i32 = "SSL_shutdown";
+    fn ssl_error(s: Ssl, ret: i32) -> i32 = "SSL_get_error";
+    fn ssl_ctrl_text(s: Ssl, cmd: i32, larg: i64, @ptr parg: [u8]) -> i64 = "SSL_ctrl";
+    fn ssl_param(s: Ssl) -> SslHandle = "SSL_get0_param";
+    fn param_set_host(p: SslHandle, @ptr name: [u8], n: u64) -> i32 = "X509_VERIFY_PARAM_set1_host";
+    fn param_set_ip(p: SslHandle, @ptr ip: [u8]) -> i32 = "X509_VERIFY_PARAM_set1_ip_asc";
+    fn param_set_hostflags(p: SslHandle, flags: u32) = "X509_VERIFY_PARAM_set_hostflags";
+    fn ssl_alpn(s: Ssl, mut data: CPtr, mut n: CLen) = "SSL_get0_alpn_selected";
+    fn ssl_version(s: Ssl) -> i32 = "SSL_version";
+    fn ssl_client_version(s: Ssl) -> i32 = "SSL_client_version";
+    fn store_ctx_cert(c: u64) -> Option<X509> = "X509_STORE_CTX_get0_cert";
+    fn store_ctx_data(c: u64, i: i32) -> Option<Ssl> = "X509_STORE_CTX_get_ex_data";
+    fn store_ctx_ssl() -> i32 = "SSL_get_ex_data_X509_STORE_CTX_idx";
+    fn x509_share(x: X509) -> i32 = "X509_up_ref";
+    fn ssl_keep(s: Ssl, i: i32, x: X509) -> i32 = "SSL_set_ex_data";
+    fn ssl_kept(s: Ssl, i: i32) -> Option<X509> = "SSL_get_ex_data";
+    fn ssl_cipher(s: Ssl) -> Option<SslHandle> = "SSL_get_current_cipher";
+    fn cipher_name(c: SslHandle) -> std.ffi.CStr = "SSL_CIPHER_standard_name";
+    fn ssl_peer_cert(s: Ssl) -> Option<X509> = "SSL_get1_peer_certificate";
+    fn ssl_peer_chain(s: Ssl) -> Option<SslHandle> = "SSL_get_peer_cert_chain";
+    fn stack_value(s: SslHandle, i: i32) -> Option<X509> = "OPENSSL_sk_value";
+    fn ssl_server_name(s: Ssl, kind: i32) -> Option<std.ffi.CStr> = "SSL_get_servername";
+    fn err_get() -> u64 = "ERR_get_error";
+    fn err_clear() = "ERR_clear_error";
+    fn err_text(code: u64, @ptr mut buf: [u8], n: u64) = "ERR_error_string_n";
+    @c_symbol("wire_alpn_select")
+    fn alpn_select_ptr() -> std.ffi.CFn<fn(u64, std.ffi.MutPtr<u64>, std.ffi.MutPtr<u8>, std.ffi.Ptr<u8>, u32, u64) -> i32>;
+    @c_symbol("wire_verify_reject")
+    fn verify_reject_ptr() -> std.ffi.CFn<fn(i32, u64) -> i32>;
+    @c_symbol("wire_verify_client")
+    fn verify_client_ptr() -> std.ffi.CFn<fn(i32, u64) -> i32>;
+}
+
+@repr(C) @derive(Copy) pub struct CPtr { priv p: u64 }
+
+/// Picks the protocol like Go's `negotiateALPN`: by the server's order, and with no protocol at all
+/// when an HTTP/1.1 client meets a server that only offers h2. `arg` is a set of `ALPN_*` bits.
+@c_fn("wire_alpn_select")
+pub fn alpn_select(ssl: u64, out: std.ffi.MutPtr<u64>, out_len: std.ffi.MutPtr<u8>, list: std.ffi.Ptr<u8>, n: u32, arg: u64) -> i32 {
+    provide { std.Unsafe } {
+        let h2_at: u64 = 0
+        let h1_at: u64 = 0
+        let at: u64 = 0
+        let end = n.to_u64()
+        while at < end {
+            let len = list.read_at(at).to_u64()
+            if len == 0 || at + 1 + len > end { return 2 }
+            if len == 2 && list.read_at(at + 1) == 'h' && list.read_at(at + 2) == '2' { h2_at = at + 1 }
+            if len == 8 {
+                let same = true
+                let want = b"http/1.1"
+                for i: u64 in 0..8 { if list.read_at(at + 1 + i) != want[i] { same = false } }
+                if same { h1_at = at + 1 }
+            }
+            at += 1 + len
+        }
+        if arg & ALPN_H2 != 0 && h2_at != 0 {
+            out.write(list.raw() + h2_at)
+            out_len.write(2)
+            return 0
+        }
+        if arg & ALPN_H1 != 0 && h1_at != 0 {
+            out.write(list.raw() + h1_at)
+            out_len.write(8)
+            return 0
+        }
+        if h1_at != 0 { 3 } else { 2 }
+    }
+}
+
+/// Makes every refusal of a server's certificate send the `bad_certificate` alert, as Go does.
+@c_fn("wire_verify_reject")
+pub fn verify_reject(ok: i32, ctx: u64) -> i32 needs { Ossl } {
+    if ok == 0 { Ossl.store_ctx_set_error(ctx, 28) }
+    ok
+}
+
+/// Has the alert for a refused client certificate follow Go: unknown CA, expired, or else bad
+/// certificate. Keeps the certificate with the session for the error text.
+@c_fn("wire_verify_client")
+pub fn verify_client(ok: i32, ctx: u64) -> i32 needs { Ossl } {
+    if ok == 0 {
+        if Ossl.store_ctx_data(ctx, Ossl.store_ctx_ssl()) is .Some(ssl) {
+            if Ossl.store_ctx_cert(ctx) is .Some(x) { if Ossl.x509_share(x) == 1 { let _ = Ossl.ssl_keep(ssl, 0, x) } }
+        }
+        let e = Ossl.store_ctx_get_error(ctx)
+        if e == 9 { Ossl.store_ctx_set_error(ctx, 10) } else if e != 10 && e != 2 && e != 7 && !(e >= 18 && e <= 21) { Ossl.store_ctx_set_error(ctx, 28) }
+    }
+    ok
+}
+
+priv const ALPN_H2: u64 = 1
+priv const ALPN_H1: u64 = 2

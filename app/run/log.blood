@@ -1,0 +1,254 @@
+/// The collector's log, in the layouts of zap's console and JSON encoders.
+namespace otelcol.run
+
+pub const DEBUG: i64 = -1
+pub const INFO: i64 = 0
+pub const WARN: i64 = 1
+pub const ERROR: i64 = 2
+
+/// Named values of a log entry, already in JSON. The console layout puts a space after separators.
+pub struct Fields { priv spaced: bool, priv text: str }
+
+fn Fields.key(mut f: Fields, name: str) {
+    if f.text.len() > 0 { f.text.push(if f.spaced { ", " } else { "," }) }
+    quote_json(mut f.text, name)
+    f.text.push(if f.spaced { ": " } else { ":" })
+}
+
+/// zap's string escapes: no HTML escaping, and only the short forms for `\n`, `\r` and `\t`.
+fn quote_json(mut out: str, s: str) {
+    out.push("\"")
+    for ch in s.chars() {
+        let c: u32 = ch
+        match c {
+            34 => out.push("\\\""),
+            92 => out.push("\\\\"),
+            8 => out.push("\\b"),
+            9 => out.push("\\t"),
+            10 => out.push("\\n"),
+            12 => out.push("\\f"),
+            13 => out.push("\\r"),
+            _ => if c < 32 {
+                out.push("\\u")
+                out.push_hex_u64(c.to_u64(), 4)
+            } else {
+                out.push_scalar(ch)
+            },
+        }
+    }
+    out.push("\"")
+}
+
+pub fn Fields.str(mut f: Fields, name: str, v: str) {
+    f.key(name)
+    quote_json(mut f.text, v)
+}
+
+pub fn Fields.int(mut f: Fields, name: str, v: i64) {
+    f.key(name)
+    f.text.push_i64(v)
+}
+
+pub fn Fields.uint(mut f: Fields, name: str, v: u64) {
+    f.key(name)
+    f.text.push_u64(v)
+}
+
+pub fn Fields.flag(mut f: Fields, name: str, v: bool) {
+    f.key(name)
+    f.text.push(if v { "true" } else { "false" })
+}
+
+/// A duration in seconds, as the production encoder writes it.
+pub fn Fields.seconds(mut f: Fields, name: str, ns: i64) {
+    f.key(name)
+    f.text.push(otelcol.conf.shortest(ns.to_f64() / 1e9, 21))
+}
+
+/// JSON written elsewhere.
+pub fn Fields.raw(mut f: Fields, name: str, v: str) {
+    f.key(name)
+    f.text.push(v)
+}
+
+pub fn Fields.join(mut f: Fields, more: str) {
+    if more == "" { return }
+    if f.text.len() > 0 { f.text.push(if f.spaced { ", " } else { "," }) }
+    f.text.push(more)
+}
+
+pub fn Fields.done(move f: Fields) -> str { f.text }
+
+/// Lets the first `initial` entries of a message through per tick, then every `thereafter`th.
+pub struct Sampler { pub tick: i64, pub initial: i64, pub thereafter: i64 }
+
+priv struct Tally { until: i64, count: i64 }
+
+fn Sampler.admits(s: Sampler, mut seen: Map<str, Tally>, level: i64, msg: str, now: i64) -> bool {
+    let key = "$level$msg"
+    let t = seen.remove(key) ?? Tally { until: 0, count: 0 }
+    if now >= t.until { t = Tally { until: now + s.tick, count: 0 } }
+    t.count += 1
+    let n = t.count
+    seen.insert(move key, move t)
+    n <= s.initial || s.thereafter > 0 && (n - s.initial) % s.thereafter == 0
+}
+
+pub struct Log {
+    pub level: i64
+    pub json: bool
+    pub caller: bool
+    /// Entries of this level and above show the calls that led to them.
+    pub stack_from: i64
+    /// Files the entries go to.
+    pub outs: Vec<i32>
+    /// Fields every entry starts with.
+    pub base: str
+    pub sampler: Option<Sampler>
+    /// Lanes to the log processors.
+    pub taps: Vec<std.sync.Channel<Entry>>
+    priv seen: std.sync.Mutex<Map<str, Tally>>
+}
+
+/// Above every level.
+pub const NO_STACK: i64 = 100
+
+pub fn Log.new(level: i64, json: bool, move outs: Vec<i32>, move base: str, move sampler: Option<Sampler>) -> Log {
+    Log { level, json, caller: true, stack_from: NO_STACK, outs, base, sampler, taps: Vec.new_linear(), seen: std.sync.Mutex.new(Map.new()) }
+}
+
+pub fn Log.close(move l: Log) needs { Host } {
+    for fd in l.outs { if fd > 2 { let _ = Host.close(fd) } }
+    let Log { seen, taps, .. } = move l
+    Vec.drain_with(move taps) { move t => std.sync.Channel.release(move t) }
+    let _ = std.sync.Mutex.into_inner(move seen)
+}
+
+pub fn Log.fields(l: Log) -> Fields { Fields { spaced: !l.json, text: "" } }
+
+const LEVELS: [str; 4] = ["debug", "info", "warn", "error"]
+
+/// Writes one entry. `own` holds the fields of the component that speaks and `more` those of this
+/// entry. `caller` is where Go logs the same message, so that filters on it keep working.
+pub fn Log.put(l: Log, level: i64, caller: str, msg: str, own: str, more: str) needs { Host, std.os.Libc } {
+    l.entry(level, caller, msg, own, more, level >= l.stack_from)
+}
+
+/// The same for the few entries that never show a stack.
+pub fn Log.put_bare(l: Log, level: i64, caller: str, msg: str, own: str, more: str) needs { Host, std.os.Libc } {
+    l.entry(level, caller, msg, own, more, false)
+}
+
+fn Log.entry(l: Log, level: i64, caller: str, msg: str, own: str, more: str, with_stack: bool) needs { Host, std.os.Libc } {
+    if level < l.level { return }
+    let now = wall_ns()
+    if l.sampler is .Some(s) {
+        let pass = l.seen.with { mut seen => s.admits(mut seen, level, msg, now) }
+        if !pass { return }
+    }
+    let stack = if with_stack { stack_text() } else { "" }
+    l.write(level, caller, msg, own, more, now, stack)
+    for i in 0..l.taps.len() {
+        // A lane that is full loses the entry, as the SDK's queue does.
+        let _ = l.taps[i].try_send(Entry { at: now, level, caller: caller.clone(), msg: msg.clone(), own: own.clone(), more: more.clone(), stack: stack.clone() })
+    }
+}
+
+/// Writes an entry to the log's files only.
+fn Log.write(l: Log, level: i64, caller: str, msg: str, own: str, more: str, now: i64, stack: str) needs { Host, std.os.Libc } {
+    let f = l.fields()
+    f.join(l.base)
+    f.join(own)
+    f.join(more)
+    let line = l.render(now, level, caller, msg, f.text, stack)
+    for fd in l.outs { write_fd(fd, line) }
+}
+
+/// Writes text as it is.
+pub fn Log.print(l: Log, text: str) needs { std.os.Libc } {
+    for fd in l.outs { write_fd(fd, text) }
+}
+
+fn Log.render(l: Log, now: i64, level: i64, caller: str, msg: str, fields: str, stack: str) -> str needs { Host } {
+    let name: view str = if level < 3 { LEVELS[(level + 1).to_u64()] } else { "error" }
+    let out = ""
+    if l.json {
+        out.push("{\"level\":\"$name\",\"ts\":\"")
+        out.push(iso8601(now))
+        out.push("\"")
+        if l.caller && caller != "" { out.push(",\"caller\":\"$caller\"") }
+        out.push(",\"msg\":")
+        quote_json(mut out, msg)
+        if fields != "" {
+            out.push(",")
+            out.push(fields)
+        }
+        if stack != "" {
+            out.push(",\"stacktrace\":")
+            quote_json(mut out, stack)
+        }
+        out.push("}\n")
+        return out
+    }
+    out.push(iso8601(now))
+    out.push("\t$name\t")
+    if l.caller && caller != "" { out.push("$caller\t") }
+    out.push(msg)
+    if fields != "" { out.push("\t{$fields}") }
+    if stack != "" { out.push("\n$stack") }
+    out.push("\n")
+    out
+}
+
+/// Compact JSON of a configured value, as `encoding/json` writes it without a prefix.
+pub fn compact(mut out: str, a: otelcol.conf.Any) {
+    match a {
+        .Nil => out.push("null"),
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Int(n) | .Int64(n) | .Duration(n) => out.push_i64(n),
+        .Uint64(n) => out.push_u64(n),
+        .Float(x) => out.push(otelcol.conf.shortest(x, 21)),
+        .Str(s) => otelcol.conf.json_string(mut out, s),
+        .Time(t) => {
+            out.push("\"")
+            out.push(t.rfc3339())
+            out.push("\"")
+        },
+        .List { nil, items } => {
+            if nil {
+                out.push("null")
+                return
+            }
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                compact(mut out, items[i])
+            }
+            out.push("]")
+        },
+        .Map { nil, items } => {
+            if nil {
+                out.push("null")
+                return
+            }
+            out.push("{")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                otelcol.conf.json_string(mut out, items[i].key)
+                out.push(":")
+                compact(mut out, items[i].val)
+            }
+            out.push("}")
+        },
+        .LooseMap { .. } => out.push("null"),
+        .Expanded { value, .. } => compact(mut out, value.view()),
+    }
+}
+
+test "a sampler admits the first entries and then every nth" {
+    let s = Sampler { tick: 10, initial: 2, thereafter: 3 }
+    let seen: Map<str, Tally> = Map.new()
+    let got = [s.admits(mut seen, INFO, "m", 0) for _ in 0..9]
+    assert got == [true, true, false, false, true, false, false, true, false]
+    assert s.admits(mut seen, INFO, "m", 10)
+}

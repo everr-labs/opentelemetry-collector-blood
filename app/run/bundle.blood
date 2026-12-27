@@ -1,0 +1,267 @@
+/// The zPages' support bundle: a zip archive about the running collector.
+namespace otelcol.run
+
+/// What `support_bundle` sets.
+pub struct BundleRules {
+    /// The archive's name, and its one directory.
+    pub name: str
+    pub gates: bool
+    pub profiles: bool
+}
+
+/// The Go collector's gatherers, in its order.
+const GATHERERS: [str; 2] = ["pprof", "feature_gates"]
+const BUNDLE_GO: str = "supportbundle/handler.go"
+
+priv struct Skipped { name: str, reason: str, error: str }
+
+priv struct BundleFile { path: str, gatherer: str, at: i64, data: Vec<u8> }
+
+/// A text as YAML writes it, with the line end.
+fn yaml_text(s: str) -> str { yamlv4.marshal(.Str(s.clone())) }
+
+/// Adds `name: value` lines, indented and without those that are empty.
+fn yaml_lines(mut out: str, indent: str, first: str, pairs: [(str, str)]) {
+    let lead = if first == "" { indent.clone() } else { first.clone() }
+    for p in pairs {
+        if p.1 == "" { continue }
+        out.push("$lead${p.0}: ${p.1}")
+        lead = indent.clone()
+    }
+}
+
+/// Seconds since 1970 as a day and time in UTC, with up to `digits` digits of the second.
+fn utc_time(ns: i64) -> str {
+    let secs = ns / 1_000_000_000
+    let z = secs / 86_400 + 719_468
+    let era = z / 146_097
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 }
+    let out = "$year-"
+    push2(mut out, month)
+    out.push("-")
+    push2(mut out, doy - (153 * mp + 2) / 5 + 1)
+    out.push("T")
+    push2(mut out, secs / 3600 % 24)
+    out.push(":")
+    push2(mut out, secs / 60 % 60)
+    out.push(":")
+    push2(mut out, secs % 60)
+    let part = ns % 1_000_000_000 + 1_000_000_000
+    while part % 10 == 0 { part = part / 10 }
+    if part > 1 {
+        let digits = "$part"
+        out.push(".${otelcol.conf.cut(digits, 1, digits.len())}")
+    }
+    out.push("Z")
+    out
+}
+
+fn hex_bytes(b: [u8]) -> str {
+    let out = ""
+    for x in b { out.push_hex_u64(x.to_u64(), 2) }
+    out
+}
+
+fn gates_file(gates: [GateRow]) -> str {
+    let out = if gates.len() == 0 { "gates: []\n" } else { "gates:\n" }
+    for g in gates {
+        yaml_lines(mut out, "      ", "    - ", [
+            ("id", yaml_text(g.cells[0])), ("enabled", "${g.cells[1]}\n"), ("stage", yaml_text(g.cells[3])),
+            ("from_version", yaml_optional(g.cells[4])), ("to_version", yaml_optional(g.cells[5])), ("description", yaml_optional(g.cells[2])),
+            ("reference_url", yaml_optional(g.cells[6])),
+        ])
+    }
+    out
+}
+
+/// A text, or nothing for one that is empty or a version that is not set.
+fn yaml_optional(s: str) -> str { if s == "" || s == "v<nil>" { "" } else { yaml_text(s) } }
+
+fn yaml_names(mut out: str, title: str, names: [str]) {
+    out.push("    $title:\n")
+    for n in names { out.push("        - ${yaml_text(n)}") }
+}
+
+fn World.manifest(w: World, id: str, start: i64, end: i64, asked: [str], ran: [str], skipped: [Skipped], files: [BundleFile]) -> str needs { Sys } {
+    let out = "format: v1\nbundle_id: $id\ncapture:\n    start: ${utc_time(start)}\n    end: ${utc_time(end)}\n"
+    out.push("collector:\n    command: otelcorecol\n    description: Local OpenTelemetry Collector binary, testing only.\n    version: $VERSION\n")
+    let n = cpus()
+    out.push("runtime:\n    go_version: blood 0.0.25\n    goos: ${if MACOS { "darwin" } else { "linux" }}\n    goarch: ${if std.os.host_cpu() is .Aarch64 { "arm64" } else { "amd64" }}\n    num_cpu: $n\n    gomaxprocs: $n\n")
+    out.push("    hostname: ${yaml_text(uname()[1])}")
+    if w.resource.len() > 0 {
+        out.push("resource:\n")
+        let all: Vec<(str, str)> = [(a.0.clone(), yaml_text(a.1)) for a in w.resource]
+        all.sort_by({ a, b => a.0.cmp(b.0) })
+        yaml_lines(mut out, "    ", "", all)
+    }
+    out.push("gatherers:\n")
+    if asked.len() > 0 { yaml_names(mut out, "requested", asked) }
+    yaml_names(mut out, "ran", ran)
+    if skipped.len() > 0 {
+        out.push("    skipped:\n")
+        for s in skipped { yaml_lines(mut out, "          ", "        - ", [("name", yaml_text(s.name)), ("reason", "${s.reason}\n"), ("error", yaml_optional(s.error))]) }
+    }
+    out.push("files:\n")
+    for f in files {
+        let sum = std.crypto.sha256(f.data)
+        yaml_lines(mut out, "      ", "    - ", [
+            ("path", yaml_text(f.path)), ("gatherer", yaml_text(f.gatherer)), ("collected_at", "${utc_time(f.at)}\n"),
+            ("size_bytes", "${f.data.len()}\n"), ("sha256", "${hex_bytes(sum)}\n"),
+        ])
+    }
+    out
+}
+
+fn put_le(mut out: Vec<u8>, v: u64, width: u64) { for i in 0..width { out.push((v >> (8 * i) & 255).to_u8()) } }
+
+fn number_at(s: str, at: u64, width: u64) -> u64 { (digits(s, at, at + width) ?? 0).to_u64() }
+
+/// The archive with every file below `root`.
+fn zip_of(root: str, files: [BundleFile]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let index: Vec<u8> = []
+    for f in files {
+        let name = "$root/${f.path}"
+        let packed = std.compress.deflate.deflate(f.data)
+        let at = out.len()
+        let t = utc_time(f.at)
+        let clock = number_at(t, 11, 2) << 11 | number_at(t, 14, 2) << 5 | number_at(t, 17, 2) / 2
+        let day = (number_at(t, 0, 4) - 1980) << 9 | number_at(t, 5, 2) << 5 | number_at(t, 8, 2)
+        let head: Vec<u8> = []
+        put_le(mut head, 20, 2)
+        put_le(mut head, 0, 2)
+        put_le(mut head, 8, 2)
+        put_le(mut head, clock, 2)
+        put_le(mut head, day, 2)
+        put_le(mut head, std.hash.crc32(f.data).to_u64(), 4)
+        put_le(mut head, packed.len(), 4)
+        put_le(mut head, f.data.len(), 4)
+        put_le(mut head, name.len(), 2)
+        put_le(mut head, 9, 2)
+        // The time in seconds since 1970, as an extra field.
+        let extra: Vec<u8> = []
+        put_le(mut extra, 0x5455, 2)
+        put_le(mut extra, 5, 2)
+        put_le(mut extra, 1, 1)
+        put_le(mut extra, (f.at / 1_000_000_000).to_u64(), 4)
+        put_le(mut out, 0x0403_4b50, 4)
+        out.push_bytes(head)
+        out.push_bytes(name)
+        out.push_bytes(extra)
+        out.push_bytes(packed)
+        put_le(mut index, 0x0201_4b50, 4)
+        put_le(mut index, 20, 2)
+        index.push_bytes(head)
+        put_le(mut index, 0, 8)
+        put_le(mut index, 0, 2)
+        put_le(mut index, at, 4)
+        index.push_bytes(name)
+        index.push_bytes(extra)
+    }
+    let from = out.len()
+    out.push_bytes(index)
+    put_le(mut out, 0x0605_4b50, 4)
+    put_le(mut out, 0, 4)
+    put_le(mut out, files.len(), 2)
+    put_le(mut out, files.len(), 2)
+    put_le(mut out, index.len(), 4)
+    put_le(mut out, from, 4)
+    put_le(mut out, 0, 2)
+    out
+}
+
+/// The gatherers a query asks for, each once and in its order.
+fn asked_gatherers(query: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in std.text.split(query, "&") {
+        let eq = pair.find("=") ?? pair.len()
+        if unescape_query(otelcol.conf.cut(pair, 0, eq)) != "gatherers" || eq == pair.len() { continue }
+        let value = unescape_query(otelcol.conf.cut(pair, eq + 1, pair.len()))
+        for n in std.text.split(value, ",") {
+            let name = std.text.trim(n)
+            if name != "" && !out.contains(name) { out.push(move name) }
+        }
+    }
+    out
+}
+
+fn skipped_json(all: [Skipped]) -> str {
+    if all.len() == 0 { return "null" }
+    let parts: Vec<str> = []
+    for s in all {
+        parts.push("{\"name\":${quoted_json(s.name)},\"reason\":\"${s.reason}\"${if s.error == "" { "" } else { ",\"error\":${quoted_json(s.error)}" }}}")
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+/// Answers for `/debug/v1/supportbundle`.
+fn World.serve_bundle(w: World, own: str, rules: BundleRules, req: wire.Request, mut reply: wire.Reply) needs { Sys } {
+    if req.method != "GET" {
+        reply.headers.set("Allow", "GET")
+        reply.http_error(405, "method not allowed")
+        return
+    }
+    let asked = asked_gatherers(req.query.to_owned())
+    let start = wall_ns()
+    let skipped: Vec<Skipped> = []
+    let ran: Vec<str> = []
+    let files: Vec<BundleFile> = []
+    let chosen: u64 = 0
+    let names: Vec<str> = if asked.len() > 0 { asked.clone() } else { [n.clone() for n in GATHERERS] }
+    for n in names {
+        let known = GATHERERS.any({ g => g == n })
+        if !known || !(if n == "pprof" { rules.profiles } else { rules.gates }) {
+            skipped.push(Skipped { name: n.clone(), reason: if known { "disabled_in_config" } else { "unknown" }, error: "" })
+            continue
+        }
+        chosen += 1
+        if n == "pprof" {
+            let at = wall_ns()
+            files.push(BundleFile { path: "pprof/heap.pprof", gatherer: n.clone(), at, data: heap_profile(at) })
+            // Linux lets no thread look at the registers of another.
+            if MACOS { files.push(BundleFile { path: "pprof/goroutine.pprof", gatherer: n.clone(), at, data: thread_profile(at) }) }
+            ran.push(n.clone())
+            continue
+        }
+        files.push(BundleFile { path: "feature_gates.yaml", gatherer: n.clone(), at: wall_ns(), data: std.bytes.of_str(gates_file(w.pages.gates)) })
+        ran.push(n.clone())
+    }
+    let end = wall_ns()
+    let more = w.log.fields()
+    if ran.len() == 0 {
+        let error: str = if chosen == 0 { "no requested gatherer is enabled" } else { "no gatherer produced content" }
+        more.str("error", error)
+        more.raw("skipped", skipped_json(skipped))
+        w.log.put(WARN, "$BUNDLE_GO:75", "Support bundle not generated", own, more.done())
+        for s in skipped { error.push("\n${s.name}: ${s.reason}${if s.error == "" { "" } else { ": ${s.error}" }}") }
+        reply.http_error(if chosen == 0 { 400 } else { 500 }, error)
+        return
+    }
+    let id = new_uuid()
+    let all: Vec<BundleFile> = [BundleFile { path: "manifest.yaml", gatherer: "", at: end, data: std.bytes.of_str(w.manifest(id, start, end, asked, ran, skipped, files)) }]
+    for f in move files { all.push(move f) }
+    let stamp = std.text.replace(std.text.replace(otelcol.conf.cut(utc_time(start), 0, 19), "-", ""), ":", "")
+    reply.headers.set("Content-Type", "application/zip")
+    reply.headers.set("Content-Disposition", "attachment; filename=${rules.name}-${stamp}Z.zip")
+    reply.headers.set("Cache-Control", "no-store")
+    reply.body.push_bytes(zip_of(rules.name, all))
+    more.str("bundle_id", id)
+    more.raw("ran", "[${std.text.join([quoted_json(r) for r in ran], ",")}]")
+    more.raw("skipped", skipped_json(skipped))
+    more.str("remote_addr", req.peer.addr)
+    w.log.put(INFO, "$BUNDLE_GO:100", "Support bundle generated", own, more.done())
+}
+
+test "UTC times look as Go prints them" {
+    assert utc_time(1_798_366_267_914_807_000) == "2026-12-27T10:11:07.914807Z"
+    assert utc_time(951_782_400_000_000_000) == "2000-02-29T00:00:00Z"
+}
+
+test "a query names gatherers once" {
+    assert asked_gatherers("gatherers=nope,%20x&a=b&gatherers=nope,y") == ["nope", "x", "y"]
+}

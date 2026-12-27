@@ -1,0 +1,52 @@
+namespace wire
+
+test "hpack round trip with indexing, huffman and eviction" {
+    let e = hpack_encoder()
+    let t = dyn_new(4096)
+    for round: u64 in 0..300 {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        hpack_begin(mut e, mut out)
+        let big = std.text.repeat("x", round * 7 % 600)
+        hpack_put(mut e, mut out, ":method", "POST", true)
+        hpack_put(mut e, mut out, "user-agent", "grpc-go/1.85.0", true)
+        hpack_put(mut e, mut out, "x-round", "value $round \u{e9}", true)
+        hpack_put(mut e, mut out, "grpc-timeout", "${round}m", false)
+        hpack_put(mut e, mut out, "x-big", big, true)
+        let f = fields_new()
+        assert hpack_decode(mut t, 4096, out.view_of(), 1_000_000, mut f) == .Some(out.len())
+        assert f.items.len() == 5
+        assert std.bytes.eq(field_name(f, 1), "user-agent")
+        assert std.bytes.eq(field_value(f, 1), "grpc-go/1.85.0")
+        assert std.bytes.eq(field_value(f, 2), "value $round \u{e9}")
+        assert std.bytes.eq(field_value(f, 3), "${round}m")
+        assert std.bytes.eq(field_value(f, 4), big)
+        assert t.size == e.table.size && t.size <= 4096
+        if round == 150 { hpack_limit(mut e, 100) }
+    }
+}
+
+test "hpack decodes RFC 7541 C.4 and rejects garbage" {
+    let t = dyn_new(4096)
+    let f = fields_new()
+    let block = std.enc.hex_decode_vec("828684418cf1e3c2e5f23a6ba0ab90f4ff")?
+    assert hpack_decode(mut t, 4096, block, 10_000, mut f) == .Some(block.len())
+    assert std.bytes.eq(field_value(f, 3), "www.example.com")
+    fields_clear(mut f)
+    let next = std.enc.hex_decode_vec("828684be5886a8eb10649cbf")?
+    assert hpack_decode(mut t, 4096, next, 10_000, mut f) == .Some(next.len())
+    assert std.bytes.eq(field_value(f, 4), "no-cache")
+    fields_clear(mut f)
+    assert hpack_decode(mut t, 4096, [0x80], 10_000, mut f) == .None
+    assert hpack_decode(mut t, 4096, [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], 10_000, mut f) == .None
+    assert hpack_decode(mut t, 4096, [0x40, 0x85, 1], 10_000, mut f) == .Some(0)
+    let seed: u64 = 12345
+    for _ in 0..20_000u64 {
+        let b: Vec<u8> = Vec.new()
+        for _ in 0..12u64 {
+            seed = std.hash.mix64(seed)
+            b.push((seed & 0xff).to_u8())
+        }
+        fields_clear(mut f)
+        let _ = hpack_decode(mut t, 4096, b, 200, mut f)
+    }
+}

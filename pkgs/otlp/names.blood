@@ -1,0 +1,90 @@
+/// An append-only table of byte strings that finds the first index of an equal entry.
+namespace otlp
+
+priv struct Names {
+    text: std.bytes.Bytes
+    /// The end of each entry in `text`; an entry starts where the one before it ends.
+    ends: Vec<u64>
+    hashes: Vec<u64>
+    /// Open addressing over entry index + 1; the length is a power of two.
+    slots: Vec<u32>
+    used: u64
+    seed: u64
+}
+
+/// An insertion that probes further than this picks a new hash seed, so that strings chosen to collide
+/// cannot make a request take quadratic time.
+priv const PROBE_LIMIT: u64 = 256
+
+pub fn Names.new() -> Names {
+    Names { text: std.bytes.Bytes.new(), ends: [], hashes: [], slots: Vec.filled(16, 0u32), used: 0, seed: 0 }
+}
+
+pub fn Names.len(n: Names) -> u64 { n.ends.len() }
+
+pub fn Names.at(n: Names, i: u64) -> [u8] from { n } {
+    let from = if i == 0 { 0 } else { n.ends[i - 1] }
+    n.text.view_range(from, n.ends[i])
+}
+
+/// The slot that holds the first entry equal to `s`, or the empty slot where it would go.
+priv fn Names.slot(n: Names, s: [u8], hash: u64) -> u64 {
+    let mask = n.slots.len() - 1
+    let at = hash & mask
+    loop {
+        let e = n.slots[at].to_u64()
+        if e == 0 { return at }
+        if n.hashes[e - 1] == hash && std.bytes.eq(Names.at(n, e - 1), s) { return at }
+        at = (at + 1) & mask
+    }
+}
+
+/// The first index of `s`.
+pub fn Names.find(n: Names, s: [u8]) -> Option<u32> {
+    let e = n.slots[n.slot(s, std.hash.wyhash(s, n.seed))]
+    if e == 0 { .None } else { .Some(e - 1) }
+}
+
+/// Appends `s` even when an equal entry exists; `find` keeps returning the older one.
+pub fn Names.push(mut n: Names, s: [u8]) -> u32 {
+    let hash = std.hash.wyhash(s, n.seed)
+    let i = n.ends.len().to_u32()
+    let at = n.slot(s, hash)
+    n.text.push_bytes(s)
+    n.ends.push(n.text.len())
+    n.hashes.push(hash)
+    if n.slots[at] == 0 {
+        n.slots[at] = i + 1
+        n.used += 1
+        let mask = n.slots.len() - 1
+        if ((at + mask + 1) - (hash & mask)) & mask > PROBE_LIMIT {
+            n.seed += 1
+            for k in 0..n.hashes.len() { n.hashes[k] = std.hash.wyhash(Names.at(n, k), n.seed) }
+            n.rebuild(n.slots.len())
+        } else if n.used * 2 > n.slots.len() {
+            n.rebuild(n.slots.len() * 2)
+        }
+    }
+    i
+}
+
+/// The first index of `s`, appending it when it is new.
+pub fn Names.intern(mut n: Names, s: [u8]) -> u32 {
+    match Names.find(n, s) {
+        .Some(i) => i,
+        .None => Names.push(mut n, s),
+    }
+}
+
+priv fn Names.rebuild(mut n: Names, size: u64) {
+    let old = Vec.filled(size, 0u32)
+    std.mem.swap(mut old, mut n.slots)
+    let mask = n.slots.len() - 1
+    for i in 0..old.len() {
+        if old[i] != 0 {
+            let at = n.hashes[old[i].to_u64() - 1] & mask
+            while n.slots[at] != 0 { at = (at + 1) & mask }
+            n.slots[at] = old[i]
+        }
+    }
+}

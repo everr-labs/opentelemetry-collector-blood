@@ -1,0 +1,561 @@
+/// The validation every config type declares, walked the way `confmap.Validate` walks it.
+namespace otelcol.conf
+
+/// A finding and where it is: the path runs from the innermost key outwards.
+priv struct Finding { msg: str, path: Vec<str> }
+
+fn Finding.text(f: Finding) -> str {
+    if f.path.len() == 0 { return f.msg.clone() }
+    let out = ""
+    for i in 0..f.path.len() {
+        if i > 0 { out.push(DELIM) }
+        out.push(f.path[f.path.len() - 1 - i])
+    }
+    out.push(": ")
+    out.push(f.msg)
+    out
+}
+
+/// Every problem in `c`, one per line, or nothing.
+pub fn Schema.problems(s: Schema, c: Cfg) -> Option<str> { listing(walk(s, c)) }
+
+fn listing(found: Vec<Finding>) -> Option<str> {
+    if found.len() == 0 { return .None }
+    .Some(std.text.join([f.text() for f in found], "\n"))
+}
+
+fn nested(mut out: Vec<Finding>, move inner: Vec<Finding>, key: str) {
+    for f in move inner {
+        let Finding { msg, path } = move f
+        path.push(key.clone())
+        out.push(Finding { msg: move msg, path: move path })
+    }
+}
+
+fn walk(s: Schema, c: Cfg) -> Vec<Finding> {
+    let t: view Type = s.types[c.ty]
+    let out: Vec<Finding> = []
+    match t.kind {
+        .Ptr | .Iface => return if c.kids.len() > 0 { walk(s, c.kids[0]) } else { [] },
+        // An optional reports what its value holds as one problem of its own.
+        .Optional => {
+            if c.num == SOME && listing(walk(s, c.kids[0])) is .Some(msg) { out.push(Finding { msg: msg.clone(), path: [] }) }
+            return out
+        },
+        _ => (),
+    }
+    if t.validates && own_problem(s, t.name, c) is .Some(msg) { out.push(Finding { msg: msg.clone(), path: [] }) }
+    match t.kind {
+        .Struct => for i in 0..t.fields.len() {
+            let f: view Field = t.fields[i]
+            let key = if f.squash || f.remain || f.untagged { std.text.lower(f.name) } else { f.key.clone() }
+            nested(mut out, walk(s, c.kids[i]), key)
+        },
+        .Slice => for i in 0..c.kids.len() { nested(mut out, walk(s, c.kids[i]), "$i") },
+        .Map => for i in 0..c.keys.len() { nested(mut out, walk(s, c.kids[i]), c.keys[i]) },
+        _ => (),
+    }
+    out
+}
+
+/// Joins the messages that are present, as `errors.Join` does.
+fn all_of(checks: Vec<Option<str>>) -> Option<str> {
+    let found: Vec<str> = []
+    for c in checks { if c is .Some(msg) { found.push(msg.clone()) } }
+    if found.len() == 0 { .None } else { .Some(std.text.join(found, "\n")) }
+}
+
+fn need(ok: bool, msg: str) -> Option<str> { if ok { .None } else { .Some(msg.clone()) } }
+
+fn routing(s: Schema, c: Cfg, field: str, feature: str) -> Option<str> {
+    need(!s.has(c, field) || s.gate("pkg.configmiddleware.CustomTCPRouting"),
+        "use of the $feature feature requires to enable the feature gate 'pkg.configmiddleware.CustomTCPRouting'")
+}
+
+fn repeated_key(s: Schema, c: Cfg) -> Option<str> {
+    let seen: Vec<str> = []
+    for k in s.at(c, "MetadataKeys").kids {
+        let low = std.text.lower(k.text)
+        if seen.contains(low) { return .Some("duplicate entry in metadata_keys: ${quote(low)} (case-insensitive)") }
+        seen.push(move low)
+    }
+    .None
+}
+
+/// What the type's own `Validate` method says.
+fn own_problem(s: Schema, name: str, c: Cfg) -> Option<str> {
+    match name {
+        "configcompression.Type" => need(listed(COMPRESSIONS, c.text),
+            "type must be one of [gzip, zlib, deflate, snappy, x-snappy-framed, zstd, lz4, none]"),
+        "configopaque.MapList" => headers_problem(c),
+        "confignet.AddrConfig" => address_problem(s, c),
+        "configtls.Config" | "configtls.ClientConfig" => tls_problem(s, c),
+        "configtls.ServerConfig" => tls_server_problem(s, c),
+        "configgrpc.ServerConfig" => {
+            let size = s.int(c, "MaxRecvMsgSizeMiB")
+            all_of([
+                routing(s, c, "ListenerMiddleware", "listener_middleware"),
+                need(size >= 0 && size <= 8796093022207,
+                    "invalid max_recv_msg_size_mib value, must be between 0 and 8796093022207: $size"),
+                need(s.int(c, "ReadBufferSize") >= 0, "read_buffer_size value must be greater than or equal to 0"),
+                need(s.int(c, "WriteBufferSize") >= 0, "write_buffer_size value must be greater than or equal to 0"),
+            ])
+        },
+        "configgrpc.ClientConfig" => grpc_client_problem(s, c),
+        "confighttp.ServerConfig" => routing(s, c, "ListenerMiddleware", "listener_middleware"),
+        "confighttp.ClientConfig" => {
+            let bad_level = compression_problem(s.text(c, "Compression"), s.int(c, "CompressionParams.Level"))
+            if bad_level.is_some() { bad_level } else { routing(s, c, "DialerMiddleware", "dialer_middleware") }
+        },
+        "configretry.BackOffConfig" => retry_problem(s, c),
+        "internal.TimeoutConfig" => need(s.int(c, "Timeout") >= 0, "timeout value must be greater than or equal to 0"),
+        "queuebatch.Config" => all_of([
+            queue_problem(s, c),
+            need(s.int(c, "QueueSize") > 0, "queue_size value must be greater than 0"),
+            need(s.int(c, "NumConsumers") > 0, "num_consumers value must be greater than 0"),
+        ]),
+        "queuebatch.BatchConfig" => all_of([
+            queue_batch_problem(s, c),
+            need(s.int(c, "FlushTimeout") > 0, "flush_timeout value must be greater than 0"),
+            need(s.int(c, "MinSize") >= 0, "min_size value must be greater than or equal to 0"),
+            need(s.int(c, "MaxSize") >= 0, "max_size value must be greater than or equal to 0"),
+        ]),
+        "queuebatch.PartitionConfig" => all_of([
+            repeated_key(s, c),
+            need(s.int(c, "CacheSize") > 0, "cache_size value must be greater than 0"),
+            need(s.int(c, "IdleTimeout") > 0, "idle_timeout value must be greater than 0"),
+        ]),
+        "batchprocessor.Config" => {
+            let max = s.uint(c, "SendBatchMaxSize")
+            if max > 0 && max < s.uint(c, "SendBatchSize") {
+                return .Some("send_batch_max_size must be greater or equal to send_batch_size")
+            }
+            let twice = repeated_key(s, c)
+            if twice.is_some() { return twice }
+            need(s.int(c, "Timeout") >= 0, "timeout must be greater or equal to 0")
+        },
+        "memorylimiter.Config" => memory_problem(s, c),
+        "debugexporter.Config" => debug_problem(s, c),
+        "otlpexporter.Config" => {
+            let url = s.text(c, "ClientConfig.Endpoint")
+            let left: view str = if url.starts_with("http://") {
+                url[7..]
+            } else if url.starts_with("https://") {
+                url[8..]
+            } else if url.starts_with("dns:///") {
+                url[7..]
+            } else if url.starts_with("dns://") {
+                url[6..]
+            } else {
+                url
+            }
+            need(left != "", "requires a non-empty \"endpoint\"")
+        },
+        "otlphttpexporter.Config" => {
+            let any = s.text(c, "ClientConfig.Endpoint") != "" || s.text(c, "TracesEndpoint") != ""
+                || s.text(c, "MetricsEndpoint") != "" || s.text(c, "LogsEndpoint") != ""
+                || s.text(c, "ProfilesEndpoint") != ""
+            need(any, "at least one endpoint must be specified")
+        },
+        "otlpreceiver.Protocols" => need(s.has(c, "GRPC") || s.has(c, "HTTP"),
+            "must specify at least one protocol when using the OTLP receiver"),
+        "zpagesextension.Config" => need(s.text(c, "ServerConfig.NetAddr.Endpoint") != "",
+            "\"endpoint\" is required when using the \"zpages\" extension"),
+        "zpagesextension.SupportBundleConfig" => {
+            let file = s.text(c, "ArchiveName")
+            need(file == "" || is_file_name(file),
+                "\"archive_name\" must contain only letters, digits, \".\", \"_\" and \"-\", got ${quote(file)}")
+        },
+        "pipelines.Config" => pipelines_problem(s, c),
+        "pipelines.PipelineConfig" => pipeline_problem(s, c),
+        "otelconftelemetry.Config" => {
+            let level = s.int(c, "Metrics.Level")
+            if level != -1 && s.at(c, "Metrics.MeterProvider.Readers").kids.len() == 0 {
+                return .Some("collector telemetry metrics reader should exist when metric level is not none")
+            }
+            need(!s.has(c, "Metrics.MeterProvider.Views") || level == 2,
+                "service::telemetry::metrics::views can only be set when service::telemetry::metrics::level is detailed")
+        },
+        "migration.ResourceConfigV030" => resource_problem(s, c),
+        _ => .None,
+    }
+}
+
+fn is_file_name(s: str) -> bool {
+    if s == "." || s == ".." { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '.' && c != '_' && c != '-' { return false }
+    }
+    true
+}
+
+fn headers_problem(c: Cfg) -> Option<str> {
+    let twice: Vec<str> = []
+    let seen: Vec<str> = []
+    for pair in c.kids {
+        let name: view str = pair.kids[0].text
+        if seen.contains(name) {
+            if !twice.contains(name) { twice.push(name.to_owned()) }
+        } else {
+            seen.push(name.to_owned())
+        }
+    }
+    twice.sort()
+    need(twice.len() == 0, "duplicate keys in map-style list: [${std.text.join(twice, " ")}]")
+}
+
+fn address_problem(s: Schema, c: Cfg) -> Option<str> {
+    let endpoint = s.text(c, "Endpoint")
+    let shown = quote(endpoint)
+    match s.text(c, "Transport") {
+        "" => .Some("invalid transport type \"\""),
+        "npipe" => {
+            if endpoint.len() > 256 { return .Some("named pipe path $shown exceeds maximum length of 256 characters") }
+            if !endpoint.starts_with("\\\\") { return .Some("named pipe path must start with \"\\\\\": $shown") }
+            let rest = std.text.lower(endpoint[2..])
+            if !rest.contains("\\pipe\\") { return .Some("named pipe path must contain \"\\pipe\\\": $shown") }
+            let at = rest.find("\\pipe\\") ?? 0
+            if at == 0 { return .Some("named pipe path must have a non-empty server name: $shown") }
+            let pipe: view str = endpoint[std.num.min(2 + at + 6, endpoint.len())..]
+            if pipe == "" { return .Some("named pipe path must have a non-empty pipe name after \"\\pipe\\\": $shown") }
+            need(!pipe.contains("\\"), "named pipe name must not contain backslashes: $shown")
+        },
+        "vsock" => {
+            if !s.gate("pkg.confignet.vsockTransportEnabled") {
+                return .Some("transport type \"vsock\" is experimental and requires the \"pkg.confignet.vsockTransportEnabled\" feature gate to be enabled (e.g. --feature-gates=pkg.confignet.vsockTransportEnabled)")
+            }
+            vsock_problem(endpoint)
+        },
+        _ => .None,
+    }
+}
+
+fn vsock_problem(endpoint: str) -> Option<str> {
+    let at = endpoint.rfind(":") ?? 0
+    if at == 0 || at + 1 == endpoint.len() {
+        return .Some("vsock endpoint must be in the form \"cid:port\": ${quote(endpoint)}")
+    }
+    let cid = cut(endpoint, 0, at)
+    let port = cut(endpoint, at + 1, endpoint.len())
+    if uint32_error(cid) is .Some(why) { return .Some("vsock endpoint has invalid context ID ${quote(cid)}: $why") }
+    if uint32_error(port) is .Some(why) { return .Some("vsock endpoint has invalid port ${quote(port)}: $why") }
+    .None
+}
+
+fn uint32_error(text: str) -> Option<str> {
+    let digits = text != ""
+    for i in 0..text.len() { if !std.text.is_ascii_digit(text.byte(i)) { digits = false } }
+    if !digits { return .Some("strconv.ParseUint: parsing ${quote(text)}: invalid syntax") }
+    let n = std.num.parse_u64(text) ?? 18446744073709551615
+    need(n <= 4294967295, "strconv.ParseUint: parsing ${quote(text)}: value out of range")
+}
+
+fn tls_version(v: str, fallback: u64) -> Option<u64> {
+    match v {
+        "" => .Some(fallback),
+        "1.0" => .Some(10),
+        "1.1" => .Some(11),
+        "1.2" => .Some(12),
+        "1.3" => .Some(13),
+        _ => .None,
+    }
+}
+
+fn either(s: Schema, c: Cfg, file: str, pem: str) -> bool { s.text(c, file) != "" || s.text(c, pem) != "" }
+
+fn both(s: Schema, c: Cfg, file: str, pem: str) -> bool { s.text(c, file) != "" && s.text(c, pem) != "" }
+
+/// `c` is the shared TLS config or a client config that embeds it.
+fn tls_problem(s: Schema, c: Cfg) -> Option<str> {
+    if s.types[c.ty].name == "configtls.ClientConfig" { return tls_problem(s, s.at(c, "Config")) }
+    if both(s, c, "CAFile", "CAPem") {
+        return .Some("provide either a CA file or the PEM-encoded string, but not both")
+    }
+    if both(s, c, "CertFile", "CertPem") { return .Some("provide either certificate file or PEM, but not both") }
+    if both(s, c, "KeyFile", "KeyPem") { return .Some("provide either key file or PEM, but not both") }
+    if either(s, c, "CertFile", "CertPem") != either(s, c, "KeyFile", "KeyPem") {
+        return .Some("TLS configuration must include both certificate and key (CertFile/CertPem and KeyFile/KeyPem)")
+    }
+    let low = s.text(c, "MinVersion")
+    let high = s.text(c, "MaxVersion")
+    let .Some(min) = tls_version(low, 12) else {
+        return .Some("invalid TLS min_version: unsupported TLS version: ${quote(low)}")
+    }
+    let .Some(max) = tls_version(high, 0) else {
+        return .Some("invalid TLS max_version: unsupported TLS version: ${quote(high)}")
+    }
+    need(max >= min || max == 0, "invalid TLS configuration: min_version cannot be greater than max_version")
+}
+
+fn tls_server_problem(s: Schema, c: Cfg) -> Option<str> {
+    if !either(s, c, "Config.CertFile", "Config.CertPem") && !either(s, c, "Config.KeyFile", "Config.KeyPem") {
+        return .Some("TLS configuration must include both certificate and key for server connections")
+    }
+    let stray_ca = either(s, c, "Config.CAFile", "Config.CAPem") && s.text(c, "ClientCAFile") == ""
+    need(!stray_ca || !s.gate("pkg.configtls.ValidateServerCAFile"),
+        "since v0.167.0, ca_file/ca_pem are not used by server connections; set client_ca_file to verify client certificates. Previous behavior was unintended; temporarily revert to the old behavior by disabling the pkg.configtls.ValidateServerCAFile feature gate")
+}
+
+/// `net.SplitHostPort`: the port, or why there is none.
+pub fn split_port(s: str) -> (str, Option<str>) {
+    if !s.contains(":") { return ("", .Some("address $s: missing port in address")) }
+    let colon = s.rfind(":") ?? 0
+    let from: u64 = 0
+    let to: u64 = 0
+    if s.byte(0) == '[' {
+        if !s.contains("]") { return ("", .Some("address $s: missing ']' in address")) }
+        let end = s.find("]") ?? 0
+        if end + 1 == s.len() { return ("", .Some("address $s: missing port in address")) }
+        if end + 1 != colon {
+            let why = if s.byte(end + 1) == ':' { "too many colons in address" } else { "missing port in address" }
+            return ("", .Some("address $s: $why"))
+        }
+        from = 1
+        to = end + 1
+    } else if cut(s, 0, colon).contains(":") {
+        return ("", .Some("address $s: too many colons in address"))
+    }
+    if cut(s, from, s.len()).contains("[") { return ("", .Some("address $s: unexpected '[' in address")) }
+    if cut(s, to, s.len()).contains("]") { return ("", .Some("address $s: unexpected ']' in address")) }
+    (cut(s, colon + 1, s.len()), .None)
+}
+
+/// The host and the port of `s`, or none where `split_port` finds a fault.
+pub fn split_host(s: str) -> Option<(str, str)> {
+    let (port, fault) = split_port(s)
+    if fault.is_some() { return .None }
+    let end = s.len() - port.len() - 1
+    let host = if s.starts_with("[") { cut(s, 1, end - 1) } else { cut(s, 0, end) }
+    .Some((move host, move port))
+}
+
+/// Whether `strconv.Atoi` accepts `s`.
+fn is_int(s: str) -> bool {
+    let at: u64 = if s.starts_with("-") || s.starts_with("+") { 1 } else { 0 }
+    if at == s.len() { return false }
+    for i in at..s.len() { if !std.text.is_ascii_digit(s.byte(i)) { return false } }
+    let n: Option<i64> = try std.num.parse_i64(if s.starts_with("+") { cut(s, 1, s.len()) } else { s.clone() })
+    n.is_some()
+}
+
+/// The host and port a gRPC target names, without its scheme and authority.
+pub fn grpc_address(target: str) -> str {
+    if target.starts_with("http://") { return cut(target, 7, target.len()) }
+    if target.starts_with("https://") { return cut(target, 8, target.len()) }
+    if !target.contains("://") { return target.clone() }
+    let .Ok(u) = (try parse_url(target)) else { return target.clone() }
+    if u.path.starts_with("/") { cut(u.path, 1, u.path.len()) } else { u.path.clone() }
+}
+
+fn grpc_client_problem(s: Schema, c: Cfg) -> Option<str> {
+    let endpoint = s.text(c, "Endpoint").to_owned()
+    if endpoint.starts_with("unix://") {
+        return need(endpoint.len() > 7, "unix socket path cannot be empty")
+    }
+    let address = grpc_address(endpoint)
+    if address != "" {
+        let (port, fault) = split_port(address)
+        if fault.is_some() { return fault }
+        if !is_int(port) { return .Some("invalid port \"$port\"") }
+    }
+    let balancer = s.text(c, "BalancerName")
+    if balancer != "" && balancer != "round_robin" && balancer != "pick_first" {
+        return .Some("invalid balancer_name: $balancer")
+    }
+    if s.has(c, "PickFirst") && balancer == "round_robin" {
+        return .Some("pick_first can only be set when balancer_name is pick_first or empty, got ${quote(balancer)}")
+    }
+    routing(s, c, "DialerMiddleware", "dialer_middleware")
+}
+
+fn compression_problem(kind: str, level: i64) -> Option<str> {
+    match kind {
+        "" | "none" | "zstd" => return .None,
+        "gzip" | "zlib" | "deflate" => if level >= -2 && level <= 9 { return .None },
+        _ => (),
+    }
+    need(level == 0, "unsupported parameters {Level:$level} for compression type ${quote(kind)}")
+}
+
+fn retry_problem(s: Schema, c: Cfg) -> Option<str> {
+    let first = s.int(c, "InitialInterval")
+    let total = s.int(c, "MaxElapsedTime")
+    let most = s.int(c, "MaxInterval")
+    let factor = s.at(c, "RandomizationFactor").float
+    let order: Option<str> = if total > 0 && total < first {
+        .Some("'max_elapsed_time' must not be less than 'initial_interval'")
+    } else if total > 0 && total < most {
+        .Some("'max_elapsed_time' must not be less than 'max_interval'")
+    } else {
+        .None
+    }
+    all_of([
+        move order,
+        need(first >= 0, "initial_interval value must be greater than or equal to 0"),
+        need(total >= 0, "max_elapsed_time value must be greater than or equal to 0"),
+        need(most >= 0, "max_interval value must be greater than or equal to 0"),
+        need(!(s.at(c, "Multiplier").float < 0.0), "multiplier value must be greater than or equal to 0"),
+        need(!(factor < 0.0), "randomization_factor value must be greater than or equal to 0"),
+        need(!(factor > 1.0), "randomization_factor value must be less than or equal to 1"),
+    ])
+}
+
+fn queue_problem(s: Schema, c: Cfg) -> Option<str> {
+    if s.has(c, "StorageID") && s.flag(c, "WaitForResult") {
+        return .Some("`wait_for_result` is not supported with a persistent queue configured with `storage`")
+    }
+    let too_small = s.has(c, "Batch") && s.text(c, "Batch.Sizer") == s.text(c, "Sizer")
+        && s.int(c, "Batch.MinSize") > s.int(c, "QueueSize")
+    need(!too_small, "`min_size` must be less than or equal to `queue_size`")
+}
+
+fn queue_batch_problem(s: Schema, c: Cfg) -> Option<str> {
+    let sizer = s.text(c, "Sizer")
+    if sizer != "items" && sizer != "bytes" {
+        return .Some("`batch` supports only `items` or `bytes` sizer, found ${quote(sizer)}")
+    }
+    let max = s.int(c, "MaxSize")
+    let min = s.int(c, "MinSize")
+    need(max <= 0 || max >= min, "`max_size` ($max) must be greater or equal to `min_size` ($min)")
+}
+
+fn memory_problem(s: Schema, c: Cfg) -> Option<str> {
+    let min_soft = s.int(c, "MinGCIntervalWhenSoftLimited")
+    let min_hard = s.int(c, "MinGCIntervalWhenHardLimited")
+    let max_soft = s.int(c, "MaxGCIntervalWhenSoftLimited")
+    let max_hard = s.int(c, "MaxGCIntervalWhenHardLimited")
+    let limit = s.uint(c, "MemoryLimitMiB")
+    let percent = s.uint(c, "MemoryLimitPercentage")
+    let spike_percent = s.uint(c, "MemorySpikePercentage")
+    if s.int(c, "CheckInterval") <= 0 { return .Some("'check_interval' must be greater than zero") }
+    if min_soft < min_hard {
+        return .Some("'min_gc_interval_when_soft_limited' should be larger than 'min_gc_interval_when_hard_limited'")
+    }
+    if max_soft < 0 { return .Some("'max_gc_interval_when_soft_limited' must be non-negative") }
+    if max_hard < 0 { return .Some("'max_gc_interval_when_hard_limited' must be non-negative") }
+    if max_soft > 0 && max_soft < min_soft {
+        return .Some("'max_gc_interval_when_soft_limited' must be greater than or equal to 'min_gc_interval_when_soft_limited' (or 0 to disable)")
+    }
+    if max_hard > 0 && max_hard < min_hard {
+        return .Some("'max_gc_interval_when_hard_limited' must be greater than or equal to 'min_gc_interval_when_hard_limited' (or 0 to disable)")
+    }
+    if max_soft > 0 && max_hard > 0 && max_soft < max_hard {
+        return .Some("'max_gc_interval_when_soft_limited' should be larger than or equal to 'max_gc_interval_when_hard_limited' (when both are set)")
+    }
+    if limit == 0 && percent == 0 { return .Some("'limit_mib' or 'limit_percentage' must be greater than zero") }
+    if percent > 100 || spike_percent > 100 {
+        return .Some("'limit_percentage' and 'spike_limit_percentage' must be greater than zero and less than or equal to hundred")
+    }
+    if limit > 0 && limit <= s.uint(c, "MemorySpikeLimitMiB") {
+        return .Some("'spike_limit_mib' must be smaller than 'limit_mib'")
+    }
+    need(percent == 0 || percent > spike_percent, "'spike_limit_percentage' must be smaller than 'limit_percentage'")
+}
+
+fn debug_problem(s: Schema, c: Cfg) -> Option<str> {
+    let level = s.int(c, "Verbosity")
+    if level < 0 || level > 2 {
+        return .Some("verbosity level ${quote(telemetry_level_name(level))} is not supported")
+    }
+    if !s.has(c, "OutputPaths") { return .None }
+    if s.flag(c, "UseInternalLogger") {
+        return .Some("output_paths is not supported when use_internal_logger is true")
+    }
+    need(s.at(c, "OutputPaths").kids.len() > 0, "output_paths must not be empty when use_internal_logger is false")
+}
+
+fn pipelines_problem(s: Schema, c: Cfg) -> Option<str> {
+    if c.keys.len() == 0 && !s.gate("service.AllowNoPipelines") {
+        return .Some("service must have at least one pipeline")
+    }
+    if s.gate("service.profilesSupport") { return .None }
+    for id in c.keys {
+        if id_type(id) == "profiles" {
+            return .Some("pipeline ${quote(id)}: profiling signal support is at alpha level, gated under the \"service.profilesSupport\" feature gate")
+        }
+    }
+    .None
+}
+
+fn pipeline_problem(s: Schema, c: Cfg) -> Option<str> {
+    if s.at(c, "Receivers").kids.len() == 0 { return .Some("must have at least one receiver") }
+    if s.at(c, "Exporters").kids.len() == 0 { return .Some("must have at least one exporter") }
+    let seen: Vec<str> = []
+    for p in s.at(c, "Processors").kids {
+        if seen.contains(p.text) { return .Some("references processor ${quote(p.text)} multiple times") }
+        seen.push(p.text.clone())
+    }
+    .None
+}
+
+fn resource_problem(s: Schema, c: Cfg) -> Option<str> {
+    if s.has(c, "Resource.AttributesList") {
+        return .Some("resource::attributes_list is not currently supported, please use resource::attributes")
+    }
+    let old = s.at(c, "LegacyAttributes")
+    for i in 0..old.keys.len() {
+        if !(old.kids[i].any is .Nil | .Str(_)) {
+            return .Some("legacy resource attribute ${quote(old.keys[i])} must be string or null")
+        }
+    }
+    need(s.at(c, "Resource.Attributes").kids.len() == 0 || old.keys.len() == 0,
+        "resource::attributes cannot be used together with legacy inline resource attributes")
+}
+
+/// `otelcol.Config.Validate`: how the sections refer to each other.
+fn references_problem(c: Config, s: Schema) -> Option<str> {
+    let empty = c.receivers.len() + c.exporters.len() + c.processors.len() + c.connectors.len() + c.extensions.len() == 0
+    if empty { return .Some("empty configuration file") }
+    if !s.gate("service.AllowNoPipelines") {
+        if c.receivers.len() == 0 { return .Some("no receiver configuration specified in config") }
+        if c.exporters.len() == 0 { return .Some("no exporter configuration specified in config") }
+    }
+    for n in c.connectors {
+        for (list, what) in [(c.exporters.view_of(), "exporter"), (c.receivers.view_of(), "receiver")] {
+            if Named.find(list, n.id).is_none() { continue }
+            let id = quote(n.id)
+            return .Some("connectors::${n.id}: ambiguous ID: Found both $id $what and $id connector. Change one of the components' IDs to eliminate ambiguity (e.g. rename $id connector to ${quote("${n.id}/connector")})")
+        }
+    }
+    for r in s.at(c.service, "Extensions").kids {
+        if Named.find(c.extensions, r.text).is_none() {
+            return .Some("service::extensions: references extension ${quote(r.text)} which is not configured")
+        }
+    }
+    let pipes = s.at(c.service, "Pipelines")
+    for i in 0..pipes.keys.len() {
+        // A pipeline without a value crashes the Go collector.
+        if s.inner(pipes.kids[i]).kids.len() == 0 {
+            return .Some("service::pipelines::${pipes.keys[i]}: must have at least one receiver")
+        }
+        for (field, what) in [("Receivers", "receiver"), ("Processors", "processor"), ("Exporters", "exporter")] {
+            for r in s.at(pipes.kids[i], field).kids {
+                let known = match what {
+                    "receiver" => Named.find(c.receivers, r.text).is_some() || Named.find(c.connectors, r.text).is_some(),
+                    "processor" => Named.find(c.processors, r.text).is_some(),
+                    _ => Named.find(c.exporters, r.text).is_some() || Named.find(c.connectors, r.text).is_some(),
+                }
+                if !known {
+                    return .Some("service::pipelines::${pipes.keys[i]}: references $what ${quote(r.text)} which is not configured")
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Every problem of the whole config, one per line, or nothing.
+pub fn Config.problems(c: Config, s: Schema) -> Option<str> {
+    let found: Vec<Finding> = []
+    if references_problem(c, s) is .Some(msg) { found.push(Finding { msg: msg.clone(), path: [] }) }
+    for class in ["receivers", "exporters", "processors", "connectors", "extensions"] {
+        for n in c.class(class) {
+            let inner: Vec<Finding> = []
+            nested(mut inner, walk(s, n.cfg), n.id)
+            nested(mut found, move inner, class)
+        }
+    }
+    nested(mut found, walk(s, c.service), "service")
+    listing(found)
+}

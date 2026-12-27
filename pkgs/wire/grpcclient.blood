@@ -1,0 +1,777 @@
+/// The gRPC client: targets and name resolution, pick_first and round_robin, reconnecting with
+/// backoff, and unary calls, after grpc-go v1.85.
+namespace wire
+
+pub struct CallOptions {
+    /// 0: no deadline.
+    pub timeout_ns: i64 = 0,
+    /// These win over the configured ones with the same name.
+    pub headers: Vec<Header> = [],
+    pub wait_for_ready: Option<bool> = .None,
+    pub compression: Option<str> = .None,
+}
+
+/// What a call came to. Reusable: `GrpcClient.call` clears it first.
+pub struct CallResult {
+    /// 0 is OK.
+    pub code: u32,
+    pub message: str,
+    /// Raw `grpc-status-details-bin`.
+    pub details: Vec<u8>,
+    pub headers: HeaderList,
+    pub trailers: HeaderList,
+    pub body: std.bytes.Bytes,
+    /// Address and port of the server the call went to; empty when it went nowhere.
+    pub peer: str,
+}
+
+pub fn CallResult.new() -> CallResult {
+    CallResult { code: 0, message: "", details: [], headers: HeaderList.new(), trailers: HeaderList.new(), body: std.bytes.Bytes.new(), peer: "" }
+}
+
+priv fn result_set(mut r: CallResult, code: u32, text: str) {
+    r.code = code
+    r.message = text.clone()
+}
+
+@derive(Copy, Eq)
+priv enum Mode { Resolving, Idle, Connecting, Ready, Failure }
+
+/// What the callers see of the channel.
+priv struct Chan {
+    mode: Mode, ready: Vec<std.sync.Shared<Link>>, errors: Vec<str>, turn: u64, waiting: u64, closed: bool,
+    /// A call found the channel idle.
+    poke: bool,
+    found: Vec<Found>,
+}
+
+/// The outcome of a name lookup. `ask` is 0 for the target, else the dial that waits for it. `port`
+/// is the target's port when it is not a valid one.
+priv struct Found { ask: u64, list: Vec<Endpoint>, error: str, port: str }
+
+/// Work for the lookup thread.
+priv struct Lookups { again: bool, hosts: Vec<Wanted>, closed: bool }
+priv struct Wanted { ask: u64, addr: str }
+
+priv struct GrpcCore {
+    cfg: GrpcClientConfig, target: Target, authority: str, https: bool, user_agent: str, keep: Keep,
+    headers: Vec<Header>, coding: str, max_recv: u64,
+    q: Queue, st: std.sync.Mutex<Chan>, gate: std.sync.Semaphore, handles: std.sync.Atomic<u32>,
+    lookups: std.sync.Mutex<Lookups>, lookup_bell: std.sync.Semaphore,
+    threads: std.sync.Mutex<Vec<std.sys.Thread<()>>>, scratch: std.sync.Mutex<Vec<Scratch>>,
+}
+
+/// A channel to a gRPC server. Any number of threads may share one through `share`.
+pub linear struct GrpcClient { priv core: std.sync.Shared<GrpcCore> }
+
+// ---- targets ----
+
+/// Where the channel connects to. `addr` is resolved through DNS when `dns` is set.
+priv struct Target { unix: bool, dns: bool, at_dial: bool, addr: str, tunnel: str, error: str, endpoint: str }
+
+priv fn target_endpoint(u: Url) -> str {
+    let e = if u.path.is_empty() { u.opaque.clone() } else { u.path.clone() }
+    if e.starts_with("/") { e[1..e.len()].clone() } else { e }
+}
+
+/// `parseTarget` of the DNS resolver: the address with a port.
+priv fn dns_target(t: str) -> str needs { Sys } fails { Error } {
+    if t.is_empty() { fail config_error("dns resolver: missing address") }
+    if parse_ip(t) is .Some(_) { return join_host_port(t, "443") }
+    let hp: Option<HostPort> = try { .Some(split_host_port(t)?) } catch { Error { .. } => .None }
+    if hp is .Some(p) {
+        if p.port_from == t.len() { fail config_error("dns resolver: missing port after port-separator colon") }
+        let host = t[p.host_from..p.host_to].clone()
+        return join_host_port(if host.is_empty() { "localhost" } else { host }, t[p.port_from..t.len()].clone())
+    }
+    let more = "$t:443"
+    let q: HostPort = split_host_port(more) catch { Error { text, .. } => fail config_error("invalid target address $t, error info: $text") }
+    join_host_port(more[q.host_from..q.host_to].clone(), "443")
+}
+
+priv fn split_ok(a: str) -> bool { try { let _ = split_host_port(a)?; true } catch { Error { .. } => false } }
+
+priv fn read_target(raw: str, user_agent: str) -> Target needs { Sys } fails { Error } {
+    let parsed: Option<Url> = try { .Some(parse_url(raw, false)?) } catch { Error { .. } => .None }
+    let known = match parsed { .Some(u) => u.scheme == "dns" || u.scheme == "passthrough" || u.scheme == "unix" || u.scheme == "unix-abstract", .None => false }
+    let u = if known { parsed ?? url_new() } else { parse_url("dns:///$raw", false)? }
+    let t = Target { unix: false, dns: false, at_dial: false, addr: "", tunnel: "", error: "", endpoint: target_endpoint(u) }
+    if u.scheme == "unix" || u.scheme == "unix-abstract" {
+        t.unix = true
+        if !u.host.is_empty() { t.error = "invalid (non-empty) authority: ${u.host}"; return t }
+        // The path keeps its leading slash; a relative one has no path at all.
+        t.addr = if u.path.is_empty() { u.opaque.clone() } else { u.path.clone() }
+        if u.scheme == "unix-abstract" { t.addr = "@${t.addr}" }
+        return t
+    }
+    if u.scheme == "passthrough" {
+        if t.endpoint.is_empty() { t.error = "passthrough: received empty target in Build()"; return t }
+        t.addr = t.endpoint.clone()
+        t.at_dial = true
+    } else {
+        t.dns = true
+        if t.endpoint.is_empty() || (t.endpoint.ends_with(":") && split_ok(t.endpoint)) {
+            let why = if t.endpoint.is_empty() { "missing address" } else { "missing port after port-separator colon" }
+            t.error = "delegating_resolver: invalid target address ${quote(t.endpoint)}: $why"
+            return t
+        }
+        t.addr = dns_target(t.endpoint) catch { Error { text, .. } => { t.error = text.clone(); "" } }
+        if !t.error.is_empty() { return t }
+    }
+    let rules = proxy_rules()
+    if rules.https is .Some(p) {
+        if uses_proxy(rules, t.addr) {
+            let head = "CONNECT ${t.addr} HTTP/1.1\r\nHost: ${t.addr}\r\nUser-Agent: $user_agent\r\n"
+            if p.has_user { head.push("Proxy-Authorization: ${basic_auth(p)}\r\n") }
+            head.push("\r\n")
+            t.tunnel = head
+            t.dns = true
+            t.at_dial = false
+            t.addr = dns_target(p.host) catch { Error { text, .. } => { t.error = text.clone(); "" } }
+        }
+    }
+    t
+}
+
+/// `encodeAuthority`.
+priv fn encode_authority(a: str) -> str {
+    let out: str = ""
+    let digits: [u8] = "0123456789ABCDEF"
+    for c in std.bytes.of_str(a) {
+        let ok = is_alnum(c)
+        for x in b"-_.~!$&'()*+,;=:[]@" { if c == x { ok = true } }
+        if ok { out.push_byte(c); continue }
+        out.push("%")
+        out.push_byte(digits[(c >> 4).to_u64()])
+        out.push_byte(digits[(c & 15).to_u64()])
+    }
+    out
+}
+
+// ---- configuration ----
+
+pub fn GrpcClientConfig.validate(c: GrpcClientConfig) -> Option<str> {
+    if c.endpoint.starts_with("unix://") {
+        if c.endpoint.len() == 7 { return .Some("unix socket path cannot be empty") }
+        return .None
+    }
+    let e = bare_endpoint(c.endpoint)
+    if !e.is_empty() {
+        let hp: HostPort = split_host_port(e) catch { Error { text, .. } => return .Some(text.clone()) }
+        let port = e[hp.port_from..e.len()].clone()
+        let _ = std.text.parse_i64(port) catch { _ => return .Some("invalid port \"$port\"") }
+    }
+    if !c.balancer_name.is_empty() && c.balancer_name != "round_robin" && c.balancer_name != "pick_first" {
+        return .Some("invalid balancer_name: ${c.balancer_name}")
+    }
+    if c.pick_first is .Some(_) && c.balancer_name == "round_robin" {
+        return .Some("pick_first can only be set when balancer_name is pick_first or empty, got ${quote(c.balancer_name)}")
+    }
+    .None
+}
+
+/// `sanitizedEndpoint`.
+priv fn bare_endpoint(e: str) -> str {
+    if e.starts_with("http://") { return e[7..e.len()].clone() }
+    if e.starts_with("https://") { return e[8..e.len()].clone() }
+    if !e.contains("://") { return e.clone() }
+    let u: Url = parse_url(e, false) catch { Error { .. } => return e.clone() }
+    if u.path.starts_with("/") { u.path[1..u.path.len()].clone() } else { u.path.clone() }
+}
+
+pub fn GrpcClient.open(cfg: GrpcClientConfig) -> GrpcClient needs { Host } fails { Error } {
+    quiet_pipes()
+    if !cfg.compression.is_empty() && cfg.compression != "none" && grpc_coding(cfg.compression) is .None {
+        fail config_error("unsupported compression type ${quote(cfg.compression)}")
+    }
+    let alpn: Vec<u8> = b"\x02h2".to_vec()
+    let tls: Vec<ClientTls> = Vec.new()
+    if client_tls_open(cfg.tls, alpn)? is .Some(t) { tls.push(t) } else if cfg.endpoint.starts_with("https://") {
+        if client_tls_open(TlsClientConfig {}, alpn)? is .Some(t) { tls.push(t) }
+    }
+    let q: Queue = Queue.open() catch { std.os.Errno { code } => {
+        for t in tls { Ossl.ctx_free(t.ctx) }
+        fail Error { kind: .Io, text: sys_error_text(code) }
+    } }
+    let agent = if cfg.user_agent.is_empty() { "grpc-go/1.85.0" } else { "${cfg.user_agent} grpc-go/1.85.0" }
+    let web = cfg.endpoint.starts_with("http://") || cfg.endpoint.starts_with("https://")
+    let read: Result<(Target, str), Error> = try {
+        let target = read_target(if web && !cfg.verbatim { bare_endpoint(cfg.endpoint) } else { cfg.endpoint.clone() }, agent)?
+        let over = if tls.is_empty() { "" } else { tls[0].cfg.server_name_override.clone() }
+        if !over.is_empty() && !cfg.authority.is_empty() && over != cfg.authority {
+            fail config_error("ClientConn's authority from transport creds ${quote(over)} and dial option ${quote(cfg.authority)} don't match")
+        }
+        let name = if !cfg.authority.is_empty() { cfg.authority.clone() } else if !over.is_empty() { over } else if target.unix { "localhost" } else if target.endpoint.starts_with(":") {
+            "localhost${encode_authority(target.endpoint)}"
+        } else { encode_authority(target.endpoint) }
+        .Ok((target, name))
+    } catch { Error { kind, text } => .Err(Error { kind, text }) }
+    let (target, authority): (Target, str) = match move read {
+        .Ok(both) => move both,
+        .Err(e) => {
+            Queue.close(q)
+            for t in tls { Ossl.ctx_free(t.ctx) }
+            fail move e
+        },
+    }
+    let keep = Keep { time: 0, timeout: 0, without_stream: false }
+    if cfg.keepalive is .Some(k) {
+        keep = Keep { time: std.num.max<i64>(k.time, 10 * SECOND), timeout: or_default(k.timeout, 20 * SECOND), without_stream: k.permit_without_stream }
+    }
+    let headers: Vec<Header> = Vec.new()
+    for h in cfg.headers { headers.push(Header { name: std.text.ascii_lower_str(h.name), value: h.value.clone() }) }
+    let coding = if cfg.compression == "none" { "" } else { cfg.compression.clone() }
+    let lookup = (target.dns && target.error.is_empty()) || target.at_dial
+    let core = std.sync.Shared.new(GrpcCore {
+        cfg: cfg.clone(), target: move target, authority: move authority, https: !tls.is_empty(), user_agent: move agent, keep,
+        headers: move headers, coding: move coding, max_recv: if cfg.max_recv_msg_size > 0 { cfg.max_recv_msg_size.to_u64() } else { 4_194_304 },
+        q, gate: std.sync.Semaphore.new(0), handles: std.sync.Atomic.new<u32>(1), lookup_bell: std.sync.Semaphore.new(0),
+        st: std.sync.Mutex.new(Chan { mode: .Resolving, ready: Vec.new_linear(), errors: [], turn: std.hash.mix64(now_ns()) >> 8, waiting: 0, closed: false, poke: false, found: [] }),
+        lookups: std.sync.Mutex.new(Lookups { again: false, hosts: [], closed: false }),
+        threads: std.sync.Mutex.new(Vec.new_linear<std.sys.Thread<()>>()), scratch: std.sync.Mutex.new(Vec.new<Scratch>()),
+    })
+    let started = grpc_spawn(core, move tls, lookup)
+    if !started {
+        GrpcClient.close(GrpcClient { core: move core })
+        fail Error { kind: .Io, text: "cannot start a thread" }
+    }
+    GrpcClient { core: move core }
+}
+
+priv fn grpc_spawn(core: std.sync.Shared<GrpcCore>, move tls: Vec<ClientTls>, lookup: bool) -> bool needs { Host } {
+    let io = std.sys.Thread.spawn((core.share(), move tls)) { move a =>
+        let (core, tls) = move a
+        std.sync.Shared.with(core) { c => grpc_io(c, mut tls) }
+        grpc_release(move core)
+    }
+    let ok = match move io {
+        .Ok(t) => { grpc_keep(core, move t); true },
+        .Err(e) => {
+            let (core, tls) = move e.arg
+            for t in tls { Ossl.ctx_free(t.ctx) }
+            grpc_release(move core)
+            false
+        },
+    }
+    if !ok || !lookup { return ok }
+    let look = std.sys.Thread.spawn(core.share()) { move core =>
+        std.sync.Shared.with(core) { c => grpc_lookups(c) }
+        grpc_release(move core)
+    }
+    match move look {
+        .Ok(t) => { grpc_keep(core, move t); true },
+        .Err(e) => { grpc_release(move e.arg); false },
+    }
+}
+
+/// Keeps a thread for `close` to join. Only `open` calls this, one thread at a time.
+priv fn grpc_keep(core: std.sync.Shared<GrpcCore>, move t: std.sys.Thread<()>) {
+    let own = grpc_threads(core)
+    own.push_linear(move t)
+    std.sync.Shared.with(core) { c => std.sync.Mutex.with(c.threads) { mut v => std.mem.swap(mut v, mut own) } }
+    Vec.drain_with(move own) { move x => std.sys.Thread.join(move x) }
+}
+
+priv fn grpc_threads(core: std.sync.Shared<GrpcCore>) -> Vec<std.sys.Thread<()>> {
+    std.sync.Shared.with(core) { c => std.sync.Mutex.with(c.threads) { mut v => std.mem.replace(mut v, Vec.new_linear<std.sys.Thread<()>>()) } }
+}
+
+priv fn grpc_release(move core: std.sync.Shared<GrpcCore>) needs { Sys, Ossl } {
+    std.sync.Shared.release_with(move core) { move c =>
+        let GrpcCore { q, st, threads, scratch, lookups, .. } = move c
+        let Chan { ready, .. } = std.sync.Mutex.into_inner(move st)
+        Vec.drain_with(move ready) { move l => link_release(move l) }
+        // Only `close` joins, and it takes them out first.
+        Vec.drain_with(std.sync.Mutex.into_inner(move threads)) { move t => std.sys.Thread.join(move t) }
+        let _ = std.sync.Mutex.into_inner(move scratch)
+        let _ = std.sync.Mutex.into_inner(move lookups)
+        Queue.close(q)
+    }
+}
+
+pub fn GrpcClient.share(c: GrpcClient) -> GrpcClient {
+    std.sync.Shared.with(c.core) { k => let _ = k.handles.fetch_add(1, .AcqRel); () }
+    GrpcClient { core: c.core.share() }
+}
+
+/// Ends every call with Canceled and refuses new ones.
+pub fn GrpcClient.shutdown(c: GrpcClient) needs { Host } { std.sync.Shared.with(c.core) { k => grpc_shutdown(k) } }
+
+priv fn grpc_shutdown(c: GrpcCore) needs { Sys } {
+    std.sync.Mutex.with(c.st) { mut st =>
+        st.closed = true
+        if st.waiting > 0 { c.gate.release(st.waiting); st.waiting = 0 }
+    }
+    std.sync.Mutex.with(c.lookups) { mut l => l.closed = true }
+    c.lookup_bell.release(1)
+    Waker.wake(Queue.waker(c.q))
+}
+
+/// Gives a handle back. The last one closes the channel and waits for its threads.
+pub fn GrpcClient.close(move c: GrpcClient) needs { Host } {
+    let GrpcClient { core } = move c
+    let last = std.sync.Shared.with(core) { k => k.handles.fetch_sub(1, .AcqRel) == 1 }
+    if last {
+        std.sync.Shared.with(core) { k => grpc_shutdown(k) }
+        let threads = grpc_threads(core)
+        Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+    }
+    grpc_release(move core)
+}
+
+// ---- name lookup thread ----
+
+/// `Exponential.Backoff` with the default configuration.
+priv fn backoff_ns(tries: u64, seed: u64) -> u64 {
+    if tries == 0 { return 1_000_000_000 }
+    let b: f64 = 1.0e9
+    let left = tries
+    while b < 120.0e9 && left > 0 { b = b * 1.6; left -= 1 }
+    if b > 120.0e9 { b = 120.0e9 }
+    let r = (std.hash.mix64(now_ns() ^ seed) >> 12).to_f64() / 4503599627370496.0
+    (b * (1.0 + 0.2 * (r * 2.0 - 1.0))).to_u64()
+}
+
+priv fn grpc_post(c: GrpcCore, move f: Found) needs { Sys } {
+    std.sync.Mutex.with(c.st) { mut st => st.found.push(move f) }
+    Waker.wake(Queue.waker(c.q))
+}
+
+/// Resolves the target, again when asked but not more than every 30 seconds, and with backoff while
+/// it fails. Also looks up the hosts of passthrough targets when they are dialed.
+priv fn grpc_lookups(c: GrpcCore) needs { Sys } {
+    let main = c.target.dns
+    let tries: u64 = 1
+    let next: u64 = if main { 0 } else { NEVER }
+    let failed = true
+    loop {
+        let again = false
+        let hosts: Vec<Wanted> = []
+        let closed = std.sync.Mutex.with(c.lookups) { mut l =>
+            again = l.again
+            l.again = false
+            hosts = std.mem.replace(mut l.hosts, [])
+            l.closed
+        }
+        if closed { break }
+        for w in hosts {
+            let list: Vec<Endpoint> = []
+            let error = ""
+            try { list = resolve_addr(w.addr, "tcp")? } catch { Error { text, .. } => error = text.clone() }
+            grpc_post(c, Found { ask: w.ask, list: move list, error, port: "" })
+        }
+        let now = now_ns()
+        if main && now >= next && (failed || again || next == 0) {
+            let list: Vec<Endpoint> = []
+            let error = ""
+            let port = ""
+            try {
+                let addr = c.target.addr
+                let hp = split_host_port(addr)?
+                let text = addr[hp.port_from..addr.len()].clone()
+                let n: u16 = lookup_port(text, "tcp") catch { Error { .. } => { port = text.clone(); 0 } }
+                list = resolve_host(addr[hp.host_from..hp.host_to].clone(), n, "tcp")?
+            } catch {
+                Error { text, .. } => if !text.ends_with(": no such host") { error = "dns: A record lookup error: $text" }
+            }
+            failed = list.is_empty()
+            grpc_post(c, Found { ask: 0, list: move list, error, port })
+            now = now_ns()
+            if failed { next = now + backoff_ns(tries, 7); tries += 1 } else { next = now + 30_000_000_000; tries = 1 }
+            continue
+        }
+        // Remember a request that came too early.
+        if again { std.sync.Mutex.with(c.lookups) { mut l => l.again = true } }
+        let nap: u64 = if main && (failed || again) { std.num.max<u64>(next.saturating_sub(now), 1_000_000) } else { 3_600_000_000_000 }
+        let _ = c.lookup_bell.acquire_timeout(1, std.time.Duration { ns: nap.to_i64() })
+        continue
+    }
+}
+
+priv fn resolve_now(c: GrpcCore) {
+    if !c.target.dns { return }
+    std.sync.Mutex.with(c.lookups) { mut l => l.again = true }
+    c.lookup_bell.release(1)
+}
+
+// ---- balancing, on the I/O thread ----
+
+@derive(Copy, Eq)
+priv enum AddrPhase { Idle, Looking, Dialing, Failed }
+
+priv struct Addr {
+    /// Kernel addresses to try in turn; more than one only for a name resolved at dial time.
+    eps: Vec<Endpoint>, ep_at: u64, network: str, label: str, lookup: bool,
+    phase: AddrPhase, port: u64, ask: u64, limit: u64, tries: u64, until: u64, failed: bool, error: str, first_error: str,
+}
+
+/// One pick_first: a list of addresses of which one connection is kept.
+priv struct Child { addrs: Vec<Addr>, at: u64, first_pass: bool, next_at: u64, mode: Mode, error: str, live: Option<u64>, failures: u64 }
+
+priv const NO_PORT: u64 = std.u64.MAX
+priv const STAGGER_NS: u64 = 250_000_000
+
+priv fn addr_new(network: str, label: str, eps: Vec<Endpoint>, lookup: bool) -> Addr {
+    Addr {
+        eps: eps.clone(), ep_at: 0, network: network.clone(), label: label.clone(), lookup, phase: .Idle, port: NO_PORT, ask: 0,
+        limit: 0, tries: 0, until: 0, failed: false, error: "", first_error: "",
+    }
+}
+
+priv fn child_new(move addrs: Vec<Addr>) -> Child {
+    Child { addrs: move addrs, at: 0, first_pass: false, next_at: NEVER, mode: .Idle, error: "", live: .None, failures: 0 }
+}
+
+/// Everything the I/O thread knows about the channel.
+priv struct Balance { kids: Vec<Child>, each: bool, resolved: bool, error: str, dirty: bool, asks: u64 }
+
+priv fn grpc_io(c: GrpcCore, mut tls: Vec<ClientTls>) needs { Sys, Ossl } {
+    let hub = hub_new(c.q, true, c.keep, std.mem.replace(mut tls, []), 16 * 1_048_576, steps_of(c.cfg.read_buffer_size, c.cfg.write_buffer_size, 16))
+    let b = Balance { kids: [], each: c.cfg.balancer_name == "round_robin", resolved: false, error: "", dirty: false, asks: 0 }
+    let t: view Target = c.target
+    if !t.error.is_empty() { b.error = t.error.clone(); b.resolved = true; b.dirty = true } else if t.unix {
+        let eps: Vec<Endpoint> = []
+        if endpoint_unix(t.addr) is .Some(e) { eps.push(e) }
+        balance_set(mut b, mut hub, [addr_new("unix", t.addr, eps, false)], c)
+    } else if t.at_dial { balance_set(mut b, mut hub, [addr_new("tcp", t.addr, [], true)], c) }
+    loop {
+        let closed = false
+        let poke = false
+        let found: Vec<Found> = []
+        if b.dirty { balance_publish(mut b, hub, c) }
+        std.sync.Mutex.with(c.st) { mut st =>
+            closed = st.closed
+            poke = st.poke
+            st.poke = false
+            found = std.mem.replace(mut st.found, [])
+        }
+        if closed { break }
+        for f in found { balance_found(mut b, mut hub, f, c) }
+        if poke { for i in 0..b.kids.len() { if b.kids[i].mode == .Idle && b.kids[i].live is .None { child_start(mut b, i, mut hub, c) } } }
+        let until = balance_timers(mut b, mut hub, c)
+        if b.dirty || hub.notes.len() > 0 { until = 0 }
+        if until > 0 || hub.notes.is_empty() { hub_turn(mut hub, until) }
+        hub_wake(mut hub)
+        let notes = std.mem.replace(mut hub.notes, [])
+        for n in notes { balance_note(mut b, mut hub, n, c) }
+        continue
+    }
+    hub_close(move hub)
+}
+
+/// A resolver failure. It only shows while there is nothing better to report.
+priv fn balance_error(mut b: Balance, why: str) {
+    if b.kids.len() > 0 { return }
+    b.error = if b.each { "no children to pick from" } else { "name resolver error: $why" }
+    b.resolved = true
+    b.dirty = true
+}
+
+priv fn balance_found(mut b: Balance, mut hub: Hub, f: Found, c: GrpcCore) needs { Sys, Ossl } {
+    if f.ask != 0 {
+        for i in 0..b.kids.len() {
+            for a in 0..b.kids[i].addrs.len() {
+                if b.kids[i].addrs[a].phase != .Looking || b.kids[i].addrs[a].ask != f.ask { continue }
+                b.kids[i].addrs[a].eps = f.list.clone()
+                b.kids[i].addrs[a].ep_at = 0
+                b.kids[i].addrs[a].first_error = ""
+                if f.list.is_empty() { addr_failed(mut b, i, a, "transport: Error while dialing: dial tcp: ${f.error}", mut hub, c) } else { addr_dial(mut b.kids[i].addrs[a], i, a, mut hub, c) }
+                return
+            }
+        }
+        return
+    }
+    if !f.error.is_empty() { balance_error(mut b, f.error); return }
+    if f.list.is_empty() {
+        for i in 0..b.kids.len() { child_drop(mut b.kids[i], mut hub) }
+        b.kids.clear()
+        balance_error(mut b, "produced zero addresses")
+        return
+    }
+    let addrs: Vec<Addr> = Vec.new()
+    for e in f.list {
+        let label = sockaddr_text(e.sa, e.len).text.clone()
+        let twice = false
+        for a in addrs { if a.label == label { twice = true } }
+        if twice { continue }
+        // A port the resolver passed on without a look fails when it is dialed.
+        if !f.port.is_empty() {
+            addrs.push(addr_new("tcp", join_host_port(sockaddr_text(e.sa, e.len).ip, f.port), [], true))
+            continue
+        }
+        addrs.push(addr_new("tcp", label, [e], false))
+    }
+    balance_set(mut b, mut hub, move addrs, c)
+}
+
+/// Takes a new address list, keeping the connections whose addresses are still in it.
+priv fn balance_set(mut b: Balance, mut hub: Hub, move addrs: Vec<Addr>, c: GrpcCore) needs { Sys, Ossl } {
+    b.resolved = true
+    b.dirty = true
+    b.error = ""
+    if b.each {
+        let old = std.mem.replace(mut b.kids, Vec.new<Child>())
+        for a in addrs {
+            let at = old.len()
+            for i in 0..old.len() { if old[i].addrs.len() == 1 && old[i].addrs[0].label == a.label { at = i } }
+            b.kids.push(if at < old.len() { std.mem.replace(mut old[at], child_new([])) } else { child_new([a.clone()]) })
+        }
+        for i in 0..old.len() { child_drop(mut old[i], mut hub) }
+        // Ports name their child by position.
+        for i in 0..b.kids.len() {
+            for a in 0..b.kids[i].addrs.len() { let p = b.kids[i].addrs[a].port; if p != NO_PORT { hub.ports[p].owner = owner_of(i, a) } }
+            if b.kids[i].live is .Some(p) { hub.ports[p].owner = owner_of(i, 0) }
+        }
+        for i in 0..b.kids.len() { if b.kids[i].mode == .Idle && b.kids[i].live is .None { child_start(mut b, i, mut hub, c) } }
+        return
+    }
+    let list = addrs
+    if c.cfg.pick_first is .Some(p) { if p.shuffle_address_list { shuffle(mut list) } }
+    list = interleave(list)
+    if b.kids.len() == 1 && b.kids[0].live is .Some(p) {
+        let have = hub.ports[p].label.clone()
+        for i in 0..list.len() {
+            if list[i].label == have { b.kids[0].addrs = move list; b.kids[0].at = i; hub.ports[p].owner = owner_of(0, i); return }
+        }
+    }
+    let was: Mode = if b.kids.is_empty() { .Connecting } else { b.kids[0].mode }
+    let error = if b.kids.is_empty() { "" } else { b.kids[0].error.clone() }
+    if b.kids.len() == 1 { child_drop(mut b.kids[0], mut hub) }
+    b.kids = [child_new(move list)]
+    if was == .Failure { b.kids[0].mode = .Failure; b.kids[0].error = error }
+    if was != .Idle { child_start(mut b, 0, mut hub, c) }
+}
+
+@inline priv fn owner_of(kid: u64, addr: u64) -> u64 { (kid << 32) | addr }
+
+priv fn shuffle(mut v: Vec<Addr>) {
+    let seed = now_ns()
+    for k in 1..v.len() {
+        let i = v.len() - k
+        seed = std.hash.mix64(seed)
+        v.swap(i, seed % (i + 1))
+    }
+}
+
+/// `interleaveAddresses`: families take turns, starting with the first address's.
+priv fn interleave(v: Vec<Addr>) -> Vec<Addr> {
+    let six: Vec<Addr> = Vec.new()
+    let four: Vec<Addr> = Vec.new()
+    let first_six = v.len() > 0 && v[0].label.starts_with("[")
+    for a in v { if a.label.starts_with("[") { six.push(a.clone()) } else { four.push(a.clone()) } }
+    let out: Vec<Addr> = Vec.new()
+    for i in 0..std.num.max(six.len(), four.len()) {
+        if first_six { if i < six.len() { out.push(six[i].clone()) }; if i < four.len() { out.push(four[i].clone()) } } else {
+            if i < four.len() { out.push(four[i].clone()) }
+            if i < six.len() { out.push(six[i].clone()) }
+        }
+    }
+    out
+}
+
+/// Lets go of a child's connections. One that carries calls finishes them first.
+priv fn child_drop(mut k: Child, mut hub: Hub) needs { Sys, Ossl } {
+    for a in 0..k.addrs.len() { let p = k.addrs[a].port; if p != NO_PORT { port_close(mut hub, p, GRPC_UNAVAILABLE, "transport is closing") }; k.addrs[a].port = NO_PORT }
+    if k.live is .Some(p) {
+        hub.ports[p].owner = NO_PORT
+        std.sync.Shared.with(hub.links[p]) { l => std.sync.Mutex.with(l.st) { mut st =>
+            if st.phase == .Open { st.phase = .Draining }
+            if st.waiting > 0 { l.gate.release(st.waiting); st.waiting = 0 }
+        } }
+    }
+    k.live = .None
+}
+
+/// Starts a pass over the addresses.
+priv fn child_start(mut b: Balance, i: u64, mut hub: Hub, c: GrpcCore) needs { Sys, Ossl } {
+    if b.kids[i].mode != .Failure { b.kids[i].mode = .Connecting }
+    b.dirty = true
+    b.kids[i].first_pass = true
+    b.kids[i].failures = 0
+    b.kids[i].at = 0
+    for a in 0..b.kids[i].addrs.len() { b.kids[i].addrs[a].failed = false }
+    child_request(mut b, i, mut hub, c)
+}
+
+/// `requestConnectionLocked`: the next address that can be tried now.
+priv fn child_request(mut b: Balance, i: u64, mut hub: Hub, c: GrpcCore) needs { Sys, Ossl } {
+    b.kids[i].next_at = NEVER
+    while b.kids[i].at < b.kids[i].addrs.len() {
+        let a = b.kids[i].at
+        match b.kids[i].addrs[a].phase {
+            .Idle => {
+                b.kids[i].next_at = hub.now + STAGGER_NS
+                addr_connect(mut b, i, a, mut hub, c)
+                return
+            },
+            .Failed => {
+                b.kids[i].addrs[a].failed = true
+                b.kids[i].error = b.kids[i].addrs[a].error.clone()
+                b.kids[i].at += 1
+            },
+            .Looking | .Dialing => { b.kids[i].next_at = hub.now + STAGGER_NS; return },
+        }
+    }
+    child_end_pass(mut b, i, mut hub, c)
+}
+
+priv fn child_end_pass(mut b: Balance, i: u64, mut hub: Hub, c: GrpcCore) needs { Sys, Ossl } {
+    if b.kids[i].at < b.kids[i].addrs.len() { return }
+    for a in 0..b.kids[i].addrs.len() { if !b.kids[i].addrs[a].failed { return } }
+    b.kids[i].first_pass = false
+    b.kids[i].mode = .Failure
+    b.dirty = true
+    for a in 0..b.kids[i].addrs.len() { if b.kids[i].addrs[a].phase == .Idle { addr_connect(mut b, i, a, mut hub, c) } }
+}
+
+priv fn addr_connect(mut b: Balance, i: u64, a: u64, mut hub: Hub, c: GrpcCore) needs { Sys, Ossl } {
+    let tries = b.kids[i].addrs[a].tries
+    b.kids[i].addrs[a].limit = hub.now + std.num.max<u64>(20_000_000_000, backoff_ns(tries, a))
+    b.kids[i].addrs[a].first_error = ""
+    if b.kids[i].addrs[a].lookup {
+        b.asks += 1
+        b.kids[i].addrs[a].ask = b.asks
+        b.kids[i].addrs[a].phase = .Looking
+        let want = Wanted { ask: b.asks, addr: b.kids[i].addrs[a].label.clone() }
+        std.sync.Mutex.with(c.lookups) { mut l => l.hosts.push(move want) }
+        c.lookup_bell.release(1)
+        return
+    }
+    b.kids[i].addrs[a].ep_at = 0
+    if b.kids[i].addrs[a].eps.is_empty() {
+        let n = b.kids[i].addrs[a].network.clone()
+        addr_failed(mut b, i, a, "transport: Error while dialing: dial $n ${b.kids[i].addrs[a].label}: connect: invalid argument", mut hub, c)
+        return
+    }
+    addr_dial(mut b.kids[i].addrs[a], i, a, mut hub, c)
+}
+
+priv fn addr_dial(mut x: Addr, i: u64, a: u64, mut hub: Hub, c: GrpcCore) needs { Sys, Ossl } {
+    let ep = x.eps[x.ep_at]
+    let label = if x.lookup { sockaddr_text(ep.sa, ep.len).text.clone() } else { x.label.clone() }
+    let name = if hub.tls.is_empty() { "" } else { authority_host(c.authority) }
+    x.phase = .Dialing
+    x.port = hub_dial(mut hub, ep, x.network, label, name, c.target.tunnel, x.limit, owner_of(i, a))
+}
+
+/// The part of an authority a certificate is checked against.
+priv fn authority_host(a: str) -> str {
+    let hp: HostPort = split_host_port(a) catch { Error { .. } => return a.clone() }
+    a[hp.host_from..hp.host_to].clone()
+}
+
+/// One address could not be connected to.
+priv fn addr_failed(mut b: Balance, i: u64, a: u64, text: str, mut hub: Hub, c: GrpcCore) needs { Sys, Ossl } {
+    let error = "connection error: desc = ${quote(text)}"
+    let tries = b.kids[i].addrs[a].tries
+    b.kids[i].addrs[a].phase = .Failed
+    b.kids[i].addrs[a].port = NO_PORT
+    b.kids[i].addrs[a].until = hub.now + backoff_ns(tries, a)
+    b.kids[i].addrs[a].tries += 1
+    b.kids[i].addrs[a].failed = true
+    b.kids[i].addrs[a].error = error.clone()
+    resolve_now(c)
+    if b.kids[i].first_pass {
+        b.kids[i].error = error
+        if b.kids[i].at == a { b.kids[i].at += 1; child_request(mut b, i, mut hub, c) } else { child_end_pass(mut b, i, mut hub, c) }
+        return
+    }
+    b.kids[i].failures = (b.kids[i].failures + 1) % b.kids[i].addrs.len()
+    if b.kids[i].failures == 0 { b.kids[i].error = error; b.dirty = true }
+}
+
+/// Runs what is due and returns when to look again.
+priv fn balance_timers(mut b: Balance, mut hub: Hub, c: GrpcCore) -> u64 needs { Sys, Ossl } {
+    let until = NEVER
+    let now = now_ns()
+    hub.now = now
+    for i in 0..b.kids.len() {
+        if b.kids[i].live is .Some(_) { continue }
+        for a in 0..b.kids[i].addrs.len() {
+            if b.kids[i].addrs[a].phase == .Failed && now >= b.kids[i].addrs[a].until {
+                b.kids[i].addrs[a].phase = .Idle
+                if !b.kids[i].first_pass { addr_connect(mut b, i, a, mut hub, c) }
+            }
+            if b.kids[i].addrs[a].phase == .Failed { until = std.num.min(until, b.kids[i].addrs[a].until) }
+        }
+        if b.kids[i].first_pass && now >= b.kids[i].next_at {
+            b.kids[i].at += 1
+            child_request(mut b, i, mut hub, c)
+        }
+        if b.kids[i].first_pass { until = std.num.min(until, b.kids[i].next_at) }
+    }
+    until
+}
+
+priv fn balance_note(mut b: Balance, mut hub: Hub, n: Note, c: GrpcCore) needs { Sys, Ossl } {
+    let i = n.owner >> 32
+    let a = n.owner & 0xffff_ffff
+    if n.owner == NO_PORT || i >= b.kids.len() { return }
+    match n.kind {
+        .Ready => {
+            if a >= b.kids[i].addrs.len() || b.kids[i].addrs[a].port != n.port { return }
+            // The first connection wins; the other attempts end.
+            for o in 0..b.kids[i].addrs.len() {
+                let p = b.kids[i].addrs[o].port
+                if o != a && p != NO_PORT { port_close(mut hub, p, GRPC_UNAVAILABLE, "transport is closing") }
+                b.kids[i].addrs[o].port = NO_PORT
+                b.kids[i].addrs[o].phase = .Idle
+                b.kids[i].addrs[o].tries = 0
+            }
+            b.kids[i].live = .Some(n.port)
+            b.kids[i].mode = .Ready
+            b.kids[i].first_pass = false
+            b.dirty = true
+        },
+        .Idle => {},
+        .Draining | .Down => {
+            if b.kids[i].live is .Some(p) {
+                if p != n.port { return }
+                b.kids[i].live = .None
+                b.kids[i].mode = .Idle
+                b.dirty = true
+                resolve_now(c)
+                if b.each { child_start(mut b, i, mut hub, c) }
+                return
+            }
+            if a >= b.kids[i].addrs.len() || b.kids[i].addrs[a].port != n.port { return }
+            b.kids[i].addrs[a].port = NO_PORT
+            // A name with several addresses fails with the first one's error, once all have.
+            if b.kids[i].addrs[a].first_error.is_empty() { b.kids[i].addrs[a].first_error = n.text.clone() }
+            if n.text.starts_with("transport: Error while dialing") && b.kids[i].addrs[a].ep_at + 1 < b.kids[i].addrs[a].eps.len() {
+                b.kids[i].addrs[a].ep_at += 1
+                addr_dial(mut b.kids[i].addrs[a], i, a, mut hub, c)
+                return
+            }
+            let text = b.kids[i].addrs[a].first_error.clone()
+            addr_failed(mut b, i, a, text, mut hub, c)
+        },
+    }
+}
+
+/// Shows the callers the current state and wakes those that wait for one.
+priv fn balance_publish(mut b: Balance, hub: Hub, c: GrpcCore) needs { Ossl } {
+    b.dirty = false
+    let ready: Vec<std.sync.Shared<Link>> = Vec.new_linear()
+    let errors: Vec<str> = Vec.new()
+    let connecting = false
+    let idle = false
+    for i in 0..b.kids.len() {
+        if b.kids[i].live is .Some(p) { ready.push_linear(hub.links[p].share()) }
+        match b.kids[i].mode {
+            .Connecting | .Resolving => connecting = true,
+            .Idle => idle = true,
+            .Failure => errors.push(b.kids[i].error.clone()),
+            .Ready => {},
+        }
+    }
+    let mode: Mode = if ready.len() > 0 { .Ready } else if connecting { .Connecting } else if idle { .Idle } else if b.resolved { .Failure } else { .Resolving }
+    if mode == .Failure && errors.is_empty() { errors.push(b.error.clone()) }
+    std.sync.Mutex.with(c.st) { mut st =>
+        st.mode = mode
+        std.mem.swap(mut st.errors, mut errors)
+        std.mem.swap(mut st.ready, mut ready)
+        if st.waiting > 0 { c.gate.release(st.waiting); st.waiting = 0 }
+    }
+    Vec.drain_with(move ready) { move l => link_release(move l) }
+}

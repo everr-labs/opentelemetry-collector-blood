@@ -1,0 +1,167 @@
+/// Lookup tables over the schema rows, built at compile time.
+namespace otlp
+
+/// One field of one message. `order` is the marshal position, shared by the members of a oneof.
+/// `child` is a message id for K_MSG and an enum id for K_ENUM. `wire` is the unpacked wire type.
+priv struct Fld {
+    msg: u32
+    num: u32
+    wire: u32
+    kind: u32
+    flags: u32
+    child: u32
+    class: u32
+    order: u32
+    name: str
+    json: str
+    alt: str
+}
+
+priv struct EnumName {
+    set: u32
+    name: str
+    value: i32
+}
+
+priv const K_MSG: u32 = 1
+priv const K_STR: u32 = 2
+priv const K_BYTES: u32 = 3
+priv const K_ID16: u32 = 4
+priv const K_ID8: u32 = 5
+priv const K_IDP: u32 = 6
+priv const K_FIX64: u32 = 7
+priv const K_SFIX64: u32 = 8
+priv const K_DOUBLE: u32 = 9
+priv const K_FIX32: u32 = 10
+priv const K_U64: u32 = 11
+priv const K_I64: u32 = 12
+priv const K_U32: u32 = 13
+priv const K_I32: u32 = 14
+priv const K_ENUM: u32 = 15
+priv const K_BOOL: u32 = 16
+priv const K_SINT32: u32 = 17
+
+priv const F_REP: u32 = 1
+priv const F_ALWAYS: u32 = 2
+priv const F_ONEOF: u32 = 4
+priv const F_OPT: u32 = 8
+priv const F_REPLACE: u32 = 16
+
+// A tag entry packs a row: kind 0..5, order 5..10, flags 10..15, packed 15, class 16..18,
+// child 18..24, row + 1 24..32. Entry 0 means the tag needs the slow path.
+priv const T_REP: u32 = 1 << 10
+priv const T_ALWAYS: u32 = 2 << 10
+priv const T_ONEOF: u32 = 4 << 10
+priv const T_OPT: u32 = 8 << 10
+priv const T_REPLACE: u32 = 16 << 10
+priv const T_PACKED: u32 = 1 << 15
+
+@inline(always)
+priv fn t_kind(e: u32) -> u32 { e & 31 }
+
+@inline(always)
+priv fn t_order(e: u32) -> u32 { (e >> 5) & 31 }
+
+@inline(always)
+priv fn t_class(e: u32) -> u32 { (e >> 16) & 3 }
+
+@inline(always)
+priv fn t_child(e: u32) -> u32 { (e >> 18) & 63 }
+
+@inline(always)
+priv fn t_row(e: u32) -> u64 { ((e >> 24) - 1).to_u64() }
+
+priv const ROWS: u64 = 221
+
+/// The row at index `row`. Recursive functions read rows through this, because an unoptimized build
+/// copies the whole table into the frame that indexes it.
+@inline
+priv fn fld(row: u64) -> Fld { FIELDS[row] }
+
+priv fn entry_of(row: u64) -> u32 {
+    let f = FIELDS[row]
+    f.kind | (f.order << 5) | (f.flags << 10) | (f.class << 16) | (f.child << 18) | ((row.to_u32() + 1) << 24)
+}
+
+priv fn build_entries() -> [u32; 221] {
+    let t = [0u32; 221]
+    for i in 0..ROWS { t[i] = entry_of(i) }
+    t
+}
+
+/// The unpacked tag entry of each row.
+priv const ENTRY: [u32; 221] = build_entries()
+
+/// Whether a row is a repeated number, which has both a packed and an unpacked form.
+priv fn is_packable(row: u64) -> bool {
+    let f = FIELDS[row]
+    f.flags & F_REP != 0 && f.kind >= K_FIX64
+}
+
+priv fn build_tags() -> [u32; 14336] {
+    let t = [0u32; 14336]
+    for i in 0..ROWS {
+        let f = FIELDS[i]
+        if f.num < 16 {
+            let base = f.msg.to_u64() * 256 + f.num.to_u64() * 8
+            t[base + f.wire.to_u64()] = ENTRY[i]
+            if is_packable(i) { t[base + 2] = ENTRY[i] | T_PACKED }
+        }
+    }
+    t
+}
+
+/// Entry by message id * 256 + first tag byte.
+priv const TAGS: [u32; 14336] = build_tags()
+
+/// The slot of a field number in NUMS, or 0 when no message has that field.
+@inline(always)
+priv fn num_slot(num: u32) -> u64 {
+    if num <= 16 { num.to_u64() } else if num == 1000 { 17 } else { 0 }
+}
+
+priv fn build_nums() -> [u32; 1008] {
+    let t = [0u32; 1008]
+    for i in 0..ROWS {
+        let f = FIELDS[i]
+        t[f.msg.to_u64() * 18 + num_slot(f.num)] = ENTRY[i]
+    }
+    t
+}
+
+/// Entry by message id * 18 + num_slot.
+priv const NUMS: [u32; 1008] = build_nums()
+
+priv fn build_need() -> [u32; 56] {
+    let t = [0u32; 56]
+    for i in 0..ROWS {
+        let f = FIELDS[i]
+        if f.flags & F_ALWAYS != 0 { t[f.msg.to_u64()] |= 1 << f.order }
+    }
+    t
+}
+
+/// The orders pdata writes even when the value is empty, as a bit mask per message.
+priv const NEED: [u32; 56] = build_need()
+
+priv fn build_first() -> [u32; 57] {
+    let t = [0u32; 57]
+    for i in 0..ROWS { t[FIELDS[i].msg.to_u64() + 1] = i.to_u32() + 1 }
+    t
+}
+
+/// The first row of each message, whose rows end where those of the next one start. They are in
+/// marshal order.
+priv const FIRST: [u32; 57] = build_first()
+
+priv fn build_orders() -> [u32; 56] {
+    let t = [0u32; 56]
+    for i in 0..ROWS {
+        let f = FIELDS[i]
+        if f.order > t[f.msg.to_u64()] { t[f.msg.to_u64()] = f.order }
+    }
+    t
+}
+
+/// The number of marshal positions of each message.
+priv const ORDERS: [u32; 56] = build_orders()

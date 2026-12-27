@@ -1,0 +1,117 @@
+/// Tests for loading and for Go's renderings; the expected text is what Go prints.
+namespace yamlv4
+
+priv fn shown(src: str) -> str needs { std.test.Asserts } {
+    let v = load_ok(src)
+    "${go_type_name(v)} ${go_sprint(v)}"
+}
+
+test "plain scalars get Go's types" {
+    assert shown("12") == "int 12"
+    assert shown("0o17") == "int 15"
+    assert shown("017") == "int 15"
+    assert shown("0x1F") == "int 31"
+    assert shown("1_000") == "int 1000"
+    assert shown("9223372036854775808") == "uint64 9223372036854775808"
+    assert shown("18446744073709551616") == "float64 1.8446744073709552e+19"
+    assert shown("1.0") == "float64 1"
+    assert shown("1e6") == "float64 1e+06"
+    assert shown("-.inf") == "float64 -Inf"
+    assert shown("yes") == "string yes"
+    assert shown("True") == "bool true"
+    assert shown("1:20") == "string 1:20"
+    assert shown("2001-02-03") == "time.Time 2001-02-03 00:00:00 +0000 UTC"
+    assert shown("2001-02-03T04:05:06.7+01:30") == "time.Time 2001-02-03 04:05:06.7 +0130 +0130"
+    assert shown("~") == "<nil> <nil>"
+    assert shown("") == "<nil> <nil>"
+}
+
+test "only the first document counts" {
+    assert shown("a: 1\n---\nb: 2\n") == "map[string]interface {} map[a:1]"
+}
+
+test "byte order marks and UTF-16 are read" {
+    assert shown("\u{feff}a: 1") == "map[string]interface {} map[a:1]"
+    let wide: Vec<u8> = [0xFF, 0xFE, 'a', 0, ':', 0, ' ', 0, 0xE9, 0]
+    match try load(wide) {
+        .Ok(v) => assert go_sprint(v) == "map[a:é]"
+        .Err(_) => assert false
+    }
+}
+
+test "binary values may hold any bytes" {
+    let v = load_ok("a: !!binary /w==\n")
+    let .Some(a) = v.get("a") else {
+        assert false
+        return
+    }
+    assert a is .RawStr(_)
+    assert go_sprint_bytes(a) == [0xFF]
+    assert go_sprint(a) == "\u{fffd}"
+}
+
+test "equal instants print in Go's zone order" {
+    let src = "2001-01-01T03:00:00+03:00: c\n2001-01-01T01:00:00+01:00: b\n2001-01-01T00:00:00+00:00: l\n2001-01-01: a\n"
+    let utc = "2001-01-01 00:00:00 +0000 UTC"
+    assert go_sprint(load_ok(src))
+        == "map[$utc:a $utc:l 2001-01-01 01:00:00 +0100 +0100:b 2001-01-01 03:00:00 +0300 +0300:c]"
+}
+
+test "errors read as Go's do" {
+    let cases: [(str, str); 15] = [
+            ("a: 1\na: 2", "yaml: construct errors: line 2: mapping key \"a\" already defined at line 1"),
+            ("a: b: c", "yaml: line 1: mapping values are not allowed in this context"),
+            ("a: [1", "yaml: line 2: did not find expected ',' or ']'"),
+            ("\tb: 1", "yaml: line 1: found character that cannot start any token"),
+            ("a: *x", "yaml: line 1: unknown anchor 'x' referenced"),
+            ("a: &a [*a]", "yaml: line 1: anchor 'a' value contains itself"),
+            ("b: {<<: 1}", "yaml: line 1: map merge requires map or sequence of maps as the value"),
+            ("{[a]: 1}", "yaml: line 1: cannot use '[]interface {}{\"a\"}' as a map key; try decoding into yaml.Node"),
+            ("a: !!int x", "yaml: cannot construct !!str `x` as a !!int"),
+            ("a: 'b", "yaml: line 1: found unexpected end of stream"),
+            ("a: \"\\q\"", "yaml: line 1: found unknown escape character"),
+            ("a: \x01", "yaml: control characters are not allowed (value: 1)"),
+            ("- a\nb: 1", "yaml: line 2: did not find expected '-' indicator"),
+            ("%YAML 2.0\n---\na", "yaml: line 1: found incompatible YAML document"),
+            ("{1: a, 1: b, 2: c, 2: d}", "yaml: construct errors: line 1: mapping key \"1\" already defined at line 1; line 1: mapping key \"2\" already defined at line 1"),
+    ]
+    for i in 0..cases.len() { assert load_error(cases[i].0) == cases[i].1 }
+}
+
+test "nesting stops at the parser's depth limit" {
+    let open = std.text.repeat("[", 10001)
+    assert load_error(open) == "yaml: line 1: exceeded max depth of 10000"
+}
+
+test "alias chains may nest far deeper than one document level" {
+    let src: str = "- &a0 x\n"
+    for i in 1..7 {
+        src.push("- &a$i ")
+        src.push(std.text.repeat("[", 9990))
+        src.push("*a${i - 1}")
+        src.push(std.text.repeat("]", 9990))
+        src.push("\n")
+    }
+    let v = load_ok(src)
+    assert v.len() == 7
+    assert go_sprint(v).len() > 2 * 6 * 9990
+    assert marshal(v).len() > 2 * 6 * 9990
+}
+
+test "exponential aliasing is refused" {
+    let src: str = "a0: &a0 [x, x, x, x, x, x, x, x, x, x]\n"
+    for i in 1..10 {
+        src.push("a$i: &a$i [")
+        for _ in 0..10 { src.push("*a${i - 1}, ") }
+        src.push("]\n")
+    }
+    assert load_error(src) == "yaml: line 1: document contains excessive aliasing"
+}
+
+test "whole parts beyond 800 digits lose their magnitude, as in Go" {
+    let zeros = std.text.repeat("0", 900)
+    assert shown("1${zeros}e-900") == "float64 1e-101"
+    assert shown("1${std.text.repeat("0", 799)}e-799") == "float64 1"
+    assert shown("7${std.text.repeat("3", 900)}e-900") == "float64 7.333333333333333"
+    assert go_type_name(load_ok("1$zeros")) == "string"
+}

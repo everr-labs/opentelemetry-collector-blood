@@ -1,0 +1,140 @@
+/// Turning a typed config back into plain values, as `confmap.Conf.Marshal` does.
+namespace otelcol.conf
+
+pub const REDACTED: str = "[REDACTED]"
+
+/// Whether Go's `reflect.Value.IsZero` holds, which is what `omitempty` tests here.
+pub fn Schema.is_zero(s: Schema, c: Cfg) -> bool {
+    match s.types[c.ty].kind {
+        .Bool | .Int | .Uint => c.num == 0,
+        .Float => c.float.to_bits() == 0,
+        .Text => c.text == "",
+        .Ptr | .Slice | .Map | .Iface => c.nil,
+        .Struct => c.text == "" && !c.kids.any({ k => !s.is_zero(k) }),
+        .Optional => c.num == NONE && s.is_zero(c.kids[0]),
+    }
+}
+
+fn null_map() -> Any { .Map { nil: true, items: [] } }
+
+/// `Conf.Marshal` of `c` followed by `ToStringMap`. `reveal` keeps opaque strings readable, except
+/// inside optionals and the telemetry section, where the Go encoder drops that option.
+pub fn Schema.encode(s: Schema, c: Cfg, reveal: bool) -> Any {
+    let t: view Type = s.types[c.ty]
+    match t.kind {
+        .Bool => .Bool(c.num != 0),
+        .Int => {
+            if t.name == "configtelemetry.Level" { return .Str(telemetry_level_name(c.num).to_owned()) }
+            if t.name == "zapcore.Level" { return .Str(log_level_name(c.num)) }
+            if t.is_duration { .Duration(c.num) } else { .Int(c.num) }
+        },
+        .Uint => .Int(c.num),
+        .Float => .Float(c.float),
+        .Text => .Str(if t.to_text && !reveal { REDACTED } else { c.text.clone() }),
+        .Ptr => if c.nil { .Nil } else { s.encode(c.kids[0], reveal) },
+        .Iface => {
+            if c.kids.len() > 0 { return s.encode(c.kids[0], reveal) }
+            encode_any(c.any)
+        },
+        .Slice => .List { nil: c.nil, items: [s.encode(k, reveal) for k in c.kids] },
+        .Map => {
+            let items: Vec<Entry> = []
+            for i in 0..c.keys.len() { Entry.put(mut items, c.keys[i].clone(), s.encode(c.kids[i], reveal)) }
+            .Map { nil: c.nil, items: move items }
+        },
+        .Optional => {
+            let elem: view Type = s.types[t.elem]
+            if c.num == SOME { return tidy(s.encode(c.kids[0], false)) }
+            if elem.kind is .Struct && !elem.to_text { .Nil } else { null_map() }
+        },
+        .Struct => {
+            if t.to_text { return .Str(c.text.clone()) }
+            if !t.to_map { return encode_fields(s, c, reveal) }
+            let plain = tidy(encode_fields(s, c, false))
+            let path = if t.name == "migration.MetricsConfigV030" {
+                "readers.*.periodic.exporter.otlp.headers.*.value"
+            } else {
+                "processors.*.simple|batch.exporter.otlp.headers.*.value"
+            }
+            mask_path(move plain, path)
+        },
+    }
+}
+
+fn encode_fields(s: Schema, c: Cfg, reveal: bool) -> Any {
+    let t: view Type = s.types[c.ty]
+    let items: Vec<Entry> = []
+    for i in 0..t.fields.len() {
+        let f: view Field = t.fields[i]
+        if f.key == "-" || (f.omit_empty && s.is_zero(c.kids[i])) { continue }
+        let v = s.encode(c.kids[i], reveal)
+        if f.squash || f.remain {
+            match move v {
+                .Map { items: inner, .. } => for e in move inner {
+                    let Entry { key, val } = move e
+                    Entry.put(mut items, move key, move val)
+                },
+                _ => (),
+            }
+        } else {
+            let key = if f.untagged { std.text.lower(f.key) } else { f.key.clone() }
+            Entry.put(mut items, move key, move v)
+        }
+    }
+    .Map { nil: false, items: move items }
+}
+
+/// An untyped value: provider references inside it print as the struct that carries them.
+fn encode_any(a: Any) -> Any {
+    match a {
+        .Expanded { value, original } => {
+            let items: Vec<Entry> = []
+            Entry.put(mut items, "value", encode_any(value.view()))
+            Entry.put(mut items, "original", .Str(original.clone()))
+            .Map { nil: false, items: move items }
+        },
+        .List { nil, items } => .List { nil, items: [encode_any(v) for v in items] },
+        .Map { nil, items } => .Map {
+            nil,
+            items: [Entry { key: e.key.clone(), val: encode_any(e.val) } for e in items],
+        },
+        .Time(t) => .Str(t.rfc3339()),
+        _ => a.clone(),
+    }
+}
+
+/// A round trip through a `Conf`, which splits `a::b` keys.
+fn tidy(move a: Any) -> Any {
+    if !(a is .Map { nil: false, .. }) { return a }
+    Conf.from_map(a).to_any()
+}
+
+/// Overwrites what `path` names: `*` is every list element and `a|b` either key.
+fn mask_path(move a: Any, path: str) -> Any {
+    let dot = path.find(".") ?? path.len()
+    let next = cut(path, 0, dot)
+    let last = dot == path.len()
+    let rest = if last { "" } else { cut(path, dot + 1, path.len()) }
+    match move a {
+        .List { nil, items } => {
+            if next != "*" || last { return .List { nil, items: move items } }
+            let out: Vec<Any> = []
+            for v in move items { out.push(mask_path(move v, rest)) }
+            .List { nil, items: move out }
+        },
+        .Map { nil, items } => {
+            if next == "*" { return .Map { nil, items: move items } }
+            for key in next.split("|") {
+                let (i, hit) = slot(items, key)
+                if last {
+                    Entry.put(mut items, key.clone(), .Str(REDACTED))
+                } else if hit {
+                    let v = std.mem.replace(mut items[i].val, .Nil)
+                    items[i].val = mask_path(move v, rest)
+                }
+            }
+            .Map { nil, items: move items }
+        },
+        other => other,
+    }
+}

@@ -1,0 +1,419 @@
+/// gRPC on the server: request headers, message framing, status and trailers, after grpc-go
+/// v1.85's `operateHeaders`, `processRPC` and `writeStatus`.
+namespace wire
+
+priv const GRPC_CANCELLED: u32 = 1
+priv const GRPC_UNKNOWN: u32 = 2
+priv const GRPC_INVALID: u32 = 3
+priv const GRPC_DEADLINE: u32 = 4
+priv const GRPC_EXHAUSTED: u32 = 8
+priv const GRPC_UNIMPLEMENTED: u32 = 12
+priv const GRPC_INTERNAL: u32 = 13
+priv const GRPC_UNAVAILABLE: u32 = 14
+
+priv fn grpc_reserved(name: [u8]) -> bool {
+    if name.len() > 0 && name[0] == ':' { return true }
+    for r in RESERVED { if std.bytes.eq(name, r) { return true } }
+    false
+}
+
+priv const RESERVED: [str; 8] = [
+    "content-type", "user-agent", "grpc-message-type", "grpc-encoding", "grpc-message", "grpc-status", "grpc-timeout", "te",
+]
+
+/// `decodeTimeout`: nanoseconds, or the error text.
+priv fn decode_timeout(v: [u8]) -> Result<i64, str> {
+    if v.len() < 2 { return .Err("transport: timeout string is too short: ${quote(v)}") }
+    if v.len() > 9 { return .Err("transport: timeout string is too long: ${quote(v)}") }
+    let unit: i64 = match v[v.len() - 1] {
+        'H' => 3_600_000_000_000, 'M' => 60_000_000_000, 'S' => 1_000_000_000,
+        'm' => 1_000_000, 'u' => 1_000, 'n' => 1,
+        _ => return .Err("transport: timeout unit is not recognized: ${quote(v)}"),
+    }
+    let digits = v[0..v.len() - 1]
+    let .Some(n) = parse_decimal(digits) else {
+        return .Err("strconv.ParseUint: parsing ${quote(digits)}: invalid syntax")
+    }
+    if unit == 3_600_000_000_000 && n > 2_562_047 { return .Ok(std.i64.MAX) }
+    .Ok(n.to_i64() * unit)
+}
+
+/// `grpcutil.ContentSubtype`.
+priv fn grpc_subtype(v: [u8]) -> Option<[u8]> {
+    let base: u64 = 16
+    if !std.bytes.starts_with(v, "application/grpc") { return .None }
+    if v.len() == base { return .Some(v[base..base]) }
+    if v[base] == '+' || v[base] == ';' { return .Some(v[base + 1..v.len()]) }
+    .None
+}
+
+priv fn put_content_type(mut h: H2, mut tx: std.bytes.Bytes, subtype: str) {
+    if subtype.is_empty() { hpack_put(mut h.enc, mut tx, "content-type", "application/grpc", true) } else {
+        hpack_put(mut h.enc, mut tx, "content-type", "application/grpc+$subtype", true)
+    }
+}
+
+/// `writeEarlyAbort`: a refusal before the call exists.
+priv fn grpc_abort(mut h: H2, mut tx: std.bytes.Bytes, id: u32, subtype: str, status: str, code: u32, text: str, reset: bool) {
+    let start = open_headers(mut tx)
+    hpack_begin(mut h.enc, mut tx)
+    hpack_put(mut h.enc, mut tx, ":status", status, true)
+    put_content_type(mut h, mut tx, subtype)
+    hpack_put(mut h.enc, mut tx, "grpc-status", "$code", true)
+    let msg: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_grpc_message(mut msg, text)
+    hpack_put(mut h.enc, mut tx, "grpc-message", msg.view_of(), false)
+    seal_headers(mut tx, start, id, true, h.peer_frame)
+    if reset { put_rst(mut tx, id, H2_NO_ERROR) }
+}
+
+/// Handles a new stream's HEADERS.
+priv fn grpc_open(
+    mut h: H2, mut tx: std.bytes.Bytes, id: u32, ended: bool, peer: Peer, mut cx: Cx, core: Core,
+    handle: (Request, mut Reply) -> Verdict,
+) {
+    if id % 2 != 1 || id <= h.max_id {
+        // A second HEADERS on a live stream is a trailer block grpc-go also treats as illegal.
+        put_goaway(mut tx, h.max_id, H2_PROTOCOL, "received an illegal stream id: $id. headers frame: ${headers_frame_text(h.inp, id)}")
+        h.close = true
+        return
+    }
+    h.max_id = id
+    if h.inp.fields.truncated { put_rst(mut tx, id, H2_FRAME_SIZE); return }
+    if h.final_goaway { return }
+    let slot = st_open(mut h, id, !ended)
+    let fail_text: str = ""
+    let bad_type: str = ""
+    let is_grpc = false
+    let protocol_error = false
+    let timeout: i64 = -1
+    for i in 0..h.inp.fields.items.len() {
+        let name = field_name(h.inp.fields, i)
+        let value = field_value(h.inp.fields, i)
+        if std.bytes.eq(name, "content-type") {
+            match grpc_subtype(value) {
+                .Some(sub) => {
+                    is_grpc = true
+                    h.streams[slot].subtype.clear()
+                    h.streams[slot].subtype.push(owned(sub))
+                    let _ = h.streams[slot].head.headers.add_bytes(name, value)
+                },
+                .None => bad_type = owned(value),
+            }
+        } else if std.bytes.eq(name, "grpc-encoding") {
+            h.streams[slot].encoding.clear()
+            h.streams[slot].encoding.push(owned(value))
+        } else if std.bytes.eq(name, ":method") { h.streams[slot].head.method.push(owned(value)) } else if std.bytes.eq(name, ":path") {
+            h.streams[slot].head.path.push_utf8(value) catch { std.Malformed { .. } => h.streams[slot].head.path.push(owned(value)) }
+        } else if std.bytes.eq(name, "grpc-timeout") {
+            match decode_timeout(value) { .Ok(n) => timeout = n, .Err(e) => fail_text = "malformed grpc-timeout: $e" }
+        } else if std.bytes.eq(name, "connection") { protocol_error = true } else {
+            if grpc_reserved(name) && !std.bytes.eq(name, ":authority") && !std.bytes.eq(name, "user-agent") { continue }
+            if std.bytes.ends_with(name, "-bin") {
+                match decode_bin_header(value) {
+                    .Ok(raw) => { let _ = h.streams[slot].head.headers.add_bytes(name, raw) },
+                    .Err(bad) => fail_text = "malformed binary metadata ${quote(value)} in header ${quote(name)}: illegal base64 data at input byte $bad",
+                }
+            } else { let _ = h.streams[slot].head.headers.add_bytes(name, value) }
+        }
+    }
+    let authorities = h.streams[slot].head.headers.count(":authority")
+    let hosts = h.streams[slot].head.headers.count("host")
+    let subtype = h.streams[slot].subtype.clone()
+    if authorities > 1 || hosts > 1 {
+        grpc_abort(mut h, mut tx, id, subtype, "400", GRPC_INTERNAL, "num values of :authority: $authorities, num values of host: $hosts, both must only have 1 value as per HTTP/2 spec", !ended)
+        st_close(mut h, slot, mut cx, core)
+        return
+    }
+    if protocol_error { put_rst(mut tx, id, H2_PROTOCOL); st_close(mut h, slot, mut cx, core); return }
+    if !is_grpc {
+        grpc_abort(mut h, mut tx, id, subtype, "415", GRPC_INVALID, "invalid gRPC request content-type ${quote(bad_type)}", !ended)
+        st_close(mut h, slot, mut cx, core)
+        return
+    }
+    if !fail_text.is_empty() {
+        grpc_abort(mut h, mut tx, id, subtype, "400", GRPC_INTERNAL, fail_text, !ended)
+        st_close(mut h, slot, mut cx, core)
+        return
+    }
+    if authorities == 0 {
+        let host: str = (h.streams[slot].head.headers.get("host") ?? "").to_owned()
+        if hosts > 0 {
+            h.streams[slot].head.headers.remove("host")
+            h.streams[slot].head.headers.add(":authority", host)
+        }
+    } else if hosts > 0 { h.streams[slot].head.headers.remove("host") }
+    if authorities + hosts == 0 {
+        grpc_abort(mut h, mut tx, id, subtype, "400", GRPC_INTERNAL, "no host or :authority header present", !ended)
+        st_close(mut h, slot, mut cx, core)
+        return
+    }
+    if h.streams[slot].head.headers.get(":authority") is .Some(a) { let v = a.to_owned(); h.streams[slot].head.host.push(v) }
+    if core.params.max_streams > 0 && h.live > core.params.max_streams.to_u64() {
+        put_rst(mut tx, id, H2_REFUSED)
+        st_close(mut h, slot, mut cx, core)
+        return
+    }
+    if h.streams[slot].head.method != "POST" {
+        let m = quote(h.streams[slot].head.method)
+        grpc_abort(mut h, mut tx, id, subtype, "405", GRPC_INTERNAL, "Received a HEADERS frame with :method $m which should be POST", !ended)
+        st_close(mut h, slot, mut cx, core)
+        return
+    }
+    if timeout == 0 {
+        grpc_abort(mut h, mut tx, id, subtype, "200", GRPC_DEADLINE, "context deadline exceeded", !ended)
+        st_close(mut h, slot, mut cx, core)
+        return
+    }
+    if timeout > 0 {
+        h.streams[slot].has_timeout = true
+        h.streams[slot].deadline = after(cx.now, timeout)
+        h.stream_at = std.num.min(h.stream_at, h.streams[slot].deadline)
+    }
+    let refusal = method_refusal(core, h.streams[slot].head.path)
+    if refusal.is_empty() && !h.streams[slot].encoding.is_empty() && h.streams[slot].encoding != "identity" {
+        match grpc_coding(h.streams[slot].encoding) {
+            .Some(c) => h.streams[slot].coding = c,
+            .None => refusal = "grpc: Decompressor is not installed for grpc-encoding ${quote(h.streams[slot].encoding)}",
+        }
+    }
+    if !refusal.is_empty() { grpc_fail(mut h, mut tx, slot, GRPC_UNIMPLEMENTED, refusal, mut cx, core); return }
+    if core.head_phase {
+        match h2_call(mut h, slot, .Head, "", peer, mut cx, core, handle) {
+            .Done => { grpc_respond(mut h, mut tx, slot, mut cx, core); return },
+            .Block => return,
+            .Continue => (),
+        }
+    }
+    if ended { grpc_data(mut h, mut tx, slot, "", true, peer, mut cx, core, handle) }
+}
+
+/// Why a method name cannot be served; empty when it can.
+priv fn method_refusal(core: Core, path: str) -> str {
+    for m in core.methods { if m == path { return "" } }
+    let b: [u8] = path
+    if b.len() == 0 || b[0] != '/' { return "malformed method name: ${quote(b)}" }
+    let slash = b.rfind_byte('/') ?? 0
+    if slash == 0 { return "malformed method name: ${quote(b)}" }
+    let service = path[1..slash]
+    for m in core.methods {
+        if m.len() > slash && m[0..slash + 1] == path[0..slash + 1] { return "unknown method ${path[slash + 1..path.len()]} for service $service" }
+    }
+    "unknown service $service"
+}
+
+/// Takes request body bytes. Errors show as soon as they are certain; the call itself starts when
+/// the client has ended its side.
+priv fn grpc_data(
+    mut h: H2, mut tx: std.bytes.Bytes, slot: u64, data: [u8], ended: bool, peer: Peer, mut cx: Cx, core: Core,
+    handle: (Request, mut Reply) -> Verdict,
+) {
+    if h.streams[slot].busy || !ended || h.streams[slot].body.len() > 0 {
+        h.streams[slot].body.push_bytes(data)
+        if h.streams[slot].busy { return }
+        let whole = std.mem.replace(mut h.streams[slot].body, Vec.new())
+        let id = h.streams[slot].id
+        grpc_message(mut h, mut tx, slot, whole, ended, peer, mut cx, core, handle)
+        // The stream may be over, and its slot even taken again.
+        if h.streams[slot].used && h.streams[slot].id == id && !h.streams[slot].busy && h.streams[slot].body.len() == 0 { h.streams[slot].body = move whole }
+        return
+    }
+    grpc_message(mut h, mut tx, slot, data, true, peer, mut cx, core, handle)
+}
+
+@derive(Copy)
+priv enum Msg { Whole { len: u64 }, Short, Oversize { len: u64 } }
+
+@inline
+priv fn read_prefix(b: [u8], at: u64, max: u64) -> Msg {
+    if b.len() - at < 5 { return .Short }
+    let len = std.bytes.load_u32_be(b, at + 1).to_u64()
+    if len > max { return .Oversize { len } }
+    if b.len() - at - 5 < len { .Short } else { .Whole { len } }
+}
+
+priv struct MsgFault { code: u32, text: str }
+
+/// What is wrong with a whole message; a compressed one that is fine lands in `plain`.
+priv fn message_fault(flag: u8, coding: Coding, payload: [u8], max: u64, mut s: Scratch, mut plain: Vec<u8>) -> Option<MsgFault> {
+    if flag == 0 { return .None }
+    if flag > 1 { return .Some(MsgFault { code: GRPC_INTERNAL, text: "grpc: received unexpected payload format $flag" }) }
+    if coding == .Identity { return .Some(MsgFault { code: GRPC_INTERNAL, text: "grpc: compressed flag set with identity or empty encoding" }) }
+    match decode_body(coding, payload, max, mut s, mut plain) {
+        .Ok => .None,
+        .TooLarge => .Some(MsgFault { code: GRPC_EXHAUSTED, text: "grpc: received message after decompression larger than max $max" }),
+        .Open { text } => .Some(MsgFault { code: GRPC_INTERNAL, text: "grpc: failed to decompress the message: $text" }),
+        .Read { text } => .Some(MsgFault { code: GRPC_INTERNAL, text: "grpc: failed to read decompressed data: $text" }),
+    }
+}
+
+/// `serverStream.RecvMsg`: the first message is checked once it is complete, then what follows it.
+priv fn grpc_message(
+    mut h: H2, mut tx: std.bytes.Bytes, slot: u64, b: [u8], ended: bool, peer: Peer, mut cx: Cx, core: Core,
+    handle: (Request, mut Reply) -> Verdict,
+) {
+    let max = core.limit
+    let len: u64 = match read_prefix(b, 0, max) {
+        .Whole { len } => len,
+        .Oversize { len } => {
+            grpc_fail(mut h, mut tx, slot, GRPC_EXHAUSTED, "grpc: received message larger than max ($len vs. $max)", mut cx, core)
+            return
+        },
+        .Short => {
+            if ended {
+                let text = if b.len() == 0 { "cardinality violation: received no request message from non-client-streaming RPC" } else { "unexpected EOF" }
+                grpc_fail(mut h, mut tx, slot, GRPC_INTERNAL, text, mut cx, core)
+            }
+            return
+        },
+    }
+    let packed = b[0] != 0
+    let to = 5 + len
+    let coding = h.streams[slot].coding
+    if packed {
+        cx.plain.clear()
+        if message_fault(b[0], coding, b[5..to], max, mut cx.scratch, mut cx.plain) is .Some(f) { grpc_fail(mut h, mut tx, slot, f.code, f.text, mut cx, core); return }
+    }
+    if b.len() > to {
+        match read_prefix(b, to, max) {
+            .Whole { len: next } => {
+                let unused: Vec<u8> = []
+                let f = message_fault(b[to], coding, b[to + 5..to + 5 + next], max, mut cx.scratch, mut unused)
+                    ?? MsgFault { code: GRPC_INTERNAL, text: "cardinality violation: received multiple request messages for non-client-streaming RPC" }
+                grpc_fail(mut h, mut tx, slot, f.code, f.text, mut cx, core)
+                return
+            },
+            .Oversize { len } => {
+                grpc_fail(mut h, mut tx, slot, GRPC_EXHAUSTED, "grpc: received message larger than max ($len vs. $max)", mut cx, core)
+                return
+            },
+            .Short => { if ended { grpc_fail(mut h, mut tx, slot, GRPC_INTERNAL, "unexpected EOF", mut cx, core); return } },
+        }
+    }
+    if !ended {
+        if packed {
+            // From here on the message is a plain one.
+            let kept: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5 + cx.plain.len() + b.len() - to)
+            kept.push_byte(0)
+            kept.push_u32_be(cx.plain.len().to_u32())
+            kept.push_bytes(cx.plain)
+            kept.push_bytes(b[to..b.len()])
+            h.streams[slot].body = std.bytes.Bytes.into_vec(move kept)
+        }
+        return
+    }
+    if packed {
+        let plain = std.mem.replace(mut cx.plain, Vec.new())
+        let v = h2_call(mut h, slot, .Call, plain, peer, mut cx, core, handle)
+        cx.plain = move plain
+        if v == .Done { grpc_respond(mut h, mut tx, slot, mut cx, core) }
+        return
+    }
+    if h2_call(mut h, slot, .Call, b[5..to], peer, mut cx, core, handle) == .Done { grpc_respond(mut h, mut tx, slot, mut cx, core) }
+}
+
+/// `checkForHeaderListSize` for both header blocks of an answer.
+priv fn grpc_lists_too_long(max: u64, r: Reply, code: str, msg: [u8], subtype: str, encoding: str, split: bool) -> bool {
+    let head: u64 = 7 + 3 + 32 + 12 + 16 + (if subtype.is_empty() { 0 } else { subtype.len() + 1 }) + 32
+    if !encoding.is_empty() { head += 13 + encoding.len() + 32 }
+    head += metadata_size(r.headers)
+    let tail: u64 = 11 + code.len() + 32 + 12 + msg.len() + 32 + metadata_size(r.trailers)
+    if !r.details.is_empty() { tail += 23 + encode_bin_header(r.details).len() + 32 }
+    if split { head > max || tail > max } else { head + tail > max }
+}
+
+priv fn metadata_size(list: HeaderList) -> u64 {
+    let n: u64 = 0
+    for i in 0..list.len() {
+        if grpc_reserved(list.name(i)) { continue }
+        n += list.name(i).len() + 32 + (if list.name(i).ends_with("-bin") { encode_bin_header(list.value(i)).len() } else { list.value(i).len() })
+    }
+    n
+}
+
+priv fn grpc_fail(mut h: H2, mut tx: std.bytes.Bytes, slot: u64, code: u32, text: str, mut cx: Cx, core: Core) {
+    reply_clear(mut cx.reply)
+    cx.reply.fail_with(code, text)
+    grpc_respond(mut h, mut tx, slot, mut cx, core)
+}
+
+/// Adds metadata, base64 for `-bin` names, leaving out what the protocol owns.
+priv fn put_metadata(mut e: HpackEncoder, mut tx: std.bytes.Bytes, list: HeaderList) {
+    for i in 0..list.len() {
+        let name: view str = list.name(i)
+        if grpc_reserved(name) { continue }
+        let b: [u8] = name
+        let upper = false
+        for c in b { if std.text.is_ascii_upper(c) { upper = true } }
+        let low: str = if upper { std.text.ascii_lower_str(name.to_owned()) } else { "" }
+        let key: view str = if upper { low[0..low.len()] } else { name }
+        if key.ends_with("-bin") { hpack_put(mut e, mut tx, key, encode_bin_header(list.value(i)), false) } else { hpack_put(mut e, mut tx, key, list.value(i), true) }
+    }
+}
+
+/// Sends `cx.reply` as the call's answer.
+priv fn grpc_respond(mut h: H2, mut tx: std.bytes.Bytes, slot: u64, mut cx: Cx, core: Core) {
+    h.strike_reset = true
+    let id = h.streams[slot].id
+    let r = std.mem.replace(mut cx.reply, reply_new())
+    let code = "${r.code}"
+    let msg: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_grpc_message(mut msg, r.message)
+    let coding = h.streams[slot].coding
+    let subtype = std.mem.replace(mut h.streams[slot].subtype, "")
+    // A failure with header metadata still sends that in a block of its own, before the trailers.
+    let with_body = r.code == 0
+    let split = with_body || r.headers.len() > 0
+    if h.peer_list != std.u64.MAX && grpc_lists_too_long(h.peer_list, r, code, msg.view_of(), subtype, if with_body && coding != .Identity { h.streams[slot].encoding[0..h.streams[slot].encoding.len()] } else { "" }, split) {
+        put_rst(mut tx, id, H2_INTERNAL)
+        cx.reply = move r
+        st_close(mut h, slot, mut cx, core)
+        return
+    }
+    let start = open_headers(mut tx)
+    hpack_begin(mut h.enc, mut tx)
+    hpack_put(mut h.enc, mut tx, ":status", "200", true)
+    put_content_type(mut h, mut tx, subtype)
+    if with_body && coding != .Identity { hpack_put(mut h.enc, mut tx, "grpc-encoding", h.streams[slot].encoding, true) }
+    put_metadata(mut h.enc, mut tx, r.headers)
+    h.streams[slot].subtype = move subtype
+    if split && !with_body {
+        seal_headers(mut tx, start, id, false, h.peer_frame)
+        start = open_headers(mut tx)
+        hpack_begin(mut h.enc, mut tx)
+    }
+    if !with_body {
+        hpack_put(mut h.enc, mut tx, "grpc-status", code, true)
+        hpack_put(mut h.enc, mut tx, "grpc-message", msg.view_of(), false)
+        if !r.details.is_empty() { hpack_put(mut h.enc, mut tx, "grpc-status-details-bin", encode_bin_header(r.details), false) }
+        put_metadata(mut h.enc, mut tx, r.trailers)
+        seal_headers(mut tx, start, id, true, h.peer_frame)
+        cx.reply = move r
+        st_finish(mut h, mut tx, slot, mut cx, core)
+        return
+    }
+    seal_headers(mut tx, start, id, false, h.peer_frame)
+    h.streams[slot].has_tail = true
+    h.streams[slot].tail.clear()
+    h.streams[slot].tail.add("grpc-status", code)
+    h.streams[slot].tail.add("grpc-message", msg.view_of())
+    for i in 0..r.trailers.len() {
+        let name = std.text.ascii_lower_str(r.trailers.name(i).to_owned())
+        if grpc_reserved(name) { continue }
+        if name.ends_with("-bin") { h.streams[slot].tail.add(name, encode_bin_header(r.trailers.value(i))) } else { h.streams[slot].tail.add(name, r.trailers.value(i)) }
+    }
+    let prefix: [u8; 5] = [0; 5]
+    if coding != .Identity && r.body.len() > 0 {
+        let packed = std.mem.replace(mut cx.packed, Vec.new())
+        packed.clear()
+        encode_body(coding, 0, r.body.view_of(), mut cx.scratch, mut packed)
+        prefix[0] = 1
+        std.bytes.store_u32_be_slice(mut prefix, 1, packed.len().to_u32())
+        st_send(mut h, mut tx, slot, prefix, packed, mut cx, core)
+        cx.packed = move packed
+    } else {
+        std.bytes.store_u32_be_slice(mut prefix, 1, r.body.len().to_u32())
+        st_send(mut h, mut tx, slot, prefix, r.body.view_of(), mut cx, core)
+    }
+    cx.reply = move r
+}

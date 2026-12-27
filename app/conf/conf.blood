@@ -1,0 +1,314 @@
+/// A configuration tree addressed by `a::b::c` paths, with the merge rules of `confmap.Conf`.
+namespace otelcol.conf
+
+pub struct ConfErr {
+    pub msg: str
+    /// Whether a list of errors sits anywhere inside, which changes how callers introduce it.
+    pub joined: bool = false
+}
+
+pub struct Conf {
+    /// Built from a nil map: the key was present without a value.
+    pub nil: bool = false
+    pub root: Vec<Entry> = []
+}
+
+const DELIM: str = "::"
+
+/// Turns non-string keys into text, in maps and in maps directly inside lists.
+fn string_keys(move a: Any) -> Any {
+    match move a {
+        .LooseMap { items } => {
+            let out: Vec<Entry> = []
+            for e in move items {
+                let LooseEntry { key, val } = move e
+                Entry.put(mut out, key.format(), string_keys(move val))
+            }
+            .Map { nil: false, items: move out }
+        },
+        .Map { nil, items } => {
+            let out: Vec<Entry> = Vec.with_capacity(items.len())
+            for e in move items {
+                let Entry { key, val } = move e
+                out.push(Entry { key: move key, val: string_keys(move val) })
+            }
+            .Map { nil, items: move out }
+        },
+        .List { nil, items } => {
+            let out: Vec<Any> = Vec.with_capacity(items.len())
+            for v in move items {
+                out.push(if v is .LooseMap { .. } | .Map { .. } { string_keys(move v) } else { move v })
+            }
+            .List { nil, items: move out }
+        },
+        other => other,
+    }
+}
+
+fn flatten(items: [Entry], prefix: str, mut out: Vec<Entry>) {
+    for e in items {
+        let key = if prefix == "" { e.key.clone() } else { "${prefix}::${e.key}" }
+        if e.val is .Map { items: inner, .. } && inner.len() > 0 {
+            flatten(inner, key, mut out)
+        } else {
+            Entry.put(mut out, move key, e.val.clone())
+        }
+    }
+}
+
+/// Takes the map out of `val`, or an empty one when it holds anything else.
+fn take_map(mut val: Any) -> Vec<Entry> {
+    match move std.mem.replace(mut val, .Nil) {
+        .Map { items, .. } => items,
+        _ => [],
+    }
+}
+
+/// Sets `path` in the tree, replacing any non-map found on the way.
+fn set_path(mut items: Vec<Entry>, path: str, move val: Any) {
+    let at = path.find(DELIM) ?? path.len()
+    let head: view str = path[..at]
+    if at == path.len() {
+        Entry.put(mut items, head.to_owned(), move val)
+        return
+    }
+    let (i, hit) = slot(items, head)
+    if !hit { Entry.put(mut items, head.to_owned(), .Nil) }
+    let inner = take_map(mut items[i].val)
+    set_path(mut inner, path[at + 2..], move val)
+    items[i].val = .Map { nil: false, items: move inner }
+}
+
+/// Splits every `a::b` key into nested maps.
+fn split_keys(items: [Entry]) -> Vec<Entry> {
+    let flat: Vec<Entry> = []
+    flatten(items, "", mut flat)
+    let out: Vec<Entry> = []
+    for e in move flat {
+        let Entry { key, val } = move e
+        set_path(mut out, key, move val)
+    }
+    out
+}
+
+pub fn Conf.new() -> Conf { Conf {} }
+
+pub fn Conf.from_entries(move items: Vec<Entry>) -> Conf {
+    let whole = string_keys(.Map { nil: false, items: move items })
+    match move whole {
+        .Map { items: inner, .. } => Conf { root: split_keys(inner) },
+        _ => Conf {},
+    }
+}
+
+/// A conf over `a`, which must be a map; a nil map gives a nil conf.
+pub fn Conf.from_map(a: Any) -> Conf {
+    match a {
+        .Map { nil, items } => if nil { Conf { nil: true } } else { Conf.from_entries(items.clone()) },
+        _ => Conf { nil: true },
+    }
+}
+
+/// Every leaf path in byte order. Empty maps are leaves.
+pub fn Conf.keys(c: Conf) -> Vec<str> {
+    let flat: Vec<Entry> = []
+    flatten(c.root, "", mut flat)
+    [e.key.clone() for e in flat]
+}
+
+fn lookup(items: [Entry], path: str) -> Option<view Any> {
+    let at = path.find(DELIM) ?? path.len()
+    let head: view str = path[..at]
+    let (i, hit) = slot(items, head)
+    if !hit { return .None }
+    if at == path.len() { return .Some(items[i].val) }
+    match items[i].val {
+        .Map { items: inner, .. } => lookup(inner, path[at + 2..]),
+        _ => .None,
+    }
+}
+
+pub fn Conf.get(c: Conf, path: str) -> Option<view Any> { lookup(c.root, path) }
+
+pub fn Conf.is_set(c: Conf, path: str) -> bool { lookup(c.root, path).is_some() }
+
+fn remove_path(mut items: Vec<Entry>, path: str) {
+    let at = path.find(DELIM) ?? path.len()
+    let head: view str = path[..at]
+    let (i, hit) = slot(items, head)
+    if !hit { return }
+    let gone = at == path.len()
+    if !gone && items[i].val is .Map { .. } {
+        let inner = take_map(mut items[i].val)
+        remove_path(mut inner, path[at + 2..])
+        gone = inner.len() == 0
+        items[i].val = .Map { nil: false, items: move inner }
+    }
+    if gone {
+        let _ = try items.remove(i)
+    }
+}
+
+/// Removes `path`, and any parent left empty by it.
+pub fn Conf.delete(mut c: Conf, path: str) { remove_path(mut c.root, path) }
+
+fn merge_into(mut dest: Vec<Entry>, move src: Vec<Entry>) {
+    for e in move src {
+        let Entry { key, val } = move e
+        let (i, hit) = slot(dest, key)
+        if hit && val is .Map { .. } && dest[i].val is .Map { .. } {
+            let to = take_map(mut dest[i].val)
+            merge_into(mut to, take_map(mut val))
+            dest[i].val = .Map { nil: false, items: move to }
+        } else {
+            Entry.put(mut dest, move key, move val)
+        }
+    }
+}
+
+/// Merges `src` over `c`: maps combine key by key, everything else is replaced.
+pub fn Conf.merge(mut c: Conf, move src: Conf) {
+    c.nil = c.nil && src.nil
+    let Conf { root, .. } = move src
+    merge_into(mut c.root, move root)
+}
+
+fn appends(path: str) -> bool {
+    if path == "service::extensions" { return true }
+    if !path.starts_with("service::") { return false }
+    let rest: view str = path["service::".len()..]
+    rest.ends_with("::receivers") || rest.ends_with("::exporters")
+}
+
+/// [[Conf.merge]] under `confmap.enableMergeAppendOption`: component lists of the service section
+/// are joined, keeping the first occurrence of each element.
+pub fn Conf.merge_append(mut c: Conf, move src: Conf) {
+    let joined: Vec<Entry> = []
+    let flat: Vec<Entry> = []
+    let from = sanitize(.Map { nil: false, items: src.root.clone() })
+    if from is .Map { items, .. } { flatten(items, "", mut flat) }
+    for e in flat {
+        if !appends(e.key) { continue }
+        let .List { items: more, .. } = e.val else { continue }
+        let .Some(.List { items: have, .. }) = c.get(e.key) else { continue }
+        let all: Vec<Any> = have.clone()
+        for v in more {
+            if !all.any({ x => x.same(v) }) { all.push(v.clone()) }
+        }
+        joined.push(Entry { key: e.key.clone(), val: Any.list(move all) })
+    }
+    for e in move joined {
+        let Entry { key, val } = move e
+        Entry.put(mut flat, move key, move val)
+    }
+    let nil = src.nil
+    c.merge(Conf { nil, root: split_keys(flat) })
+}
+
+/// The whole tree as a value; nil when the conf is.
+pub fn Conf.to_any(c: Conf) -> Any { .Map { nil: c.nil, items: c.root.clone() } }
+
+/// `Conf.Sub`: the section under `key`.
+pub fn Conf.sub(c: Conf, key: str) -> Conf fails { ConfErr } {
+    let .Some(found) = c.get(key) else { return Conf { nil: true } }
+    let data: view Any = if found is .Expanded { value, .. } { value.view() } else { found }
+    match data {
+        .Nil => Conf { nil: true },
+        .Map { .. } => Conf.from_map(data),
+        _ => fail ConfErr {
+            msg: "unexpected sub-config value kind for key:$key value:${data.format()} kind:${data.kind_name()}"
+        },
+    }
+}
+
+/// Replaces every provider reference by its parsed value.
+pub fn sanitize(a: Any) -> Any {
+    match a {
+        .Expanded { value, .. } => value.view().to_owned(),
+        .List { nil, items } => .List { nil, items: [sanitize(v) for v in items] },
+        .Map { nil, items } => .Map {
+            nil,
+            items: [Entry { key: e.key.clone(), val: sanitize(e.val) } for e in items],
+        },
+        _ => a.clone(),
+    }
+}
+
+/// `reflect.DeepEqual` over values.
+pub fn Any.same(a: Any, b: Any) -> bool {
+    match a {
+        .Nil => b is .Nil,
+        .Bool(x) => b is .Bool(y) && x == y,
+        .Int(x) => b is .Int(y) && x == y,
+        .Int64(x) => b is .Int64(y) && x == y,
+        .Uint64(x) => b is .Uint64(y) && x == y,
+        .Float(x) => b is .Float(y) && x == y,
+        .Str(x) => b is .Str(y) && x == y,
+        .Time(x) => b is .Time(y) && x == y,
+        .Duration(x) => b is .Duration(y) && x == y,
+        .List { nil, items } => {
+            let .List { nil: n2, items: other } = b else { return false }
+            if nil != n2 || items.len() != other.len() { return false }
+            for i in 0..items.len() { if !items[i].same(other[i]) { return false } }
+            true
+        },
+        .Map { nil, items } => {
+            let .Map { nil: n2, items: other } = b else { return false }
+            if nil != n2 || items.len() != other.len() { return false }
+            for i in 0..items.len() {
+                if items[i].key != other[i].key || !items[i].val.same(other[i].val) { return false }
+            }
+            true
+        },
+        .LooseMap { items } => {
+            let .LooseMap { items: other } = b else { return false }
+            if items.len() != other.len() { return false }
+            for i in 0..items.len() {
+                if !items[i].key.same(other[i].key) || !items[i].val.same(other[i].val) { return false }
+            }
+            true
+        },
+        .Expanded { value, original } => {
+            let .Expanded { value: v2, original: o2 } = b else { return false }
+            original == o2 && value.view().same(v2.view())
+        },
+    }
+}
+
+fn leaf(key: str, move val: Any) -> Entry { Entry { key: key.clone(), val: move val } }
+
+test "nested keys split and merge" {
+    let c = Conf.from_entries([leaf("a::b", .Int(1)), leaf("a::c::d", .Int(2)), leaf("e", .Nil)])
+    let keys = c.keys()
+    assert keys.len() == 3
+    assert keys[0] == "a::b" && keys[1] == "a::c::d" && keys[2] == "e"
+    c.merge(Conf.from_entries([leaf("a::c", .Str("x")), leaf("a::z", .Bool(true))]))
+    assert c.is_set("a::c") && !c.is_set("a::c::d")
+    assert c.get("a::b") is .Some(.Int(1))
+    c.delete("a::c")
+    c.delete("a::z")
+    c.delete("a::b")
+    assert !c.is_set("a")
+}
+
+test "sub keeps the nil distinction" {
+    let c = Conf.from_entries([leaf("a", .Nil), leaf("b", Any.empty_map()), leaf("c", .Int(4))])
+    assert c.sub("a")?.nil
+    assert !c.sub("b")?.nil
+    assert c.sub("missing")?.nil
+    match (try c.sub("c")) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.msg == "unexpected sub-config value kind for key:c value:4 kind:int",
+    }
+}
+
+test "append merge joins component lists" {
+    let c = Conf.from_entries([leaf("service::pipelines::traces::receivers", Any.list([.Str("a"), .Str("b")]))])
+    c.merge_append(Conf.from_entries([leaf("service::pipelines::traces::receivers", Any.list([.Str("b"), .Str("c")]))]))
+    let .Some(.List { items, .. }) = c.get("service::pipelines::traces::receivers") else {
+        assert false
+        return
+    }
+    assert items.len() == 3
+    assert items[2].same(.Str("c"))
+}

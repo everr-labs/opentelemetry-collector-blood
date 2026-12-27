@@ -1,0 +1,425 @@
+/// URLs the way Go's `net/url` reads and writes them, and the proxy rules of `httpproxy`.
+namespace wire
+
+priv struct Url {
+    scheme: str, has_user: bool, user: str, has_password: bool, password: str,
+    /// Host and port as written, unescaped.
+    host: str,
+    path: str,
+    /// The path as it goes on the wire.
+    raw_path: str,
+    has_query: bool, query: str, opaque: str,
+    /// Escaped.
+    fragment: str,
+}
+
+priv fn url_new() -> Url {
+    Url { scheme: "", has_user: false, user: "", has_password: false, password: "", host: "", path: "", raw_path: "", has_query: false, query: "", opaque: "", fragment: "" }
+}
+
+@derive(Copy, Eq)
+priv enum UrlPart { Path, Host, Zone, User, Fragment }
+
+/// Whether a byte stands for itself in a part of a URL, as in Go's encoding table.
+priv fn url_plain(c: u8, part: UrlPart) -> bool {
+    if is_alnum(c) || c == '-' || c == '_' || c == '.' || c == '~' { return true }
+    match part {
+        .Path => c == '$' || c == '&' || c == '+' || c == ',' || c == '/' || c == ':' || c == ';' || c == '=' || c == '@',
+        .User => c == '$' || c == '&' || c == '+' || c == ',' || c == ';' || c == '=',
+        .Fragment => {
+            for x in b"$&+,/:;=?@!()*" { if c == x { return true } }
+            false
+        },
+        .Host | .Zone => {
+            for x in b"!$&'()*+,;=:[]<>\"" { if c == x { return true } }
+            false
+        },
+    }
+}
+
+priv fn url_unescape(s: [u8], part: UrlPart) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if c == '%' {
+            let hi: Option<u8> = if i + 2 < s.len() { std.enc.hex_nibble(s[i + 1]) } else { .None }
+            let lo: Option<u8> = if i + 2 < s.len() { std.enc.hex_nibble(s[i + 2]) } else { .None }
+            let shown = s[i..std.num.min<u64>(i + 3, s.len())]
+            let .Some(h) = hi else { fail config_error("invalid URL escape ${quote(shown)}") }
+            let .Some(l) = lo else { fail config_error("invalid URL escape ${quote(shown)}") }
+            let v = (h << 4) | l
+            if part == .Host && h < 8 && v != '%' { fail config_error("invalid URL escape ${quote(shown)}") }
+            if part == .Zone && v != '%' && v != ' ' && !url_plain(v, .Host) { fail config_error("invalid URL escape ${quote(shown)}") }
+            out.push(v)
+            i += 3
+            continue
+        }
+        if (part == .Host || part == .Zone) && c < 0x80 && !url_plain(c, part) {
+            fail config_error("invalid character ${quote(s[i..i + 1])} in host name")
+        }
+        out.push(c)
+        i += 1
+    }
+    out
+}
+
+priv fn url_escape(s: [u8], part: UrlPart) -> str {
+    let out: str = ""
+    for c in s {
+        if url_plain(c, part) { out.push_byte(c) } else {
+            out.push("%")
+            let hex = "0123456789ABCDEF"
+            let digits: [u8] = hex
+            out.push_byte(digits[(c >> 4).to_u64()])
+            out.push_byte(digits[(c & 15).to_u64()])
+        }
+    }
+    out
+}
+
+priv fn url_failure(raw: str, why: str) -> Error { config_error("parse ${quote(raw)}: $why") }
+
+/// `url.Parse`, or `url.ParseRequestURI` when `as_request`.
+priv fn parse_url(raw: str, as_request: bool) -> Url fails { Error } {
+    try {
+        let u = parse_url_parts(raw, as_request)?
+        let b: [u8] = raw
+        let hash = b.find_byte(0, b.len(), '#')
+        if !as_request && hash < b.len() {
+            let f = b[hash + 1..b.len()]
+            let plain = url_unescape(f, .Fragment)?
+            let keep = true
+            for c in f { if !url_plain(c, .Fragment) && c != '\'' && c != '[' && c != ']' && c != '%' { keep = false } }
+            u.fragment = if keep { owned(f) } else { url_escape(plain, .Fragment) }
+        }
+        u
+    } catch { Error { text, .. } => fail url_failure(raw, text) }
+}
+
+priv fn parse_url_parts(raw: str, as_request: bool) -> Url fails { Error } {
+    let all: [u8] = raw
+    let b = if as_request { all } else { all[0..all.find_byte(0, all.len(), '#')] }
+    for c in b { if c < 0x20 || c == 0x7f { fail config_error("net/url: invalid control character in URL") } }
+    if b.len() == 0 && as_request { fail config_error("empty url") }
+    let u = url_new()
+    if std.bytes.eq(b, "*") { u.path = "*"; u.raw_path = "*"; return u }
+    let from: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        if std.text.is_ascii_alpha(c) { continue }
+        if (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.' { if i == 0 { break }; continue }
+        if c == ':' {
+            if i == 0 { fail config_error("missing protocol scheme") }
+            u.scheme = std.text.ascii_lower_str(owned(b[0..i]))
+            from = i + 1
+        }
+        break
+    }
+    let ask = b.find_byte(from, b.len(), '?')
+    if ask < b.len() { u.has_query = true; u.query = owned(b[ask + 1..b.len()]) }
+    let rest = b[from..ask]
+    if rest.len() == 0 || rest[0] != '/' {
+        if !u.scheme.is_empty() { u.opaque = owned(rest); return u }
+        if as_request { fail config_error("invalid URI for request") }
+        let slash = rest.find_byte(0, rest.len(), '/')
+        if rest.find_byte(0, slash, ':') < slash { fail config_error("first path segment in URL cannot contain colon") }
+    }
+    let triple = rest.len() >= 3 && rest[1] == '/' && rest[2] == '/'
+    if (!u.scheme.is_empty() || (!as_request && !triple)) && rest.len() >= 2 && rest[0] == '/' && rest[1] == '/' {
+        let end = rest.find_byte(2, rest.len(), '/')
+        parse_authority(rest[2..end], mut u)?
+        set_url_path(rest[end..rest.len()], mut u)?
+        return u
+    }
+    set_url_path(rest, mut u)?
+    u
+}
+
+priv fn set_url_path(p: [u8], mut u: Url) fails { Error } {
+    let plain = url_unescape(p, .Path)?
+    let keep = true
+    for c in p {
+        let extra = c == '!' || c == '\'' || c == '(' || c == ')' || c == '*' || c == '[' || c == ']' || c == '%'
+        if !extra && !url_plain(c, .Path) { keep = false }
+    }
+    u.raw_path = if keep { owned(p) } else { url_escape(plain, .Path) }
+    u.path = owned(plain)
+}
+
+priv fn parse_authority(a: [u8], mut u: Url) fails { Error } {
+    let from: u64 = 0
+    if a.rfind_byte('@') is .Some(at) {
+        for c in a[0..at] {
+            let mark = false
+            for x in b"-._:~!$&'()*+,;=%@" { if c == x { mark = true } }
+            if !mark && !is_alnum(c) { fail config_error("net/url: invalid userinfo") }
+        }
+        let colon = a.find_byte(0, at, ':')
+        u.has_user = true
+        u.user = owned(url_unescape(a[0..colon], .User)?)
+        if colon < at { u.has_password = true; u.password = owned(url_unescape(a[colon + 1..at], .User)?) }
+        from = at + 1
+    }
+    let h = a[from..a.len()]
+    if h.rfind_byte('[') is .Some(open) {
+        if open > 0 { fail config_error("invalid IP-literal") }
+        let .Some(shut) = h.rfind_byte(']') else { fail config_error("missing ']' in host") }
+        let port = h[shut + 1..h.len()]
+        if !valid_url_port(port) { fail config_error("invalid port ${quote(port)} after host") }
+        let inner = h[1..shut]
+        let zone = inner.find(0, inner.len(), "%25")
+        let name = url_unescape(inner[0..zone], .Host)?
+        name.push_bytes(url_unescape(inner[zone..inner.len()], .Zone)?)
+        let text: [u8] = name
+        let bare = owned(text[0..text.find_byte(0, text.len(), '%')])
+        let ok = try { let _ = std.sys.Ipv6Addr.parse(bare)?; true } catch { std.Malformed { .. } => false }
+        if !ok {
+            let v4 = try { let _ = std.sys.Ipv4Addr.parse(bare)?; true } catch { std.Malformed { .. } => false }
+            if v4 { fail config_error("invalid IP-literal") }
+            fail config_error("invalid host: ParseAddr(${quote(name)}): unable to parse IP")
+        }
+        u.host = "[${owned(name)}]${owned(port)}"
+        return
+    }
+    let first = h.find_byte(0, h.len(), ':')
+    if first < h.len() {
+        let at = first
+        if u.scheme != "http" && u.scheme != "https" { at = h.rfind_byte(':') ?? first }
+        if !valid_url_port(h[at..h.len()]) { fail config_error("invalid port ${quote(h[at..h.len()])} after host") }
+    }
+    u.host = owned(url_unescape(h, .Host)?)
+}
+
+/// Empty, or a colon and digits.
+priv fn valid_url_port(p: [u8]) -> bool {
+    if p.len() == 0 { return true }
+    if p[0] != ':' { return false }
+    for c in p[1..p.len()] { if c < '0' || c > '9' { return false } }
+    true
+}
+
+/// `URL.Hostname` and `URL.Port`.
+priv fn url_host_port(u: Url) -> (str, str) {
+    let b: [u8] = u.host
+    let end = b.len()
+    let port: str = ""
+    if b.rfind_byte(':') is .Some(at) {
+        if valid_url_port(b[at..b.len()]) { port = u.host[at + 1..b.len()].clone(); end = at }
+    }
+    let from: u64 = 0
+    if end >= 2 && b[0] == '[' && b[end - 1] == ']' { from = 1; end -= 1 }
+    (u.host[from..end].clone(), port)
+}
+
+/// The URL in full, with any password replaced the way `http.Client` errors show it.
+priv fn url_text(u: Url, hide: bool) -> str {
+    let out: str = ""
+    if !u.scheme.is_empty() { out.push("${u.scheme}:") }
+    if !u.opaque.is_empty() { out.push(u.opaque) } else {
+        if !u.scheme.is_empty() || !u.host.is_empty() || u.has_user {
+            if !u.host.is_empty() || !u.path.is_empty() || u.has_user { out.push("//") }
+            if u.has_user {
+                out.push(url_escape(u.user, .User))
+                if u.has_password { out.push(":"); out.push(if hide { "***" } else { url_escape(u.password, .User) }) }
+                out.push("@")
+            }
+            out.push(url_escape(u.host, .Host))
+        }
+        if !u.path.is_empty() && !u.path.starts_with("/") && !u.host.is_empty() { out.push("/") }
+        out.push(u.raw_path)
+    }
+    if u.has_query { out.push("?${u.query}") }
+    if !u.fragment.is_empty() { out.push("#${u.fragment}") }
+    out
+}
+
+/// `URL.RequestURI`.
+priv fn request_uri(u: Url) -> str {
+    let out = if !u.opaque.is_empty() {
+        if u.opaque.starts_with("//") { "${u.scheme}:${u.opaque}" } else { u.opaque.clone() }
+    } else if u.raw_path.is_empty() { "/" } else { u.raw_path.clone() }
+    if u.has_query { out.push("?${u.query}") }
+    out
+}
+
+/// The host with a port, `canonicalAddr` in `net/http` and `httpproxy`.
+priv fn canonical_addr(u: Url) -> str {
+    let (host, port) = url_host_port(u)
+    if port.is_empty() {
+        port = match u.scheme { "http" => "80", "https" => "443", "socks5" | "socks5h" => "1080", _ => "" }
+    }
+    join_host_port(host, port)
+}
+
+// ---- proxies from the environment ----
+
+priv fn env_any(names: Vec<str>) -> str needs { Sys } {
+    for n in names {
+        let name = c_text(n)
+        if Sys.getenv(name) is .Some(v) {
+            let text = v.to_str() catch { std.Malformed { .. } => "" }
+            if !text.is_empty() { return text }
+        }
+    }
+    ""
+}
+
+@derive(Copy)
+priv struct IpBlock { ip: IpLiteral, bits: u64 }
+
+priv struct NoProxy { everything: bool, blocks: Vec<IpBlock>, ports: Vec<str>, hosts: Vec<str>, host_ports: Vec<str>, whole: Vec<bool> }
+
+priv struct ProxyRules { http: Option<Url>, https: Option<Url>, cgi: bool, skip: NoProxy }
+
+priv fn proxy_url_of(text: str) -> Option<Url> {
+    if text.is_empty() { return .None }
+    let direct: Option<Url> = try { .Some(parse_url(text, false)?) } catch { Error { .. } => .None }
+    let whole = match direct { .Some(u) => !u.scheme.is_empty() && !u.host.is_empty(), .None => false }
+    if whole { return direct }
+    let guess: Option<Url> = try { .Some(parse_url("http://$text", false)?) } catch { Error { .. } => .None }
+    if guess is .Some(_) { guess } else { direct }
+}
+
+/// `httpproxy.FromEnvironment`.
+priv fn proxy_rules() -> ProxyRules needs { Sys } {
+    let skip = NoProxy { everything: false, blocks: [], ports: [], hosts: [], host_ports: [], whole: [] }
+    let list = env_any(["NO_PROXY", "no_proxy"])
+    for piece in std.text.split_views(list, ",") {
+        let p = std.text.ascii_lower_str(piece.trim())
+        if p.is_empty() { continue }
+        if p == "*" { skip.everything = true; break }
+        let b: [u8] = p
+        let slash = b.find_byte(0, b.len(), '/')
+        if slash < b.len() {
+            if parse_ip(p[0..slash].clone()) is .Some(ip) {
+                if parse_decimal(b[slash + 1..b.len()]) is .Some(bits) {
+                    if bits <= (if ip.v4 { 32 } else { 128 }) { skip.blocks.push(IpBlock { ip, bits }); skip.ports.push(""); continue }
+                }
+            }
+        }
+        let host = p.clone()
+        let port: str = ""
+        let split: Option<HostPort> = try { .Some(split_host_port(p)?) } catch { Error { .. } => .None }
+        if split is .Some(hp) {
+            host = p[hp.host_from..hp.host_to].clone()
+            port = p[hp.port_from..p.len()].clone()
+        }
+        if host.is_empty() { continue }
+        if parse_ip(host) is .Some(ip) { skip.blocks.push(IpBlock { ip, bits: if ip.v4 { 32 } else { 128 } }); skip.ports.push(port); continue }
+        if host.starts_with("*.") { host = host[1..host.len()].clone() }
+        let whole = !host.starts_with(".")
+        skip.hosts.push(if whole { ".$host" } else { host })
+        skip.host_ports.push(port)
+        skip.whole.push(whole)
+    }
+    ProxyRules {
+        http: proxy_url_of(env_any(["HTTP_PROXY", "http_proxy"])), https: proxy_url_of(env_any(["HTTPS_PROXY", "https_proxy"])),
+        cgi: !env_any(["REQUEST_METHOD"]).is_empty(), skip: move skip,
+    }
+}
+
+priv fn in_block(ip: IpLiteral, b: IpBlock) -> bool {
+    if ip.v4 != b.ip.v4 { return false }
+    let left = b.bits
+    let i: u64 = 0
+    while left > 0 {
+        let take = std.num.min<u64>(left, 8)
+        let mask = ((0xff00u32 >> take.to_u32()) & 0xff).to_u8()
+        if ip.octets[i] & mask != b.ip.octets[i] & mask { return false }
+        left -= take
+        i += 1
+    }
+    true
+}
+
+/// `config.useProxy` for a `host:port`.
+priv fn uses_proxy(rules: ProxyRules, addr: str) -> bool needs { Sys } {
+    if addr.is_empty() { return true }
+    let hp: HostPort = split_host_port(addr) catch { Error { .. } => return false }
+    let host = std.text.ascii_lower_str(addr[hp.host_from..hp.host_to].clone())
+    let port = addr[hp.port_from..addr.len()].clone()
+    if host == "localhost" { return false }
+    let ip = parse_ip(host)
+    if ip is .Some(i) {
+        let loopback = i.v4 && i.octets[0] == 127
+        if !i.v4 {
+            loopback = i.octets[15] == 1
+            for k: u64 in 0..15 { if i.octets[k] != 0 { loopback = false } }
+        }
+        if loopback { return false }
+    }
+    if rules.skip.everything { return false }
+    if ip is .Some(i) {
+        for k in 0..rules.skip.blocks.len() {
+            if in_block(i, rules.skip.blocks[k]) && (rules.skip.ports[k].is_empty() || rules.skip.ports[k] == port) { return false }
+        }
+        return true
+    }
+    for k in 0..rules.skip.hosts.len() {
+        let h: view str = rules.skip.hosts[k]
+        if host.ends_with(h) || (rules.skip.whole[k] && host == h[1..h.len()]) {
+            if rules.skip.host_ports[k].is_empty() || rules.skip.host_ports[k] == port { return false }
+        }
+    }
+    true
+}
+
+priv fn basic_auth(u: Url) -> str {
+    let pair = "${u.user}:${u.password}"
+    "Basic ${std.enc.base64_str(pair, .Standard)}"
+}
+
+@inline priv fn is_alnum(c: u8) -> bool { std.text.is_ascii_alpha(c) || (c >= '0' && c <= '9') }
+
+/// `URL.ResolveReference`.
+priv fn url_resolve(base: Url, r: Url) -> Url {
+    let u = r.clone()
+    if u.scheme.is_empty() { u.scheme = base.scheme.clone() }
+    if !r.scheme.is_empty() || !r.host.is_empty() || r.has_user {
+        u.raw_path = resolve_path(r.raw_path, "")
+        u.path = url_plain_path(u.raw_path)
+        return u
+    }
+    if !r.opaque.is_empty() { u.has_user = false; u.host = ""; u.path = ""; u.raw_path = ""; return u }
+    if r.path.is_empty() && !r.has_query {
+        u.has_query = base.has_query
+        u.query = base.query.clone()
+        if u.fragment.is_empty() { u.fragment = base.fragment.clone() }
+    }
+    if r.path.is_empty() && !base.opaque.is_empty() { u.opaque = base.opaque.clone(); return u }
+    u.host = base.host.clone()
+    u.has_user = base.has_user
+    u.user = base.user.clone()
+    u.has_password = base.has_password
+    u.password = base.password.clone()
+    u.raw_path = resolve_path(base.raw_path, r.raw_path)
+    u.path = url_plain_path(u.raw_path)
+    u
+}
+
+/// `resolvePath`: `r` seen from `base`, without dot segments.
+priv fn resolve_path(base: str, r: str) -> str {
+    let full: str = if r.is_empty() { base.clone() } else if r.starts_with("/") { r.clone() } else {
+        let b: [u8] = base
+        let at: u64 = match b.rfind_byte('/') { .Some(i) => i + 1, .None => 0 }
+        "${base[0..at]}$r"
+    }
+    if full.is_empty() { return "" }
+    let parts: Vec<str> = []
+    let last = ""
+    for p in std.text.split_views(full, "/") {
+        last = p.to_owned()
+        if last == "." { continue }
+        if last == ".." { if parts.len() > 1 || (parts.len() == 1 && !parts[0].is_empty()) { let _ = parts.try_pop() }; continue }
+        parts.push(last.clone())
+    }
+    if last == "." || last == ".." { parts.push("") }
+    let out = join_text(parts, "/")
+    if out.starts_with("/") { out } else { "/$out" }
+}
+
+priv fn url_plain_path(raw: str) -> str {
+    let b: Vec<u8> = url_unescape(raw, .Path) catch { Error { .. } => return raw.clone() }
+    owned(b)
+}

@@ -1,0 +1,353 @@
+/// C library calls the standard library does not cover: local time, allocator figures, raw writes.
+namespace otelcol.run
+
+@repr(C) @derive(Copy)
+pub struct CTime { priv secs: i64 }
+
+@repr(C) @derive(Copy)
+pub struct CSpec { priv sec: i64, priv nsec: i64 }
+
+@repr(C) @derive(Copy)
+pub struct CTm { priv f: [i32; 10], priv gmtoff: i64, priv zone: u64 }
+
+/// `malloc_statistics_t`.
+@repr(C) @derive(Copy)
+pub struct CHeap { priv blocks: u32, priv used: u64, priv max_used: u64, priv held: u64 }
+
+/// Room for a C structure nobody looks into.
+@repr(C) @derive(Copy)
+pub struct CBytes { priv b: [u64; 32] }
+
+@repr(C) @derive(Copy)
+pub struct CWord { priv v: u64 }
+
+/// Return addresses, innermost first.
+@repr(C) @derive(Copy)
+pub struct CFrames { priv at: [u64; 64] }
+
+/// `Dl_info`: a file and where it begins in memory, a symbol and its address.
+@repr(C) @derive(Copy)
+pub struct CPlace { priv file: u64, priv base: u64, priv name: u64, priv start: u64 }
+
+@repr(C) @derive(Copy)
+pub struct CCount { priv n: u32 }
+
+/// The registers of a thread.
+@repr(C) @derive(Copy)
+pub struct CState { priv a: CBytes, priv b: CBytes }
+
+/// What a frame pointer leads to: the caller's frame and the address to return to.
+@repr(C) @derive(Copy)
+pub struct CPair { priv next: u64, priv back: u64 }
+
+/// Room for the arguments of a process.
+@repr(C)
+pub struct CPage { priv b: [u8; 262144] }
+
+pub shareable extern service Host {
+    fn clock_gettime(id: i32, mut out: CSpec) -> i32 = "clock_gettime";
+    fn localtime_r(t: CTime, mut out: CTm) -> u64 = "localtime_r";
+    fn sysconf(name: i32) -> i64 = "sysconf";
+    fn close(fd: i32) -> i32 = "close";
+    fn getentropy(mut out: [u8]) -> i32 = "getentropy";
+    fn getpid() -> i32 = "getpid";
+    fn getuid() -> u32 = "getuid";
+    fn uname(@ptr mut out: [u8]) -> i32 = "uname";
+    fn getpwuid_r(uid: u32, mut entry: CBytes, mut buf: [u8], mut result: CWord) -> i32 = "getpwuid_r";
+    @target(os: "macos")
+    fn sysctl(name: [i32], mut old: CPage, mut size: CWord, new: u64, new_size: u64) -> i32 = "sysctl";
+    @target(os: "macos")
+    fn malloc_zone_statistics(zone: u64, mut out: CHeap) = "malloc_zone_statistics";
+    @target(os: "macos")
+    fn malloc_zone_pressure_relief(zone: u64, goal: u64) -> u64 = "malloc_zone_pressure_relief";
+    @target(os: "macos")
+    fn malloc_get_all_zones(task: u32, reader: u64, mut list: CWord, mut count: CCount) -> i32 = "malloc_get_all_zones";
+    @target(os: "macos")
+    fn malloc_get_zone_name(zone: u64) -> u64 = "malloc_get_zone_name";
+    @target(os: "macos")
+    fn task_self_trap() -> u32 = "task_self_trap";
+    @target(os: "macos")
+    fn task_threads(task: u32, mut list: CWord, mut count: CCount) -> i32 = "task_threads";
+    @target(os: "macos")
+    fn thread_get_state(thread: u32, kind: i32, mut out: CState, mut count: CCount) -> i32 = "thread_get_state";
+    @target(os: "macos")
+    fn mach_port_deallocate(task: u32, port: u32) -> i32 = "mach_port_deallocate";
+    @target(os: "macos")
+    fn mach_vm_read_overwrite(task: u32, at: u64, n: u64, mut out: CPair, mut done: CWord) -> i32 = "mach_vm_read_overwrite";
+    @target(os: "macos")
+    fn mach_vm_deallocate(task: u32, at: u64, n: u64) -> i32 = "mach_vm_deallocate";
+    @target(os: "linux")
+    fn malloc_trim(pad: u64) -> i32 = "malloc_trim";
+    fn backtrace(mut out: CFrames, most: i32) -> i32 = "backtrace";
+    fn dladdr(at: u64, mut out: CPlace) -> i32 = "dladdr";
+    fn strnlen(text: u64, most: u64) -> u64 = "strnlen";
+    fn memcpy(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy";
+}
+
+const MACOS: bool = std.os.target() is .MacOs
+
+/// Unix time in nanoseconds.
+pub fn wall_ns() -> i64 needs { Host } {
+    let t = CSpec { sec: 0, nsec: 0 }
+    let _ = Host.clock_gettime(0, mut t)
+    t.sec * 1_000_000_000 + t.nsec
+}
+
+/// User and system time of the process in nanoseconds.
+pub fn cpu_ns() -> i64 needs { Host } {
+    let t = CSpec { sec: 0, nsec: 0 }
+    let _ = Host.clock_gettime(if MACOS { 12 } else { 2 }, mut t)
+    t.sec * 1_000_000_000 + t.nsec
+}
+
+/// Logical processors, as `runtime.NumCPU` counts them.
+pub fn cpus() -> u64 needs { Host } {
+    let n = Host.sysconf(if MACOS { 58 } else { 84 })
+    if n < 1 { 1 } else { n.to_u64() }
+}
+
+/// Bytes of physical memory in the machine.
+pub fn total_memory() -> u64 needs { Host } {
+    let pages = Host.sysconf(if MACOS { 200 } else { 85 })
+    let size = Host.sysconf(if MACOS { 29 } else { 30 })
+    if pages < 0 || size < 0 { 0 } else { pages.to_u64() * size.to_u64() }
+}
+
+/// The memory a control group leaves to its processes; none when `text`, the content of its limit
+/// file, sets no limit.
+fn quota(text: str) -> Option<u64> {
+    let n: Option<u64> = try std.num.parse_u64(std.text.trim(text))
+    // What version 1 of control groups writes for "no limit".
+    if n is .Some(x) { if x < 9_223_372_036_854_771_712 { return .Some(x) } }
+    .None
+}
+
+/// The memory this process may use: the container's when it runs in one.
+pub fn available_memory() -> u64 needs { Host, otelcol.conf.Sources } {
+    if std.os.target() is .Linux {
+        for path in ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"] {
+            let text = try { otelcol.conf.Sources.file(path)? } catch { otelcol.conf.SourceErr { .. } => continue }
+            return quota(text) ?? total_memory()
+        }
+    }
+    total_memory()
+}
+
+test "a control group's limit is read" {
+    assert quota("1073741824\n") == .Some(1_073_741_824) && quota("max\n") == .None && quota("9223372036854771712") == .None
+}
+
+/// Live heap bytes and the bytes the allocator holds. Buffers nobody has written to yet count for
+/// the allocator but take no memory, so the first figure is at most the resident size. Linux has no
+/// cheap figure for it at all, so the resident size stands in for both there.
+pub fn heap() -> (u64, u64) needs { Host } {
+    if std.os.target() is .MacOs {
+        let h = CHeap { blocks: 0, used: 0, max_used: 0, held: 0 }
+        Host.malloc_zone_statistics(0, mut h)
+        return (std.num.min(h.used, std.perf.rss_bytes() ?? h.used), h.held)
+    }
+    let rss = std.perf.rss_bytes() ?? 0
+    (rss, rss)
+}
+
+/// Asks the allocator to give unused pages back.
+pub fn trim_heap() needs { Host } {
+    if std.os.target() is .MacOs { let _ = Host.malloc_zone_pressure_relief(0, 0) }
+    if std.os.target() is .Linux { let _ = Host.malloc_trim(0) }
+}
+
+fn hex_text(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let shift: u64 = 64
+    while shift != 0 {
+        shift -= 4
+        let d = (n >> shift) & 15
+        if d != 0 || !out.is_empty() || shift == 0 { out.push(digits[d..d + 1]) }
+    }
+    out
+}
+
+/// A C string that belongs to somebody else, of at most `most` bytes.
+fn text_at(at: u64, most: u64) -> str needs { Host } {
+    if at == 0 { return "" }
+    let n = Host.strnlen(at, most)
+    let room: Vec<u8> = Vec.filled(n + 1, 0u8)
+    let _ = Host.memcpy(mut room.slice_mut(0, n + 1), at, n)
+    std.text.from_utf8_lossy(room[0..n])
+}
+
+/// The name in the source of a symbol `blood$package_name$hash`, where a generic function has another
+/// hash after its name. None for symbols that are not Blood's.
+fn function_name(symbol: str) -> Option<str> {
+    if !symbol.starts_with("blood$") { return .None }
+    // The standard library's symbols have no package.
+    let from: u64 = 6
+    while from < symbol.len() && symbol.byte(from) != '_' && symbol.byte(from) != '.' { from += 1 }
+    from = if from < symbol.len() && symbol.byte(from) == '_' { from + 1 } else { 6 }
+    let end = from
+    while end < symbol.len() && symbol.byte(end) != '$' { end += 1 }
+    let last = end
+    while last > from && symbol.byte(last - 1) != '_' { last -= 1 }
+    let hex = end - last >= 24 && last > from + 1
+    for i in last..end { if !std.text.is_ascii_hexdigit(symbol.byte(i)) { hex = false } }
+    .Some(otelcol.conf.cut(symbol, from, if hex { last - 1 } else { end }))
+}
+
+/// The calls that led to a log entry, innermost first, laid out as in Go: a function, and below it where
+/// it is. A program built with `--symbols` knows its functions, any other only their addresses.
+pub fn stack_text() -> str needs { Host } {
+    let frames = CFrames { at: [0; 64] }
+    let n = std.num.clamp<i32>(Host.backtrace(mut frames, 64), 0, 64).to_u64()
+    let own: u64 = 0
+    let out = ""
+    let begun = false
+    for i in 0..n {
+        let p = CPlace { file: 0, base: 0, name: 0, start: 0 }
+        // A return address is behind the call; one byte less is inside it.
+        if frames.at[i] == 0 || Host.dladdr(frames.at[i] - 1, mut p) == 0 { continue }
+        if own == 0 { own = p.base }
+        // What the system put below the first function of a thread says nothing.
+        if p.base != own { continue }
+        let name = function_name(text_at(p.name, 512))
+        if name is .Some(f) {
+            // Threads begin in the runtime.
+            if f.starts_with("std.rt.") { continue }
+            if !begun && (f.starts_with("otelcol.run.stack_text") || f.starts_with("otelcol.run.Log.")) { continue }
+            begun = true
+            if !out.is_empty() { out.push("\n") }
+            out.push(f)
+        } else {
+            if p.name != 0 && p.start != 0 && begun { continue }
+            if !out.is_empty() { out.push("\n") }
+            out.push("unknown")
+        }
+        let path = text_at(p.file, 1024)
+        let from = path.len()
+        while from > 0 && path.byte(from - 1) != '/' { from -= 1 }
+        let file = path[from..path.len()]
+        out.push("\n\t$file+0x${hex_text(frames.at[i] - p.base)}")
+    }
+    out
+}
+
+test "names of functions are read from symbols" {
+    assert function_name("blood$$otelcol_otelcol.conf.queue_problem$$dbafd9fd22e7035c7ef3f3265297b82b") == .Some("otelcol.conf.queue_problem")
+    assert function_name("blood$$otelcol_otelcol.run.World.enqueue_3590cc53c5b505f5c16ec04fcdddd3$$22de31ef3185613a90566aad52371ef3") == .Some("otelcol.run.World.enqueue")
+    assert function_name("blood$$std.sync.Shared.with_24afb1b7a72a22df9bd5e126a2505510730ecabe8be$$1ba25307f538f7660ea54cb1c9b56bc0") == .Some("std.sync.Shared.with")
+    assert function_name("_pthread_start") == .None
+}
+
+fn push2(mut out: str, n: i64) {
+    if n < 10 { out.push("0") }
+    out.push_i64(n)
+}
+
+/// `2006-01-02T15:04:05.000Z0700` in local time.
+pub fn iso8601(ns: i64) -> str needs { Host } { local_time(ns, false) }
+
+/// The same as Go's JSON writes a time: up to nine digits of a second, and a colon in the zone.
+pub fn go_time(ns: i64) -> str needs { Host } { local_time(ns, true) }
+
+/// `2006/01/02 15:04:05` in local time.
+pub fn plain_time(ns: i64) -> str needs { Host } {
+    let t = local_time(ns, false)
+    "${std.text.replace(otelcol.conf.cut(t, 0, 10), "-", "/")} ${otelcol.conf.cut(t, 11, 19)}"
+}
+
+fn local_time(ns: i64, fine: bool) -> str needs { Host } {
+    let secs = ns / 1_000_000_000
+    let tm = CTm { f: [0; 10], gmtoff: 0, zone: 0 }
+    let _ = Host.localtime_r(CTime { secs }, mut tm)
+    let out = ""
+    out.push_i64(tm.f[5].to_i64() + 1900)
+    out.push("-")
+    push2(mut out, tm.f[4].to_i64() + 1)
+    out.push("-")
+    push2(mut out, tm.f[3].to_i64())
+    out.push("T")
+    push2(mut out, tm.f[2].to_i64())
+    out.push(":")
+    push2(mut out, tm.f[1].to_i64())
+    out.push(":")
+    push2(mut out, tm.f[0].to_i64())
+    if fine {
+        let part = ns % 1_000_000_000 + 1_000_000_000
+        while part % 10 == 0 { part = part / 10 }
+        if part > 1 { out.push(".${otelcol.conf.cut("$part", 1, "$part".len())}") }
+    } else {
+        out.push(".")
+        let ms = ns / 1_000_000 % 1000
+        if ms < 100 { out.push("0") }
+        push2(mut out, ms)
+    }
+    if tm.gmtoff == 0 {
+        out.push("Z")
+        return out
+    }
+    let off = if tm.gmtoff < 0 { 0 - tm.gmtoff } else { tm.gmtoff }
+    out.push(if tm.gmtoff < 0 { "-" } else { "+" })
+    push2(mut out, off / 3600)
+    if fine { out.push(":") }
+    push2(mut out, off / 60 % 60)
+    out
+}
+
+/// Writes all of `data`; a reader that went away is not an error.
+pub fn write_fd(fd: i32, data: [u8]) needs { std.os.Libc } {
+    let at: u64 = 0
+    while at < data.len() {
+        let n: i64 = try { std.os.Libc.write(fd, data[at..])? } catch { std.os.Errno { code } => if code == std.os.EINTR { 0 } else { -1 } }
+        if n < 0 { return }
+        at += n.to_u64()
+    }
+}
+
+/// System, host, release, version and machine, as `uname` tells them.
+pub fn uname() -> Vec<str> needs { Host } {
+    let size: u64 = if MACOS { 256 } else { 65 }
+    let b: Vec<u8> = Vec.filled(2048, 0u8)
+    let _ = Host.uname(mut b)
+    [c_text(b, i * size) for i in 0..5]
+}
+
+/// The text from `at` to the next zero byte.
+fn c_text(b: [u8], at: u64) -> str {
+    let end = at
+    while end < b.len() && b[end] != 0 { end += 1 }
+    std.text.from_utf8_lossy(b[at..end])
+}
+
+/// The login name of the user the process runs as.
+pub fn user_name() -> str needs { Host } {
+    let buf: Vec<u8> = Vec.filled(4096, 0u8)
+    let _ = Host.getpwuid_r(Host.getuid(), mut CBytes { b: [0; 32] }, mut buf, mut CWord { v: 0 })
+    // Every C library we know puts the name first.
+    c_text(buf, 0)
+}
+
+/// The path of the running program and its arguments, the name it was called by first.
+pub fn program() -> (str, Vec<str>) needs { Host, otelcol.conf.Sources } {
+    if std.os.target() is .MacOs {
+        // KERN_PROCARGS2: a count, the path, zeros, the arguments.
+        let page = CPage { b: [0; 262144] }
+        let size = CWord { v: 262_144 }
+        if Host.sysctl([1, 49, Host.getpid()], mut page, mut size, 0, 0) != 0 { return ("", []) }
+        let b: [u8] = page.b
+        let count = b[0].to_u64() | b[1].to_u64() << 8
+        let path = c_text(b, 4)
+        let at = 4 + path.len()
+        while at < size.v && b[at] == 0 { at += 1 }
+        let args: Vec<str> = []
+        while args.len() < count && at < size.v {
+            let a = c_text(b, at)
+            at += a.len() + 1
+            args.push(move a)
+        }
+        return (path, args)
+    }
+    let line: Option<str> = try otelcol.conf.Sources.file("/proc/self/cmdline")
+    let args: Vec<str> = [a.clone() for a in std.text.split(line ?? "", "\u{0}")]
+    if args.len() > 1 { let _ = try args.pop() }
+    (if args.len() > 0 { args[0].clone() } else { "" }, args)
+}

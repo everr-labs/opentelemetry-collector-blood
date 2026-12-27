@@ -1,0 +1,351 @@
+/// google.rpc.Status: the error body of OTLP/HTTP and the status details of OTLP/gRPC.
+namespace otlp
+
+/// One google.protobuf.Any in a status.
+pub struct Detail {
+    type_url: str
+    value: Vec<u8>
+    /// Unknown fields, which protobuf-go keeps.
+    extra: Vec<u8>
+}
+
+/// A google.rpc.Status. `code` is a gRPC status code.
+pub struct Status {
+    code: i32
+    message: str
+    details: Vec<Detail>
+    extra: Vec<u8>
+}
+
+pub fn Status.new(code: i32, move message: str) -> Status { Status { code, message, details: [], extra: [] } }
+
+/// A google.rpc.RetryInfo detail that asks the client to wait `delay` nanoseconds.
+pub fn retry_info(delay: i64) -> Detail {
+    let second: i64 = 1_000_000_000
+    let d = std.bytes.Bytes.new()
+    push_int_field(mut d, 1, delay / second)
+    push_int_field(mut d, 2, delay % second)
+    let b = std.bytes.Bytes.new()
+    push_bytes_field(mut b, 1, d.view_of())
+    Detail { type_url: "type.googleapis.com/google.rpc.RetryInfo", value: b.into_vec(), extra: [] }
+}
+
+priv fn push_int_field(mut out: std.bytes.Bytes, num: u64, v: i64) {
+    if v == 0 { return }
+    push_var(mut out, num << 3)
+    push_var(mut out, v.to_u64())
+}
+
+priv fn push_bytes_field(mut out: std.bytes.Bytes, num: u64, v: [u8]) {
+    push_var(mut out, num << 3 | 2)
+    push_var(mut out, v.len())
+    out.push_bytes(v)
+}
+
+/// Appends an unknown field the way protobuf-go keeps it: its tag in the shortest form.
+priv fn keep_unknown(mut extra: std.bytes.Bytes, data: [u8], tag_at: u64, x: RpcItem) {
+    push_var(mut extra, x.num << 3 | x.wire)
+    let tag_end = rpc_var(data, tag_at, data.len()).pos
+    extra.push_bytes(data[tag_end..x.next])
+}
+
+priv fn bad_wire() -> Error { err("proto: cannot parse invalid wire-format data") }
+
+/// The text of a string field, which protobuf-go requires to be UTF-8.
+priv fn utf8_text(b: [u8]) -> str fails { Error } {
+    match try std.text.from_utf8_slice(b) {
+        .Ok(s) => s,
+        .Err(_) => fail err("proto: string field contains invalid UTF-8"),
+    }
+}
+
+/// Parses the protobuf form of a status. It fails on the inputs that proto.Unmarshal rejects; the
+/// texts of protobuf-go's errors vary from build to build, and the collector drops them.
+pub fn decode_status(data: [u8]) -> Status fails { Error } {
+    let s = Status.new(0, "")
+    let extra = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    while pos < data.len() {
+        let x = rpc_item(data, pos, data.len())
+        if x.next == 0 { fail bad_wire() }
+        if x.num == 1 && x.wire == 0 {
+            s.code = rpc_var(data, x.at, x.next).v.to_u32().to_i32()
+        } else if x.num == 2 && x.wire == 2 {
+            s.message = utf8_text(data[x.at..x.next])?
+        } else if x.num == 3 && x.wire == 2 {
+            s.details.push(decode_detail(data[x.at..x.next])?)
+        } else {
+            keep_unknown(mut extra, data, pos, x)
+        }
+        pos = x.next
+    }
+    s.extra = extra.into_vec()
+    s
+}
+
+priv fn decode_detail(data: [u8]) -> Detail fails { Error } {
+    let d = Detail { type_url: "", value: [], extra: [] }
+    let extra = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    while pos < data.len() {
+        let x = rpc_item(data, pos, data.len())
+        if x.next == 0 { fail bad_wire() }
+        if x.num == 1 && x.wire == 2 {
+            d.type_url = utf8_text(data[x.at..x.next])?
+        } else if x.num == 2 && x.wire == 2 {
+            d.value = data[x.at..x.next].to_vec()
+        } else {
+            keep_unknown(mut extra, data, pos, x)
+        }
+        pos = x.next
+    }
+    d.extra = extra.into_vec()
+    d
+}
+
+/// The protobuf form of a status, as proto.Marshal writes it.
+pub fn encode_status(s: Status) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(s.message.len() + 16)
+    push_int_field(mut out, 1, s.code.to_i64())
+    if s.message.len() > 0 { push_bytes_field(mut out, 2, std.bytes.of_str(s.message)) }
+    for d in s.details {
+        let b = std.bytes.Bytes.with_capacity(d.type_url.len() + d.value.len() + d.extra.len() + 12)
+        if d.type_url.len() > 0 { push_bytes_field(mut b, 1, std.bytes.of_str(d.type_url)) }
+        if d.value.len() > 0 { push_bytes_field(mut b, 2, d.value) }
+        b.push_bytes(d.extra)
+        push_bytes_field(mut out, 3, b.view_of())
+    }
+    out.push_bytes(s.extra)
+    out.into_vec()
+}
+
+/// The JSON form of a status, as protojson writes it after the receiver has bounded its details. It
+/// fails when a detail has a type that is not linked into the collector or does not parse as its type.
+pub fn status_to_json(s: Status) -> Vec<u8> fails { Error } {
+    let t = RpcText { b: std.bytes.Bytes.with_capacity(s.message.len() + 64), json: true, more: false }
+    let budget = DECODE_LIMIT
+    RpcText.open(mut t, '{')
+    let ok = status_fields(mut t, s.code, s.message, bound_details(s.details, 1, mut budget), 1)
+    RpcText.close(mut t, '}')
+    if !ok { fail err("proto: google.protobuf.Any: unable to resolve a detail") }
+    t.b.into_vec()
+}
+
+priv fn status_fields(mut t: RpcText, code: i32, message: str, details: Vec<Detail>, depth: u64) -> bool {
+    if code != 0 {
+        RpcText.name(mut t, "code", "code")
+        t.b.push_i64(code.to_i64())
+        t.more = true
+    }
+    if message.len() > 0 {
+        RpcText.name(mut t, "message", "message")
+        RpcText.string(mut t, std.bytes.of_str(message))
+    }
+    if details.len() == 0 { return true }
+    if t.json {
+        RpcText.name(mut t, "details", "details")
+        RpcText.open(mut t, '[')
+    }
+    for d in details {
+        if t.json {
+            RpcText.next(mut t)
+            if !detail_json(mut t, d, depth) { return false }
+        } else {
+            RpcText.name(mut t, "details", "details")
+            RpcText.open(mut t, '{')
+            detail_text(mut t, d, depth)
+            RpcText.close(mut t, '}')
+        }
+    }
+    if t.json { RpcText.close(mut t, ']') }
+    true
+}
+
+/// The fields of the message in a detail. Below the limit of `bound_details` only the type is left.
+priv fn detail_fields(mut t: RpcText, d: Detail, depth: u64) -> bool {
+    let kind = rpc_type(d.type_url)
+    if kind == RPC_NONE || depth > DETAIL_DEPTH + 1 { return false }
+    if kind != RPC_STATUS { return rpc_valid(d.value, kind) && RpcText.fields(mut t, d.value, kind) }
+    match try decode_status(d.value) {
+        .Ok(s) => status_fields(mut t, s.code, s.message, s.details, depth + 1),
+        .Err(_) => false,
+    }
+}
+
+priv fn detail_json(mut t: RpcText, d: Detail, depth: u64) -> bool {
+    RpcText.open(mut t, '{')
+    if d.type_url.len() > 0 {
+        RpcText.name(mut t, "", "@type")
+        RpcText.string(mut t, std.bytes.of_str(d.type_url))
+        if !detail_fields(mut t, d, depth) { return false }
+    } else if d.value.len() > 0 {
+        return false
+    }
+    RpcText.close(mut t, '}')
+    true
+}
+
+/// A detail as prototext writes it: expanded when its type is known, its raw fields otherwise.
+priv fn detail_text(mut t: RpcText, d: Detail, depth: u64) {
+    let start = t.b.len()
+    let more = t.more
+    RpcText.name(mut t, "[${d.type_url}]", "")
+    RpcText.open(mut t, '{')
+    if detail_fields(mut t, d, depth) {
+        RpcText.close(mut t, '}')
+        return
+    }
+    t.b.truncate(start)
+    t.more = more
+    if d.type_url.len() > 0 {
+        RpcText.name(mut t, "type_url", "")
+        RpcText.string(mut t, std.bytes.of_str(d.type_url))
+    }
+    if d.value.len() > 0 {
+        RpcText.name(mut t, "value", "")
+        RpcText.string(mut t, d.value)
+    }
+}
+
+/// The details of a status as the OTLP/HTTP exporter puts them after `Details=` in its error.
+pub fn details_text(s: Status) -> str {
+    let budget = DECODE_LIMIT
+    let t = RpcText { b: std.bytes.Bytes.new(), json: false, more: false }
+    t.b.push_byte('[')
+    let first = true
+    for d in bound_details(s.details, 1, mut budget) {
+        if !first { t.b.push_byte(' ') }
+        first = false
+        t.more = false
+        detail_text(mut t, d, 1)
+    }
+    t.b.push_byte(']')
+    t.b.into_str_lossy()
+}
+
+// The limits of the collector's statusutil.BoundDetails.
+priv const DETAIL_DEPTH: u64 = 8
+priv const DETAIL_BYTES: u64 = 65536
+priv const DECODE_LIMIT: u64 = 32
+
+/// statusutil.BoundDetails: reduces details that are too large, too deep or too many to their type.
+/// Of the known types only a nested status can hold further details.
+priv fn bound_details(details: Vec<Detail>, depth: u64, mut budget: u64) -> Vec<Detail> {
+    let changed = false
+    bound_all(details, depth, mut budget, mut changed)
+}
+
+priv fn bound_all(details: Vec<Detail>, depth: u64, mut budget: u64, mut changed: bool) -> Vec<Detail> {
+    let out: Vec<Detail> = []
+    for d in details { out.push(bound_detail(d, depth, mut budget, mut changed)) }
+    out
+}
+
+priv fn bound_detail(d: Detail, depth: u64, mut budget: u64, mut changed: bool) -> Detail {
+    if depth > DETAIL_DEPTH || budget == 0 || d.value.len() > DETAIL_BYTES {
+        changed = true
+        return Detail { type_url: d.type_url.clone(), value: [], extra: [] }
+    }
+    if rpc_type(d.type_url) != RPC_STATUS { return d.clone() }
+    budget -= 1
+    match try decode_status(d.value) {
+        .Ok(s) => {
+            let inner_changed = false
+            s.details = bound_all(s.details, depth + 1, mut budget, mut inner_changed)
+            if !inner_changed { return d.clone() }
+            changed = true
+            Detail { type_url: "type.googleapis.com/google.rpc.Status", value: encode_status(s), extra: [] }
+        }
+        .Err(_) => d.clone(),
+    }
+}
+
+/// The delay in nanoseconds of the first RetryInfo detail that parses, as Go's AsDuration gives it.
+pub fn retry_delay(s: Status) -> Option<i64> { retry_delay_of(s.details) }
+
+priv fn retry_delay_of(details: Vec<Detail>) -> Option<i64> {
+    for d in details {
+        if rpc_type(d.type_url) != RPC_RETRY_INFO || !rpc_valid(d.value, RPC_RETRY_INFO) { continue }
+        let delay = rpc_joined(d.value, 1)
+        let secs = (rpc_int(delay, RPC_DURATION, 1) ?? 0).to_i64()
+        let nanos = (rpc_int(delay, RPC_DURATION, 2) ?? 0).to_u32().to_i32().to_i64()
+        let limit: i64 = 9223372036
+        if secs > limit { return .Some(std.i64.MAX) }
+        if secs < 0 - limit { return .Some(std.i64.MIN) }
+        return .Some((secs * 1_000_000_000).saturating_add(nanos))
+    }
+    .None
+}
+
+/// The HTTP status the OTLP receiver answers with for a gRPC status code.
+pub fn http_code(code: i32) -> u32 {
+    match code {
+        1 | 4 | 10 | 11 | 14 | 15 => 503,
+        8 => 429,
+        3 => 400,
+        16 => 401,
+        7 => 403,
+        12 => 404,
+        _ => 500,
+    }
+}
+
+/// The gRPC status code the collector derives from an HTTP status.
+pub fn code_of_http(http: u32) -> i32 {
+    match http {
+        400 => 3,
+        401 => 16,
+        403 => 7,
+        404 => 12,
+        429 => 8,
+        502 | 503 | 504 => 14,
+        _ => 2,
+    }
+}
+
+/// An error response of the OTLP/HTTP receiver. `retry_after` is the Retry-After header in seconds.
+pub struct Reply {
+    http: u32
+    content_type: str
+    retry_after: Option<i64>
+    body: Vec<u8>
+}
+
+/// The response for an error that carries no gRPC status, such as a request that does not parse.
+/// `message` is the error text, which need not be UTF-8.
+pub fn reply_message(json: bool, http: u32, message: [u8]) -> Reply {
+    match try std.text.from_utf8_slice(message) {
+        .Ok(text) => reply(json, http, Status.new(code_of_http(http), text)),
+        .Err(_) => fallback(),
+    }
+}
+
+/// The response for an error with a gRPC status.
+pub fn reply_status(json: bool, s: Status) -> Reply {
+    let budget = DECODE_LIMIT
+    let bounded = Status { code: s.code, message: s.message.clone(), details: bound_details(s.details, 1, mut budget), extra: s.extra.clone() }
+    reply(json, http_code(s.code), bounded)
+}
+
+priv fn reply(json: bool, http: u32, s: Status) -> Reply {
+    let retry_after: Option<i64> = .None
+    if http == 429 || http == 503 {
+        if retry_delay(s) is .Some(ns) { retry_after = .Some(ns / 1_000_000_000) }
+    }
+    if !json { return Reply { http, content_type: "application/x-protobuf", retry_after, body: encode_status(s) } }
+    match try status_to_json(s) {
+        .Ok(body) => Reply { http, content_type: "application/json", retry_after, body },
+        .Err(_) => {
+            let r = fallback()
+            r.retry_after = retry_after
+            r
+        }
+    }
+}
+
+priv fn fallback() -> Reply {
+    Reply {
+        http: 500, content_type: "application/json", retry_after: .None,
+        body: std.bytes.of_str("{\"code\": 13, \"message\": \"failed to marshal error message\"}"),
+    }
+}

@@ -1,0 +1,381 @@
+/// HTTP/2 framing for both roles. Reading follows the checks of `golang.org/x/net/http2.Framer`:
+/// which malformed frames end the connection and which only their stream.
+namespace wire
+
+priv const H2_PREFACE: str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+priv const FRAME_MAX: u64 = 16_384
+
+priv const F_DATA: u8 = 0
+priv const F_HEADERS: u8 = 1
+priv const F_PRIORITY: u8 = 2
+priv const F_RST: u8 = 3
+priv const F_SETTINGS: u8 = 4
+priv const F_PUSH: u8 = 5
+priv const F_PING: u8 = 6
+priv const F_GOAWAY: u8 = 7
+priv const F_WINDOW: u8 = 8
+priv const F_CONTINUATION: u8 = 9
+
+priv const H2_NO_ERROR: u32 = 0
+priv const H2_PROTOCOL: u32 = 1
+priv const H2_INTERNAL: u32 = 2
+priv const H2_FLOW: u32 = 3
+priv const H2_STREAM_CLOSED: u32 = 5
+priv const H2_FRAME_SIZE: u32 = 6
+priv const H2_REFUSED: u32 = 7
+priv const H2_CANCEL: u32 = 8
+priv const H2_COMPRESSION: u32 = 9
+priv const H2_CALM: u32 = 11
+
+/// One complete frame. Offsets point into the bytes given to `next_frame`.
+@derive(Copy)
+priv enum Frame {
+    More,
+    Skip,
+    /// The fields are in `FrameIn.fields`.
+    Headers { stream: u32, end_stream: bool },
+    Data { stream: u32, from: u64, to: u64, flow: u64, end_stream: bool },
+    Rst { stream: u32, code: u32 },
+    Settings { from: u64, to: u64 },
+    SettingsAck,
+    Ping { from: u64, ack: bool },
+    Goaway { last: u32, code: u32, from: u64, to: u64 },
+    Window { stream: u32, n: u32 },
+    Push { stream: u32 },
+    Priority { stream: u32, parent: u32 },
+    StreamError { stream: u32, code: u32 },
+    ConnError { code: u32 },
+    /// The payload ends inside a field, which Go reports as an input that ended.
+    Broken,
+}
+
+priv struct FrameIn {
+    table: DynTable, fields: FieldBuf, max_list: u64,
+    /// The unfinished field at the end of a header block that spans frames, and the block's stream.
+    block: std.bytes.Bytes, block_stream: u32, block_end: bool,
+    /// The block's first frame was refused; the rest of it is skipped.
+    block_lost: bool,
+    /// grpc-go looks at DATA before its payload has arrived and minds PRIORITY_UPDATE.
+    grpc: bool,
+    /// What the last HEADERS frame said its stream depends on.
+    parent: Option<u32>,
+    /// Flags and length of the HEADERS frame that began the last header block.
+    head_flags: u8, head_len: u64,
+    /// The stream of a header block that broke the connection.
+    bad_stream: u32,
+    /// Why the last header block was refused, in the framer's words.
+    why: str,
+}
+
+priv fn frame_in(max_list: u64, grpc: bool) -> FrameIn {
+    FrameIn {
+        table: dyn_new(4096), fields: fields_new(), max_list,
+        block: std.bytes.Bytes.new(), block_stream: 0, block_end: false, block_lost: false, grpc, parent: .None, head_flags: 0, head_len: 0, bad_stream: 0, why: "",
+    }
+}
+
+/// Reads the frame at `at` and moves `at` past it. `.More` leaves `at` where it was.
+priv fn next_frame(mut f: FrameIn, rx: [u8], mut at: u64) -> Frame {
+    let have = rx.len() - at
+    if have < 9 { return .More }
+    let len = std.bytes.load_u24_be(rx, at).to_u64()
+    if len > FRAME_MAX { return .ConnError { code: H2_FRAME_SIZE } }
+    let kind = rx[at + 3]
+    let flags = rx[at + 4]
+    let stream = std.bytes.load_u32_be(rx, at + 5) & 0x7fff_ffff
+    if if f.block_stream != 0 { kind != F_CONTINUATION || stream != f.block_stream } else { kind == F_CONTINUATION } { return .ConnError { code: H2_PROTOCOL } }
+    if have < 9 + len {
+        if f.grpc && kind == F_DATA && (stream == 0 || (flags & 8 != 0 && have > 9 && rx[at + 9].to_u64() >= len)) { return .ConnError { code: H2_PROTOCOL } }
+        return .More
+    }
+    let from = at + 9
+    let to = from + len
+    at = to
+    match kind {
+        0 => {
+            if stream == 0 { return .ConnError { code: H2_PROTOCOL } }
+            let a = from
+            let b = to
+            if flags & 8 != 0 {
+                if len == 0 { return .Broken }
+                let pad = rx[from].to_u64()
+                a += 1
+                if pad > to - a { return .ConnError { code: H2_PROTOCOL } }
+                b = to - pad
+            }
+            .Data { stream, from: a, to: b, flow: len, end_stream: flags & 1 != 0 }
+        },
+        1 => {
+            if stream == 0 { return .ConnError { code: H2_PROTOCOL } }
+            f.parent = .None
+            let a = from
+            let pad: u64 = 0
+            if flags & 8 != 0 {
+                if len == 0 { return .Broken }
+                pad = rx[a].to_u64()
+                a += 1
+            }
+            if flags & 0x20 != 0 {
+                if to - a < 5 { return .Broken }
+                f.parent = .Some(std.bytes.load_u32_be(rx, a) & 0x7fff_ffff)
+                a += 5
+            }
+            let last = flags & 4 != 0
+            if pad > to - a {
+                f.why = ""
+                if !last { f.block_stream = stream; f.block_lost = true }
+                return .StreamError { stream, code: H2_PROTOCOL }
+            }
+            f.head_flags = flags
+            f.head_len = len
+            f.block_end = flags & 1 != 0
+            f.block.clear()
+            fields_clear(mut f.fields)
+            block_piece(mut f, rx[a..to - pad], stream, last)
+        },
+        9 => {
+            let last = flags & 4 != 0
+            if f.block_lost {
+                if last { f.block_lost = false; f.block_stream = 0 }
+                return .Skip
+            }
+            block_piece(mut f, rx[from..to], stream, last)
+        },
+        2 => {
+            if stream == 0 { return .ConnError { code: H2_PROTOCOL } }
+            if len != 5 { return .ConnError { code: H2_FRAME_SIZE } }
+            .Priority { stream, parent: std.bytes.load_u32_be(rx, from) & 0x7fff_ffff }
+        },
+        3 => {
+            if len != 4 { return .ConnError { code: H2_FRAME_SIZE } }
+            if stream == 0 { return .ConnError { code: H2_PROTOCOL } }
+            .Rst { stream, code: std.bytes.load_u32_be(rx, from) }
+        },
+        4 => {
+            if flags & 1 != 0 && len > 0 { return .ConnError { code: H2_FRAME_SIZE } }
+            if stream != 0 { return .ConnError { code: H2_PROTOCOL } }
+            if flags & 1 != 0 { return .SettingsAck }
+            if len % 6 != 0 { return .ConnError { code: H2_FRAME_SIZE } }
+            // Of a repeated setting only the first is looked at here.
+            for i in 0..len / 6 {
+                if std.bytes.load_u16_be(rx, from + i * 6) != 4 { continue }
+                if std.bytes.load_u32_be(rx, from + i * 6 + 2) > 0x7fff_ffff { return .ConnError { code: H2_FLOW } }
+                break
+            }
+            .Settings { from, to }
+        },
+        5 => {
+            if stream == 0 { return .ConnError { code: H2_PROTOCOL } }
+            let padded = flags & 8 != 0
+            let fixed: u64 = if padded { 5 } else { 4 }
+            if len < fixed { return .Broken }
+            if padded && rx[from].to_u64() > len - fixed { return .ConnError { code: H2_PROTOCOL } }
+            .Push { stream }
+        },
+        6 => {
+            if len != 8 { return .ConnError { code: H2_FRAME_SIZE } }
+            if stream != 0 { return .ConnError { code: H2_PROTOCOL } }
+            .Ping { from, ack: flags & 1 != 0 }
+        },
+        7 => {
+            if stream != 0 { return .ConnError { code: H2_PROTOCOL } }
+            if len < 8 { return .ConnError { code: H2_FRAME_SIZE } }
+            .Goaway { last: std.bytes.load_u32_be(rx, from) & 0x7fff_ffff, code: std.bytes.load_u32_be(rx, from + 4), from: from + 8, to }
+        },
+        8 => {
+            if len != 4 { return .ConnError { code: H2_FRAME_SIZE } }
+            let n = std.bytes.load_u32_be(rx, from) & 0x7fff_ffff
+            if n == 0 {
+                f.why = ""
+                return if stream == 0 { .ConnError { code: H2_PROTOCOL } } else { .StreamError { stream, code: H2_PROTOCOL } }
+            }
+            .Window { stream, n }
+        },
+        16 if f.grpc => {
+            if stream != 0 { return .ConnError { code: H2_PROTOCOL } }
+            if len < 4 { return .ConnError { code: H2_FRAME_SIZE } }
+            if std.bytes.load_u32_be(rx, from) & 0x7fff_ffff == 0 { return .ConnError { code: H2_PROTOCOL } }
+            .Skip
+        },
+        _ => .Skip,
+    }
+}
+
+/// `readMetaFrame`, one HEADERS or CONTINUATION frame at a time.
+priv fn block_piece(mut f: FrameIn, piece: [u8], stream: u32, last: bool) -> Frame {
+    f.block_stream = if last { 0 } else { stream }
+    let room = if f.fields.truncated { 0 } else { f.max_list - f.fields.size }
+    if piece.len() > room.saturating_mul(2) || !f.fields.fault.is_empty() { f.bad_stream = stream; return .ConnError { code: H2_PROTOCOL } }
+    let ok = false
+    if f.block.len() == 0 {
+        if hpack_decode(mut f.table, 4096, piece, f.max_list, mut f.fields) is .Some(n) {
+            ok = true
+            if n < piece.len() { f.block.push_bytes(piece[n..piece.len()]) }
+        }
+    } else {
+        f.block.push_bytes(piece)
+        let whole = std.mem.replace(mut f.block, std.bytes.Bytes.new())
+        if hpack_decode(mut f.table, 4096, whole.view_of(), f.max_list, mut f.fields) is .Some(n) { ok = true; whole.consume(n) }
+        f.block = move whole
+    }
+    let left = f.block.len()
+    if !ok || (left > 0 && (last || left / 2 > f.max_list.saturating_add(8))) { f.bad_stream = stream; return .ConnError { code: H2_COMPRESSION } }
+    if !last { return .Skip }
+    let why = if f.fields.fault.is_empty() { pseudo_fault(f.fields) } else { f.fields.fault.clone() }
+    if !why.is_empty() { f.why = move why; return .StreamError { stream, code: H2_PROTOCOL } }
+    .Headers { stream, end_stream: f.block_end }
+}
+
+/// `checkPseudos`: pseudo fields are known, and not repeated or mixed between requests and responses.
+priv fn pseudo_fault(f: FieldBuf) -> str {
+    let seen: u32 = 0
+    for i in 0..f.items.len() {
+        let name = field_name(f, i)
+        if name.len() == 0 || name[0] != ':' { break }
+        let bit: u32 = if std.bytes.eq(name, ":method") { 1 } else if std.bytes.eq(name, ":path") { 2 } else if std.bytes.eq(name, ":scheme") { 4 } else if std.bytes.eq(name, ":authority") { 8 } else if std.bytes.eq(name, ":protocol") { 16 } else if std.bytes.eq(name, ":status") { 32 } else { return "invalid pseudo-header ${quote(name)}" }
+        if seen & bit != 0 { return "duplicate pseudo-header ${quote(name)}" }
+        seen = seen | bit
+    }
+    if seen & 32 == 0 || seen == 32 { "" } else { "mix of request and response pseudo headers" }
+}
+
+/// `FrameHeader.String` of the HEADERS frame just read.
+priv fn headers_frame_text(f: FrameIn, stream: u32) -> str {
+    let names: Vec<str> = Vec.new()
+    let bits: [u8; 8] = [1, 2, 4, 8, 16, 32, 64, 128]
+    for b in bits {
+        if f.head_flags & b == 0 { continue }
+        names.push(match b { 1 => "END_STREAM", 2 => "0x2", 4 => "END_HEADERS", 8 => "PADDED", 16 => "0x10", 32 => "PRIORITY", 64 => "0x40", _ => "0x80" })
+    }
+    let flags = if names.is_empty() { "" } else { " flags=${join_text(names, "|")}" }
+    "[FrameHeader HEADERS$flags stream=$stream len=${f.head_len}]"
+}
+
+// ---- writing ----
+
+@inline
+priv fn put_head(mut tx: std.bytes.Bytes, len: u64, kind: u8, flags: u8, stream: u32) {
+    tx.push_u24_be(len.to_u32())
+    tx.push_byte(kind)
+    tx.push_byte(flags)
+    tx.push_u32_be(stream)
+}
+
+priv fn put_setting(mut tx: std.bytes.Bytes, id: u16, value: u32) {
+    tx.push_u16_be(id)
+    tx.push_u32_be(value)
+}
+
+priv fn put_window(mut tx: std.bytes.Bytes, stream: u32, n: u64) {
+    put_head(mut tx, 4, F_WINDOW, 0, stream)
+    tx.push_u32_be(n.to_u32())
+}
+
+priv fn put_rst(mut tx: std.bytes.Bytes, stream: u32, code: u32) {
+    put_head(mut tx, 4, F_RST, 0, stream)
+    tx.push_u32_be(code)
+}
+
+priv fn put_goaway(mut tx: std.bytes.Bytes, last: u32, code: u32, debug: [u8]) {
+    put_head(mut tx, 8 + debug.len(), F_GOAWAY, 0, 0)
+    tx.push_u32_be(last)
+    tx.push_u32_be(code)
+    tx.push_bytes(debug)
+}
+
+priv fn put_ping(mut tx: std.bytes.Bytes, data: [u8], ack: bool) {
+    put_head(mut tx, 8, F_PING, if ack { 1 } else { 0 }, 0)
+    tx.push_bytes(data)
+}
+
+/// Closes a HEADERS frame opened at `start` with a 9-byte head, splitting it when it is too long.
+priv fn seal_headers(mut tx: std.bytes.Bytes, start: u64, stream: u32, end_stream: bool, max_frame: u64) {
+    let len = tx.len() - start - 9
+    let fin: u8 = if end_stream { 1 } else { 0 }
+    if len <= max_frame {
+        tx.put_u24_be(start, len.to_u32())
+        tx.set(start + 3, F_HEADERS)
+        tx.set(start + 4, 4 | fin)
+        tx.put_u32_be(start + 5, stream)
+        return
+    }
+    let block = tx.view_range(start + 9, tx.len()).to_vec()
+    tx.truncate(start)
+    let at: u64 = 0
+    while at < block.len() {
+        let n = std.num.min<u64>(max_frame, block.len() - at)
+        let last: u8 = if at + n == block.len() { 4 } else { 0 }
+        put_head(mut tx, n, if at == 0 { F_HEADERS } else { F_CONTINUATION }, last | (if at == 0 { fin } else { 0 }), stream)
+        tx.push_bytes(block[at..at + n])
+        at += n
+    }
+}
+
+@inline priv fn open_headers(mut tx: std.bytes.Bytes) -> u64 {
+    let start = tx.len()
+    tx.push_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0])
+    start
+}
+
+// ---- stream index ----
+
+/// Stream id to slot, open addressing. The multiplier is seeded so ids cannot be chosen to collide.
+priv struct IdMap { keys: Vec<u32>, slots: Vec<u32>, len: u64, seed: u64 }
+
+priv fn id_map() -> IdMap { IdMap { keys: Vec.filled(16, 0u32), slots: Vec.filled(16, 0u32), len: 0, seed: std.hash.mix64(now_ns()) | 1 } }
+
+@inline @overflow(wrap)
+priv fn id_home(m: IdMap, id: u32) -> u64 { ((id.to_u64() * m.seed) >> 32) & (m.keys.len() - 1) }
+
+priv fn id_find(m: IdMap, id: u32) -> Option<u64> {
+    let i = id_home(m, id)
+    let mask = m.keys.len() - 1
+    loop {
+        let k = m.keys[i]
+        if k == id { break .Some(m.slots[i].to_u64()) }
+        if k == 0 { break Option<u64>.None }
+        i = (i + 1) & mask
+        continue
+    }
+}
+
+priv fn id_put(mut m: IdMap, id: u32, slot: u64) {
+    if (m.len + 1) * 2 > m.keys.len() {
+        let n = m.keys.len() * 2
+        let keys = std.mem.replace(mut m.keys, Vec.filled(n, 0u32))
+        let slots = std.mem.replace(mut m.slots, Vec.filled(n, 0u32))
+        m.len = 0
+        for i in 0..keys.len() { if keys[i] != 0 { id_put(mut m, keys[i], slots[i].to_u64()) } }
+    }
+    let i = id_home(m, id)
+    let mask = m.keys.len() - 1
+    while m.keys[i] != 0 && m.keys[i] != id { i = (i + 1) & mask }
+    if m.keys[i] == 0 { m.len += 1 }
+    m.keys[i] = id
+    m.slots[i] = slot.to_u32()
+}
+
+priv fn id_drop(mut m: IdMap, id: u32) {
+    let i = id_home(m, id)
+    let mask = m.keys.len() - 1
+    while m.keys[i] != id {
+        if m.keys[i] == 0 { return }
+        i = (i + 1) & mask
+    }
+    m.len -= 1
+    let hole = i
+    loop {
+        i = (i + 1) & mask
+        let k = m.keys[i]
+        if k == 0 { break }
+        let home = id_home(m, k)
+        // Move back only entries whose probe path crosses the hole.
+        if ((i + mask + 1 - home) & mask) >= ((i + mask + 1 - hole) & mask) {
+            m.keys[hole] = k
+            m.slots[hole] = m.slots[i]
+            hole = i
+        }
+        continue
+    }
+    m.keys[hole] = 0
+}

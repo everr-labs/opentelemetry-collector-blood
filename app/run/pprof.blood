@@ -1,0 +1,178 @@
+/// Profiles of the running collector in the format of `go tool pprof`: what the heap holds, by allocator
+/// zone, and what every thread is doing. They stand where Go's `heap` and `goroutine` profiles do.
+namespace otelcol.run
+
+/// One line of a profile: calls, innermost first, and an amount for each of the profile's types.
+priv struct Sampled { stack: Vec<Frame>, amounts: Vec<i64> }
+
+/// A function and the address in it, 0 when there is none.
+priv struct Frame { name: str, file: str, at: u64 }
+
+/// Texts by number; the first is empty, as the format wants.
+priv struct Texts { all: Vec<str>, known: Map<str, u64> }
+
+fn Texts.at(mut t: Texts, s: str) -> u64 {
+    let had = t.known.get(s) ?? 0
+    if had != 0 || s == "" && t.all.len() > 0 { return had }
+    let i = t.all.len()
+    t.all.push(s.clone())
+    t.known.insert(s.clone(), i)
+    i
+}
+
+fn value_type(mut t: Texts, kind: str, unit: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_number(mut out, 1, t.at(kind))
+    put_number(mut out, 2, t.at(unit))
+    out
+}
+
+/// The profile as gzipped protobuf. `types` are the names and units of the amounts.
+fn profile_of(types: [(str, str)], period: (str, str), every: i64, samples: [Sampled], now: i64) -> Vec<u8> {
+    let texts = Texts { all: [], known: Map.new() }
+    let _ = texts.at("")
+    let out: Vec<u8> = []
+    for t in types { put_part(mut out, 1, value_type(mut texts, t.0, t.1)) }
+    // Every function has one place: which line of it runs is not known.
+    let places: Map<str, u64> = Map.new()
+    let about: Vec<u8> = []
+    let count: u64 = 0
+    for s in samples {
+        let one: Vec<u8> = []
+        for f in s.stack {
+            let key = "${f.name} ${f.at}"
+            let id = places.get(key) ?? 0
+            if id == 0 {
+                count += 1
+                id = count
+                places.insert(key, id)
+                let function: Vec<u8> = []
+                put_number(mut function, 1, id)
+                put_number(mut function, 2, texts.at(f.name))
+                put_number(mut function, 3, texts.at(f.name))
+                put_number(mut function, 4, texts.at(f.file))
+                let line: Vec<u8> = []
+                put_number(mut line, 1, id)
+                let place: Vec<u8> = []
+                put_number(mut place, 1, id)
+                if f.at != 0 { put_number(mut place, 3, f.at) }
+                put_part(mut place, 4, line)
+                put_part(mut about, 4, place)
+                put_part(mut about, 5, function)
+            }
+            put_number(mut one, 1, id)
+        }
+        for n in s.amounts { put_number(mut one, 2, bits_of(n)) }
+        put_part(mut out, 2, one)
+    }
+    out.push_bytes(about)
+    // The program, with its functions already named.
+    let program: Vec<u8> = []
+    put_number(mut program, 1, 1)
+    put_number(mut program, 5, texts.at("otelcol"))
+    put_number(mut program, 7, 1)
+    put_part(mut out, 3, program)
+    let unit = value_type(mut texts, period.0, period.1)
+    for s in texts.all { put_part(mut out, 6, s) }
+    put_number(mut out, 9, now.to_u64())
+    put_part(mut out, 11, unit)
+    put_number(mut out, 12, every.to_u64())
+    std.compress.gzip.compress(out)
+}
+
+/// What is allocated now. The allocators count blocks and bytes by zone and keep no record of who asked.
+fn heap_profile(now: i64) -> Vec<u8> needs { Host } {
+    let samples: Vec<Sampled> = []
+    if std.os.target() is .MacOs {
+        let list = CWord { v: 0 }
+        let count = CCount { n: 0 }
+        if Host.malloc_get_all_zones(0, 0, mut list, mut count) == 0 {
+            for i in 0..std.num.min<u64>(count.n.to_u64(), 256) {
+                let zone = word_at(list.v + 8 * i)
+                let h = CHeap { blocks: 0, used: 0, max_used: 0, held: 0 }
+                if zone == 0 { continue }
+                Host.malloc_zone_statistics(zone, mut h)
+                if h.blocks == 0 { continue }
+                let name = text_at(Host.malloc_get_zone_name(zone), 128)
+                samples.push(Sampled {
+                    stack: [Frame { name: if name == "" { "unnamed zone" } else { name }, file: "", at: 0 }],
+                    amounts: [h.blocks.to_i64(), h.used.to_i64()],
+                })
+            }
+        }
+    } else {
+        samples.push(Sampled { stack: [Frame { name: "resident memory", file: "", at: 0 }], amounts: [0, heap().0.to_i64()] })
+    }
+    profile_of([("inuse_objects", "count"), ("inuse_space", "bytes")], ("space", "bytes"), 1, samples, now)
+}
+
+/// A word of memory of this process; whoever asks knows that it is there.
+fn word_at(at: u64) -> u64 needs { Host } {
+    let b: [u8; 8] = [0; 8]
+    let _ = Host.memcpy(mut b, at, 8)
+    std.bytes.load_u64_le(b, 0)
+}
+
+fn frame_of(at: u64) -> Frame needs { Host } {
+    let p = CPlace { file: 0, base: 0, name: 0, start: 0 }
+    if Host.dladdr(at, mut p) == 0 { return Frame { name: "0x${hex_text(at)}", file: "", at } }
+    let symbol = text_at(p.name, 512)
+    Frame { name: function_name(symbol) ?? if symbol == "" { "0x${hex_text(at)}" } else { symbol }, file: text_at(p.file, 1024), at }
+}
+
+/// The stack of every thread, by following the frame pointers. Threads run on meanwhile, so memory is
+/// read through the kernel, which refuses an address that is gone.
+fn thread_stacks() -> Vec<Vec<u64>> needs { Host } {
+    let out: Vec<Vec<u64>> = []
+    if !(std.os.target() is .MacOs) { return out }
+    let arm = std.os.host_cpu() is .Aarch64
+    let task = Host.task_self_trap()
+    let list = CWord { v: 0 }
+    let count = CCount { n: 0 }
+    if Host.task_threads(task, mut list, mut count) != 0 { return out }
+    for i in 0..count.n.to_u64() {
+        let half = word_at(list.v + 4 * (i & ~1u64))
+        let thread = (if i & 1 == 0 { half & 0xffff_ffff } else { half >> 32 }).to_u32()
+        // The registers: `ARM_THREAD_STATE64`, or `x86_THREAD_STATE64`.
+        let state = CBytes { b: [0; 32] }
+        let more = CBytes { b: [0; 32] }
+        let regs = CState { a: state, b: more }
+        let size = CCount { n: if arm { 68 } else { 42 } }
+        let got = Host.thread_get_state(thread, if arm { 6 } else { 4 }, mut regs, mut size)
+        let _ = Host.mach_port_deallocate(task, thread)
+        if got != 0 { continue }
+        let frame = if arm { regs.a.b[29] } else { regs.a.b[6] }
+        let at = if arm { regs.b.b[0] } else { regs.a.b[16] }
+        let stack: Vec<u64> = [at & ADDRESS]
+        while stack.len() < 64 && frame != 0 && frame & 7 == 0 {
+            let pair = CPair { next: 0, back: 0 }
+            let done = CWord { v: 0 }
+            if Host.mach_vm_read_overwrite(task, frame & ADDRESS, 16, mut pair, mut done) != 0 || done.v != 16 { break }
+            if pair.back & ADDRESS == 0 { break }
+            // One byte less is inside the call.
+            stack.push((pair.back & ADDRESS) - 1)
+            // Callers are further up the stack.
+            if pair.next & ADDRESS <= frame & ADDRESS { break }
+            frame = pair.next
+        }
+        out.push(move stack)
+    }
+    let _ = Host.mach_vm_deallocate(task, list.v, 4 * count.n.to_u64())
+    out
+}
+
+/// Pointers into system libraries may carry a signature above these bits.
+const ADDRESS: u64 = 0x0000_7fff_ffff_ffff
+
+fn thread_profile(now: i64) -> Vec<u8> needs { Host } {
+    let samples: Vec<Sampled> = []
+    let same: Map<str, u64> = Map.new()
+    for stack in thread_stacks() {
+        let key = std.text.join([hex_text(a) for a in stack], " ")
+        let had = same.get(key) ?? 0
+        if had != 0 { samples[had - 1].amounts[0] += 1; continue }
+        same.insert(key, samples.len() + 1)
+        samples.push(Sampled { stack: [frame_of(a) for a in stack], amounts: [1] })
+    }
+    profile_of([("goroutine", "count")], ("goroutine", "count"), 1, samples, now)
+}

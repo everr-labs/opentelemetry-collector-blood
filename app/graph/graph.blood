@@ -1,0 +1,236 @@
+/// Which component feeds which, worked out from `service::pipelines`.
+namespace otelcol.graph
+
+/// A receiver or exporter instance: one per signal it handles, shared by its pipelines.
+pub struct Endpoint { pub id: str, pub signal: str, pub pipes: Vec<u64> }
+
+/// A connector instance, joining every pipeline of one signal to every pipeline of another.
+pub struct Joint { pub id: str, pub from: str, pub to: str, pub sources: Vec<u64>, pub targets: Vec<u64> }
+
+pub struct Pipe {
+    pub id: str
+    pub signal: str
+    pub processors: Vec<str>
+    /// Positions in the plan's exporters and joints, in configuration order.
+    pub exporters: Vec<u64> = []
+    pub joints: Vec<u64> = []
+}
+
+pub struct Plan {
+    pub receivers: Vec<Endpoint> = []
+    pub exporters: Vec<Endpoint> = []
+    pub joints: Vec<Joint> = []
+    pub pipes: Vec<Pipe> = []
+}
+
+fn refuse(msg: str) -> otelcol.conf.ConfErr {
+    otelcol.conf.ConfErr { msg: "failed to build pipelines: $msg" }
+}
+
+/// The endpoint for `(id, signal)`, added when new, now also serving `pipe`.
+fn join_endpoint(mut list: Vec<Endpoint>, id: str, signal: str, pipe: u64) -> u64 {
+    let at = list.find_index({ e => e.id == id && e.signal == signal })
+    if at is .Some(i) {
+        if !list[i].pipes.contains(pipe) { list[i].pipes.push(pipe) }
+        return i
+    }
+    list.push(Endpoint { id: id.clone(), signal: signal.clone(), pipes: [pipe] })
+    list.len() - 1
+}
+
+fn names_with(plan: Plan, pipes: [u64], signal: str) -> str {
+    let names: Vec<str> = []
+    for p in pipes { if plan.pipes[p].signal == signal { names.push(plan.pipes[p].id.clone()) } }
+    "[${std.text.join(names, " ")}]"
+}
+
+fn signals_of(plan: Plan, pipes: [u64]) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in pipes { if !out.contains(plan.pipes[p].signal) { out.push(plan.pipes[p].signal.clone()) } }
+    out
+}
+
+/// `forward` is the only connector here: it joins a signal to itself, except for profiles.
+fn connects(from: str, to: str) -> bool { from == to && from != "profiles" }
+
+fn add_joints(mut plan: Plan, id: str, sources: Vec<u64>, targets: Vec<u64>) fails { otelcol.conf.ConfErr } {
+    let from = signals_of(plan, sources)
+    let to = signals_of(plan, targets)
+    let shown = otelcol.conf.quote(id)
+    for f in from {
+        if !to.any({ t => connects(f, t) }) {
+            fail refuse("connector $shown used as exporter in ${names_with(plan, sources, f)} pipeline but not used in any supported receiver pipeline")
+        }
+    }
+    for t in to {
+        if !from.any({ f => connects(f, t) }) {
+            fail refuse("connector $shown used as receiver in ${names_with(plan, targets, t)} pipeline but not used in any supported exporter pipeline")
+        }
+    }
+    for f in from {
+        for t in to {
+            if !connects(f, t) { continue }
+            let joint = Joint { id: id.clone(), from: f.clone(), to: t.clone(), sources: [], targets: [] }
+            for p in sources { if plan.pipes[p].signal == f { joint.sources.push(p) } }
+            for p in targets { if plan.pipes[p].signal == t { joint.targets.push(p) } }
+            let at = plan.joints.len()
+            for p in joint.sources { plan.pipes[p].joints.push(at) }
+            plan.joints.push(move joint)
+        }
+    }
+}
+
+/// A processor, connector, or the entry or exit of a pipeline, as the loop check sees it.
+priv struct Node {
+    /// The hash the Go collector orders its graph by, so that the same loop is reported.
+    id: u64
+    label: str = ""
+    joint: bool = false
+    next: Vec<u64> = []
+}
+
+fn node_id(attributes: str) -> u64 {
+    let h: u64 = std.hash.FNV_BASIS
+    let raw: [u8] = attributes
+    for b in raw { h = (h ^ b.to_u64()).wrapping_mul(std.hash.FNV_PRIME) }
+    // Go orders the hashes as signed numbers.
+    h ^ 0x8000_0000_0000_0000
+}
+
+fn loop_nodes(plan: Plan) -> Vec<Node> {
+    let nodes: Vec<Node> = []
+    // Joints come first, so that a joint's position is also its node.
+    for j in plan.joints {
+        nodes.push(Node {
+            id: node_id("(otelcol.component.kind|connector)(otelcol.signal|${j.from})(otelcol.signal.output|${j.to})(otelcol.component.id|${j.id})"),
+            label: "connector ${otelcol.conf.quote(j.id)} (${j.from} to ${j.to})",
+            joint: true,
+        })
+    }
+    let entries: Vec<u64> = []
+    for p in plan.pipes {
+        entries.push(nodes.len())
+        nodes.push(Node { id: node_id("(otelcol.component.kind|capabilities)(otelcol.pipeline.id|${p.id})"), next: [nodes.len() + 1] })
+        for proc in p.processors {
+            nodes.push(Node {
+                id: node_id("(otelcol.component.kind|processor)(otelcol.signal|${p.signal})(otelcol.pipeline.id|${p.id})(otelcol.component.id|$proc)"),
+                label: "processor ${otelcol.conf.quote(proc)} in pipeline ${otelcol.conf.quote(p.id)}",
+                next: [nodes.len() + 1],
+            })
+        }
+        nodes.push(Node { id: node_id("(otelcol.component.kind|fanout)(otelcol.pipeline.id|${p.id})"), next: p.joints.clone() })
+    }
+    for i in 0..plan.joints.len() {
+        for p in plan.joints[i].targets { nodes[i].next.push(entries[p]) }
+    }
+    nodes
+}
+
+/// Depth-first search for a way back to `start`; `trail` holds the path so far.
+fn find_loop(nodes: Vec<Node>, at: u64, start: u64, mut trail: Vec<u64>, mut seen: Vec<bool>) -> bool {
+    trail.push(at)
+    for next in nodes[at].next {
+        if next == start { return true }
+        if seen[next] { continue }
+        seen[next] = true
+        if find_loop(nodes, next, start, mut trail, mut seen) { return true }
+    }
+    trail.truncate(trail.len() - 1)
+    false
+}
+
+fn check_loops(plan: Plan) fails { otelcol.conf.ConfErr } {
+    let nodes = loop_nodes(plan)
+    let order: Vec<u64> = [i for i in 0..nodes.len()]
+    order.sort_by({ a, b => nodes[a].id.cmp(nodes[b].id) })
+    for start in order {
+        let trail: Vec<u64> = []
+        let seen: Vec<bool> = Vec.filled(nodes.len(), false)
+        if !find_loop(nodes, start, start, mut trail, mut seen) { continue }
+        // Told from its first connector, and closed by it.
+        let first = trail.find_index({ n => nodes[n].joint }) ?? 0
+        let steps: Vec<str> = []
+        for i in 0..trail.len() + 1 {
+            let n: view Node = nodes[trail[(first + i) % trail.len()]]
+            if n.label != "" { steps.push(n.label.clone()) }
+        }
+        fail refuse("cycle detected: ${std.text.join(steps, " -> ")}")
+    }
+}
+
+/// Lays out the pipelines of `c`, refusing unsupported and circular connections.
+pub fn Plan.new(c: otelcol.conf.Config, s: otelcol.conf.Schema) -> Plan fails { otelcol.conf.ConfErr } {
+    let plan = Plan {}
+    let pipes = s.at(c.service, "Pipelines")
+    // Connector ids with the pipelines that feed them and that they feed.
+    let links: Vec<(str, Vec<u64>, Vec<u64>)> = []
+    for i in 0..pipes.keys.len() {
+        let id: view str = pipes.keys[i]
+        let signal = otelcol.conf.id_type(id)
+        let body: view otelcol.conf.Cfg = pipes.kids[i]
+        plan.pipes.push(Pipe {
+            id: id.to_owned(),
+            signal: signal.clone(),
+            processors: [r.text.clone() for r in s.at(body, "Processors").kids],
+        })
+        for r in s.at(body, "Receivers").kids {
+            if otelcol.conf.Named.find(c.connectors, r.text).is_none() {
+                join_endpoint(mut plan.receivers, r.text, signal, i)
+                continue
+            }
+            let at = links.find_index({ l => l.0 == r.text })
+            if at is .Some(k) { links[k].2.push(i) } else { links.push((r.text.clone(), [], [i])) }
+        }
+        for r in s.at(body, "Exporters").kids {
+            if otelcol.conf.Named.find(c.connectors, r.text).is_none() {
+                let at = join_endpoint(mut plan.exporters, r.text, signal, i)
+                if !plan.pipes[i].exporters.contains(at) { plan.pipes[i].exporters.push(at) }
+                continue
+            }
+            let at = links.find_index({ l => l.0 == r.text })
+            if at is .Some(k) { links[k].1.push(i) } else { links.push((r.text.clone(), [i], [])) }
+        }
+    }
+    for l in links { add_joints(mut plan, l.0, l.1, l.2)? }
+    check_loops(plan)?
+    check_components(plan, c, s)?
+    plan
+}
+
+/// Settings and signals a component refuses only once it is created.
+fn check_components(plan: Plan, c: otelcol.conf.Config, s: otelcol.conf.Schema) fails { otelcol.conf.ConfErr } {
+    for e in plan.exporters {
+        let kind = otelcol.conf.id_type(e.id)
+        let start = "failed to create ${otelcol.conf.quote(e.id)} exporter for data type ${otelcol.conf.quote(e.signal)}: "
+        if e.signal == "profiles" && kind == "nop" { fail refuse("${start}telemetry type is not supported") }
+        if kind != "otlp_http" && kind != "otlphttp" { continue }
+        let .Some(cfg) = otelcol.conf.Named.find(c.exporters, e.id) else { continue }
+        let base = s.text(cfg, "ClientConfig.Endpoint")
+        if base != "" && (try otelcol.conf.parse_url(base)).is_err() { fail refuse("${start}endpoint must be a valid URL") }
+        let own = s.text(cfg, match e.signal {
+            "traces" => "TracesEndpoint",
+            "metrics" => "MetricsEndpoint",
+            "logs" => "LogsEndpoint",
+            _ => "ProfilesEndpoint",
+        })
+        if own != "" && (try otelcol.conf.parse_url(own)).is_err() {
+            fail refuse("$start${e.signal}_endpoint must be a valid URL")
+        }
+        if own == "" && base == "" {
+            fail refuse("${start}either endpoint or ${e.signal}_endpoint must be specified")
+        }
+    }
+    for p in plan.pipes {
+        if p.signal != "profiles" { continue }
+        for id in p.processors {
+            if otelcol.conf.id_type(id) == "batch" {
+                fail refuse("failed to create ${otelcol.conf.quote(id)} processor, in pipeline ${otelcol.conf.quote(p.id)}: telemetry type is not supported")
+            }
+        }
+    }
+    for r in plan.receivers {
+        if r.signal == "profiles" && otelcol.conf.id_type(r.id) == "nop" {
+            fail refuse("failed to create ${otelcol.conf.quote(r.id)} receiver for data type \"profiles\": telemetry type is not supported")
+        }
+    }
+}

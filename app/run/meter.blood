@@ -1,0 +1,592 @@
+/// The collector's own metrics and their Prometheus text form.
+namespace otelcol.run
+
+@derive(Copy, Eq)
+pub enum Shape { Counter, Gauge, Histogram }
+
+/// A metric with its labels. Values are whole numbers.
+pub struct Meter {
+    pub name: str
+    pub help: str
+    pub unit: str
+    pub shape: Shape
+    pub scope: str
+    /// What the scope says about itself.
+    pub version: str = ""
+    pub schema: str = ""
+    /// How many of them make one unit of the metric.
+    pub per: f64
+    /// `key="value"` pairs, sorted by key.
+    pub labels: Vec<(str, str)>
+    pub bounds: Vec<f64>
+    /// Whether a gauge here is a sum that can fall in OpenTelemetry.
+    pub updown: bool = false
+    /// Whether the instrument measures a level, so that its changes say nothing.
+    pub steady: bool = false
+    /// Set for a histogram with exponential buckets.
+    pub scaling: Option<Scaling> = .None
+    /// Whether a histogram tells its lowest and highest measurement.
+    pub extremes: bool = false
+    /// Whether its value is only looked up when somebody asks.
+    pub read: bool = false
+    /// Another view of the same measurements, or `NO_METER`.
+    pub also: u64 = NO_METER
+    /// The place of its tallies in the registry.
+    pub slot: u64 = 0
+    /// The labels a view keeps, when it says so, and those it takes away.
+    pub only: Option<Vec<str>> = .None
+    pub without: Vec<str> = []
+}
+
+/// Stands for a metric the configured level leaves out.
+pub const NO_METER: u64 = 0xffff_ffff
+
+pub const SIZE_BOUNDS: [f64; 22] = [
+    10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2000.0, 3000.0, 4000.0, 5000.0, 6000.0, 7000.0,
+    8000.0, 9000.0, 10000.0, 20000.0, 30000.0, 50000.0, 100000.0,
+]
+pub const BYTE_BOUNDS: [f64; 18] = [
+    128.0, 256.0, 512.0, 1024.0, 2048.0, 4096.0, 8192.0, 16384.0, 32768.0, 65536.0, 131072.0, 262144.0, 524288.0,
+    1048576.0, 2097152.0, 4194304.0, 8388608.0, 16777216.0,
+]
+pub const PLAIN_BOUNDS: [f64; 15] = [
+    0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2500.0, 5000.0, 7500.0, 10000.0,
+]
+
+pub fn Meter.new(name: str, help: str, unit: str, shape: Shape, scope: str, move labels: Vec<(str, str)>) -> Meter {
+    labels.sort_by({ a, b => a.0.cmp(b.0) })
+    Meter {
+        name: name.clone(), help: help.clone(), unit: unit.clone(), shape, scope: scope.clone(), per: 1.0, labels, bounds: [],
+    }
+}
+
+pub fn Meter.histogram(name: str, help: str, unit: str, scope: str, move labels: Vec<(str, str)>, bounds: [f64], per: f64) -> Meter {
+    let m = Meter.new(name, help, unit, .Histogram, scope, move labels)
+    m.per = per
+    m.extremes = true
+    for b in bounds { m.bounds.push(b) }
+    m
+}
+
+/// Whether the metric's views let a label through.
+fn Meter.keeps(m: Meter, label: str) -> bool {
+    (if m.only is .Some(o) { o.len() == 0 || o.contains(label) } else { true }) && !m.without.contains(label)
+}
+
+pub struct Meters {
+    pub list: Vec<Meter>
+    /// The level set for the collector's metrics: 0 basic, 1 normal, 2 detailed; -1 when they are off.
+    pub level: i64
+    pub views: Vec<View>
+    priv values: Vec<std.sync.Atomic<i64>>
+    /// Whether anything was recorded; before that a metric is not exported.
+    priv seen: Vec<std.sync.Atomic<bool>>
+    /// A bit for every push that has not reported the last use of the metric.
+    priv fresh: Vec<std.sync.Atomic<u64>>
+    /// How many readers there are. Each has a tally of its own for every histogram.
+    pub readers: u64
+    priv tallies: Vec<std.sync.Mutex<Vec<Spread>>>
+    /// Metrics whose labels are only known when they are recorded.
+    pub loose: std.sync.Mutex<Vec<Loose>>
+}
+
+/// A metric under labels that came with a measurement.
+pub struct Loose { pub id: u64, pub labels: Vec<(str, str)>, pub value: i64, pub tallies: Vec<Spread> }
+
+pub fn Meters.new() -> Meters {
+    Meters { list: [], level: -1, views: [], values: [], seen: [], fresh: [], readers: 0, tallies: Vec.new_linear(), loose: std.sync.Mutex.new([]) }
+}
+
+pub fn Meters.close(move m: Meters) {
+    let Meters { loose, tallies, .. } = move m
+    let _ = std.sync.Mutex.into_inner(move loose)
+    Vec.drain_with(move tallies) { move x => let _ = std.sync.Mutex.into_inner(move x) }
+}
+
+/// What a view does with the measurements it selects.
+@derive(Copy, Eq)
+pub enum Shaping { Usual, Drop, Sum, Last, Buckets, Exponential }
+
+/// A change to the metrics it selects. In `name`, `*` and `?` stand for anything; other settings of
+/// the selection hold when they are not empty.
+pub struct View {
+    pub name: str = ""
+    pub kind: str = ""
+    pub unit: str = ""
+    pub scope: str = ""
+    pub version: str = ""
+    pub schema: str = ""
+    pub shaping: Shaping = .Usual
+    pub rename: str = ""
+    pub help: str = ""
+    pub only: Option<Vec<str>> = .None
+    pub without: Vec<str> = []
+    /// For its own kind of histogram.
+    pub bounds: Vec<f64> = []
+    pub scaling: Scaling = Scaling { size: 0, scale: 0 }
+    pub extremes: bool = false
+}
+
+fn View.wild(v: View) -> bool { v.name.contains("*") || v.name.contains("?") }
+
+/// Whether the view takes a metric. `kind` is the instrument's type in the configuration's words.
+fn View.selects(v: View, m: Meter, kind: str) -> bool {
+    // The SDK refuses to give one name to all that a pattern finds.
+    if v.wild() && v.rename != "" { return false }
+    (v.name == "" || matches(v.name, m.name)) && (v.kind == "" || v.kind == kind) && (v.unit == "" || v.unit == m.unit) && (v.scope == "" || v.scope == m.scope) && (v.version == "" || v.version == m.version) && (v.schema == "" || v.schema == m.schema)
+}
+
+fn View.apply(v: View, m: Meter) -> Meter {
+    let x = m.clone()
+    if v.rename != "" { x.name = v.rename.clone() }
+    if v.help != "" { x.help = v.help.clone() }
+    x.only = v.only.clone()
+    x.without = v.without.clone()
+    x.labels = [(l.0.clone(), l.1.clone()) for l in m.labels if x.keeps(l.0)]
+    match v.shaping {
+        .Sum => {
+            if m.shape is .Histogram { x.shape = .Counter }
+            x.bounds = []
+        },
+        .Buckets | .Exponential => {
+            x.shape = .Histogram
+            x.extremes = v.extremes
+            x.bounds = v.bounds.clone()
+            x.scaling = if v.shaping == .Exponential { .Some(v.scaling) } else { .None }
+        },
+        _ => (),
+    }
+    x
+}
+
+/// Whether an instrument of this type can be put together the way the view asks for.
+fn View.fits(v: View, kind: str) -> bool {
+    match v.shaping { .Sum => kind != "observable_gauge", .Last => kind == "observable_gauge", _ => true }
+}
+
+fn matches(pattern: [u8], text: [u8]) -> bool {
+    if pattern.len() == 0 { return text.len() == 0 }
+    if pattern[0] == '*' {
+        for i in 0..text.len() + 1 { if matches(pattern[1..], text[i..]) { return true } }
+        return false
+    }
+    text.len() > 0 && (pattern[0] == '?' || pattern[0] == text[0]) && matches(pattern[1..], text[1..])
+}
+
+const DETAILED: [str; 5] = ["_internal_duration", "_enqueue_size", "_enqueue_size_bytes", "_batch_send_size_bytes", "_batch_send_size"]
+
+/// Whether the level leaves out a metric.
+fn Meters.omits(m: Meters, name: str) -> bool {
+    if m.level < 0 { return true }
+    // Views of the user's own replace the ones the level brings.
+    if m.views.len() > 0 || m.level > 1 { return false }
+    if !name.starts_with("otelcol") { return true }
+    if name.starts_with("otelcol_processor_batch_") { return m.level < 1 || name.ends_with("_bytes") }
+    DETAILED.any({ d => name.ends_with(d) })
+}
+
+/// Registers one of the collector's metrics; `NO_METER` when it is not wanted.
+pub fn Meters.named(mut m: Meters, name: str, move labels: Vec<(str, str)>) -> u64 {
+    if m.omits(name) { return NO_METER }
+    let line = ""
+    for list in [INSTRUMENTS, SEMANTIC] { for l in std.text.split(list, "\n") { if l.starts_with("$name|") { line = l.clone() } } }
+    let part: Vec<str> = [x.clone() for x in std.text.split(line, "|")]
+    assert part.len() >= 5
+    let kind = kind_word(part[1]).to_owned()
+    let x = Meter.new(name, part[4], part[2], if kind.ends_with("_down_counter") || kind.ends_with("gauge") { .Gauge } else if kind.ends_with("counter") { .Counter } else { .Histogram }, part[3], move labels)
+    if part[2] == "s" { x.per = 1e9 }
+    if part.len() > 6 {
+        x.version = part[5].clone()
+        x.schema = part[6].clone()
+    }
+    x.updown = kind.ends_with("_down_counter")
+    x.steady = x.shape is .Gauge
+    x.read = kind.starts_with("observable_")
+    x.extremes = true
+    match part[1] {
+        "sizes" => for b in SIZE_BOUNDS { x.bounds.push(b) },
+        "bytes" => for b in BYTE_BOUNDS { x.bounds.push(b) },
+        "plain" => for b in PLAIN_BOUNDS { x.bounds.push(b) },
+        "seconds" => for b in SECOND_BOUNDS { x.bounds.push(b) },
+        _ => (),
+    }
+    let taken = false
+    let first = NO_METER
+    for i in 0..m.views.len() {
+        if !m.views[i].selects(x, kind) { continue }
+        taken = true
+        if m.views[i].shaping == .Drop || !m.views[i].fits(kind) { continue }
+        let id = m.register(m.views[i].apply(x))
+        if id == first { continue }
+        if first != NO_METER { m.list[id].also = first }
+        first = id
+    }
+    if taken { first } else { m.register(move x) }
+}
+
+/// The configuration's name for an instrument's type.
+fn kind_word(shape: str) -> view str {
+    match shape {
+        "counter" => "counter",
+        "observable_counter" => "observable_counter",
+        "updown" => "up_down_counter",
+        "observable_updown" => "observable_up_down_counter",
+        "gauge" => "observable_gauge",
+        _ => "histogram",
+    }
+}
+
+const KIND_NUMBERS: [str; 7] = ["", "counter", "up_down_counter", "histogram", "observable_counter", "observable_up_down_counter", "observable_gauge"]
+
+/// The error for the instruments of a package that a view asks the impossible of; empty when there
+/// are none.
+pub fn Meters.clashes(m: Meters, package: str) -> str {
+    let out = ""
+    if m.level < 0 { return out }
+    for line in std.text.split(INSTRUMENTS, "\n") {
+        let part: Vec<str> = [x.clone() for x in std.text.split(line, "|")]
+        if part.len() < 5 || part[3] != "go.opentelemetry.io/collector/$package" { continue }
+        let kind = kind_word(part[1])
+        let x = Meter.new(part[0], "", part[2], .Gauge, part[3], [])
+        let bad = ""
+        for v in m.views {
+            if !v.selects(x, kind) || v.fits(kind) { continue }
+            bad.push("\ncreating aggregator with instrumentKind: ${KIND_NUMBERS.find_index({ k => k == kind }) ?? 0}, aggregation {}: incompatible aggregation")
+        }
+        if bad != "" { out.push("${if out == "" { "" } else { "\n" }}could not create all aggregators$bad") }
+    }
+    out
+}
+
+/// Registers a metric, or finds the one with the same name and labels.
+pub fn Meters.register(mut m: Meters, move meter: Meter) -> u64 {
+    for i in 0..m.list.len() {
+        if m.list[i].name == meter.name && same_labels(m.list[i].labels, meter.labels) { return i }
+    }
+    meter.slot = m.tallies.len()
+    if meter.shape is .Histogram { m.tallies.push(std.sync.Mutex.new([Spread {} for _ in 0..m.readers])) }
+    m.values.push(std.sync.Atomic.new(0i64))
+    m.seen.push(std.sync.Atomic.new(false))
+    m.fresh.push(std.sync.Atomic.new(0u64))
+    m.list.push(move meter)
+    m.list.len() - 1
+}
+
+fn same_labels(a: [(str, str)], b: [(str, str)]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].0 != b[i].0 || a[i].1 != b[i].1 { return false } }
+    true
+}
+
+const ALL: u64 = 0xffff_ffff_ffff_ffff
+
+/// Adds `n` to the metric. Gives back how many of its views could not take that in.
+pub fn Meters.add(m: Meters, id: u64, n: i64) -> u64 {
+    let at = id
+    let lost: u64 = 0
+    while at != NO_METER {
+        let x: view Meter = m.list[at]
+        if x.shape is .Histogram {
+            lost += m.tallies[x.slot].with { mut all => tell(mut all, x, n) }
+        } else if n != 0 {
+            let _ = m.values[at].fetch_add(n, .Relaxed)
+        }
+        if !m.seen[at].load(.Relaxed) { m.seen[at].store(true, .Relaxed) }
+        if m.fresh[at].load(.Relaxed) != ALL { m.fresh[at].store(ALL, .Relaxed) }
+        at = x.also
+    }
+    lost
+}
+
+/// Tells every reader about a measurement.
+fn tell(mut all: Vec<Spread>, x: Meter, n: i64) -> u64 {
+    let lost: u64 = 0
+    for i in 0..all.len() { if !all[i].put(n, x.per, x.bounds, x.scaling) { lost += 1 } }
+    lost
+}
+
+/// Whether anyone used the metric since the last time push number `lane` asked.
+fn Meters.used(m: Meters, id: u64, lane: u64) -> bool {
+    let bit = 1u64 << lane
+    m.fresh[id].fetch_and(ALL ^ bit, .Relaxed) & bit != 0
+}
+
+/// Shows the state `n` to reader number `lane`.
+pub fn Meters.set(m: Meters, id: u64, n: i64, lane: u64) {
+    let at = id
+    while at != NO_METER {
+        let x: view Meter = m.list[at]
+        if x.shape is .Histogram {
+            m.tallies[x.slot].with { mut all => let _ = all[lane].put(n, x.per, x.bounds, x.scaling) }
+        } else {
+            m.values[at].store(n, .Relaxed)
+        }
+        m.seen[at].store(true, .Relaxed)
+        at = x.also
+    }
+}
+
+/// Forgets a state that is no more. A histogram of it stays.
+pub fn Meters.hide(m: Meters, id: u64) {
+    let at = id
+    while at != NO_METER {
+        if !(m.list[at].shape is .Histogram) { m.seen[at].store(false, .Relaxed) }
+        at = m.list[at].also
+    }
+}
+
+/// Adds to the metric `id` under extra labels.
+pub fn Meters.add_with(m: Meters, id: u64, extra: [(str, str)], n: i64) -> u64 {
+    let id = id
+    let lost: u64 = 0
+    while id != NO_METER {
+        let x: view Meter = m.list[id]
+        let labels: Vec<(str, str)> = [(l.0.clone(), l.1.clone()) for l in extra if x.keeps(l.0)]
+        labels.sort_by({ a, b => a.0.cmp(b.0) })
+        lost += m.loose.with { mut all =>
+            let at = all.find_index({ o => o.id == id && same_labels(o.labels, labels) }) ?? all.len()
+            if at == all.len() { all.push(Loose { id, labels: labels.clone(), value: 0, tallies: if x.shape is .Histogram { [Spread {} for _ in 0..m.readers] } else { [] } }) }
+            all[at].value += n
+            tell(mut all[at].tallies, x, n)
+        }
+        id = x.also
+    }
+    lost
+}
+
+/// What reader number `lane` knows about a histogram; `fresh` makes it forget that.
+fn Meters.tally(m: Meters, id: u64, lane: u64, fresh: bool) -> Spread {
+    m.tallies[m.list[id].slot].with { mut all => if fresh { std.mem.replace(mut all[lane], Spread {}) } else { all[lane].clone() } }
+}
+
+/// How a Prometheus reader is set to name and label things.
+pub struct PromStyle {
+    pub scope_info: bool = false
+    /// Whether names end in their unit and, for counters, in `total`.
+    pub suffixes: bool = false
+    pub target_info: bool = true
+    /// Resource attributes repeated on every metric.
+    pub constants: Vec<(str, str)> = []
+}
+
+/// `name` without `suffix` and the character before it.
+fn trimmed(name: str, suffix: str) -> str {
+    if name.ends_with(suffix) && name.len() > suffix.len() + 1 { otelcol.conf.cut(name, 0, name.len() - suffix.len() - 1) } else { name.clone() }
+}
+
+/// The metric's name in Prometheus, before escaping.
+fn styled_name(m: Meter, style: PromStyle) -> str {
+    if !style.suffixes { return m.name.clone() }
+    let counter = m.shape is .Counter
+    let ratio = m.unit == "1" && m.shape is .Gauge
+    let out = if ratio { trimmed(m.name, "ratio") } else if counter { trimmed(m.name, "total") } else { m.name.clone() }
+    let unit = match m.unit { "s" => "seconds", "ms" => "milliseconds", "By" => "bytes", _ => "" }
+    if unit != "" && !out.ends_with(unit) { out.push("_$unit") }
+    if ratio { out.push("_ratio") } else if counter { out.push("_total") }
+    out
+}
+
+/// What becomes of characters that old Prometheus names cannot have.
+@derive(Copy, Eq)
+pub enum Escaping { None, Underscores, Dots, Values }
+
+fn plain_name_char(c: u32, first: bool) -> bool {
+    c >= 97 && c <= 122 || c >= 65 && c <= 90 || c == 95 || c == 58 || c >= 48 && c <= 57 && !first
+}
+
+fn plain_name(name: str) -> bool {
+    let first = true
+    for ch in name.chars() {
+        if !plain_name_char(ch, first) { return false }
+        first = false
+    }
+    !first
+}
+
+/// `model.EscapeName`.
+fn escape_name(name: str, how: Escaping) -> str {
+    if how == .None || how != .Dots && plain_name(name) { return name.clone() }
+    let out: str = if how == .Values { "U__" } else { "" }
+    let first = true
+    for ch in name.chars() {
+        let c: u32 = ch
+        let fine = plain_name_char(c, first)
+        first = false
+        match how {
+            .Underscores => if fine { out.push_scalar(ch) } else { out.push("_") },
+            .Dots => if c == 46 { out.push("_dot_") } else if fine && c != 95 { out.push_scalar(ch) } else { out.push("__") },
+            _ => if c == 95 {
+                out.push("__")
+            } else if fine {
+                out.push_scalar(ch)
+            } else {
+                out.push("_")
+                out.push_hex_u64(c.to_u64(), 1)
+                out.push("_")
+            },
+        }
+    }
+    out
+}
+
+fn push_quoted(mut out: str, value: str) {
+    out.push("\"")
+    for ch in value.chars() {
+        let c: u32 = ch
+        match c {
+            92 => out.push("\\\\"),
+            34 => out.push("\\\""),
+            10 => out.push("\\n"),
+            _ => out.push_scalar(ch),
+        }
+    }
+    out.push("\"")
+}
+
+fn push_name(mut out: str, name: str) { if plain_name(name) { out.push(name) } else { push_quoted(mut out, name) } }
+
+/// One line: `name{a="b",…} value`, with a name that needs quotes inside the braces.
+fn push_line(mut out: str, name: str, labels: [(str, str)], le: str, value: str) {
+    let started = !plain_name(name)
+    if started { out.push("{") }
+    push_name(mut out, name)
+    for l in labels {
+        out.push(if started { "," } else { "{" })
+        started = true
+        push_name(mut out, l.0)
+        out.push("=")
+        push_quoted(mut out, l.1)
+    }
+    if le != "" {
+        out.push(if started { ",le=\"" } else { "{le=\"" })
+        started = true
+        out.push(le)
+        out.push("\"")
+    }
+    out.push(if started { "} " } else { " " })
+    out.push(value)
+    out.push("\n")
+}
+
+/// One metric of a family. `order` puts it in its place among the others.
+priv struct Sample { name: str, kind: str, help: str, order: str, labels: Vec<(str, str)>, values: Vec<(str, str)> }
+
+/// Why Prometheus cannot have the metrics: it has no exponential buckets this wide. Empty when it can.
+pub fn Meters.unfit(m: Meters, style: PromStyle, lane: u64) -> str {
+    let bad: Vec<str> = []
+    for i in 0..m.list.len() {
+        let x: view Meter = m.list[i]
+        if x.scaling is .None || !m.seen[i].load(.Relaxed) { continue }
+        let t = m.tally(i, lane, false)
+        if t.scale >= -4 { continue }
+        let s = sample_of(x, [], 0, t, style)
+        bad.push("error collecting metric Desc{fqName: ${otelcol.conf.quote(s.name)}, help: ${otelcol.conf.quote(x.help)}, unit: \"\", constLabels: {}, variableLabels: {${std.text.join([l.0.clone() for l in s.labels], ",")}}}: exponential histogram scale below minimum supported: ${t.scale} (min -4)")
+    }
+    if bad.len() < 2 { return std.text.join(bad, "") }
+    "${bad.len()} error(s) occurred:\n* ${std.text.join(bad, "\n* ")}"
+}
+
+/// The registry in the Prometheus text format; `only` names the families to show, if any.
+pub fn Meters.expose(m: Meters, style: PromStyle, lane: u64, resource: [(str, str)], how: Escaping, only: [str]) -> str {
+    let samples: Vec<Sample> = []
+    for i in 0..m.list.len() {
+        if !m.seen[i].load(.Relaxed) { continue }
+        let x: view Meter = m.list[i]
+        samples.push(sample_of(x, [], m.values[i].load(.Relaxed), if x.shape is .Histogram { m.tally(i, lane, false) } else { Spread {} }, style))
+    }
+    let loose = m.loose.with { mut all => all.clone() }
+    for l in loose { samples.push(sample_of(m.list[l.id], l.labels, l.value, if l.tallies.len() > 0 { l.tallies[lane].clone() } else { Spread {} }, style)) }
+    if style.target_info {
+        let info = Meter.new("target_info", "Target metadata", "", .Gauge, "", [(r.0.clone(), r.1.clone()) for r in resource])
+        samples.push(sample_of(info, [], 1, Spread {}, PromStyle {}))
+    }
+    for cause in ["encoding", "gathering"] {
+        let e = Meter.new(
+            "promhttp_metric_handler_errors_total", "Total number of internal errors encountered by the promhttp metric handler.",
+            "", .Counter, "", [("cause", cause.clone())],
+        )
+        samples.push(sample_of(e, [], 0, Spread {}, PromStyle {}))
+    }
+    samples.sort_by({ a, b => a.name.cmp(b.name).then(a.order.cmp(b.order)) })
+    let out = ""
+    let last = ""
+    for s in samples {
+        if only.len() > 0 && !only.any({ x => x == s.name }) { continue }
+        let name = escape_name(s.name, how)
+        if s.name != last {
+            out.push("# HELP ")
+            push_name(mut out, name)
+            out.push(" ${s.help}\n# TYPE ")
+            push_name(mut out, name)
+            out.push(" ${s.kind}\n")
+            last = s.name.clone()
+        }
+        let labels: Vec<(str, str)> = [(escape_name(l.0, how), l.1.clone()) for l in s.labels]
+        if s.kind != "histogram" {
+            push_line(mut out, name, labels, "", s.values[0].1)
+            continue
+        }
+        for v in s.values {
+            match v.0 {
+                "sum" | "count" => push_line(mut out, "${name}_${v.0}", labels, "", v.1),
+                _ => push_line(mut out, "${name}_bucket", labels, v.0, v.1),
+            }
+        }
+    }
+    out
+}
+
+/// The sum of a histogram. That of a level has no meaning, so there is none.
+fn Meter.total(m: Meter, t: Spread) -> f64 { if m.steady { 0.0 } else { t.sum.to_f64() / m.per } }
+
+fn sample_of(m: Meter, extra: [(str, str)], value: i64, t: Spread, style: PromStyle) -> Sample {
+    let labels: Vec<(str, str)> = [(l.0.clone(), l.1.clone()) for l in m.labels]
+    for l in extra { labels.push((l.0.clone(), l.1.clone())) }
+    for l in style.constants { labels.push((l.0.clone(), l.1.clone())) }
+    if style.scope_info {
+        labels.push(("otel_scope_name", m.scope.clone()))
+        labels.push(("otel_scope_schema_url", m.schema.clone()))
+        labels.push(("otel_scope_version", m.version.clone()))
+    }
+    labels.sort_by({ a, b => a.0.cmp(b.0) })
+    let order = ""
+    order.push_hex_u64(labels.len(), 4)
+    for l in labels { order.push("\u{1}${l.1}") }
+    let shown = otelcol.conf.float_v(value.to_f64() / m.per)
+    let values: Vec<(str, str)> = []
+    if m.shape is .Histogram {
+        let total: u64 = 0
+        for i in 0..m.bounds.len() {
+            total += t.counts[i]
+            values.push((otelcol.conf.float_v(m.bounds[i]), "$total"))
+        }
+        values.push(("+Inf", "${t.count}"))
+        values.push(("sum", otelcol.conf.float_v(m.total(t))))
+        values.push(("count", "${t.count}"))
+    } else {
+        values.push(("", move shown))
+    }
+    let kind = match m.shape { .Counter => "counter", .Gauge => "gauge", .Histogram => "histogram" }
+    Sample { name: styled_name(m, style), kind, help: m.help.clone(), order, labels, values }
+}
+
+test "counters appear once recorded" {
+    let m = Meters.new()
+    let a = m.register(Meter.new("b_x", "B.", "", .Counter, "s", [("k", "v"), ("a", "1\"")]))
+    assert !m.expose(PromStyle {}, 0, [], .None, []).contains("b_x")
+    assert m.add(a, 0) + m.add(a, 2_000_000) == 0
+    assert m.expose(PromStyle { target_info: false }, 0, [], .None, []).starts_with("# HELP b_x B.\n# TYPE b_x counter\nb_x{a=\"1\\\"\",k=\"v\"} 2e+06\n")
+    Meters.close(move m)
+}
+
+test "names are escaped the way a scraper asks for" {
+    assert escape_name("service.a_b", .None) == "service.a_b"
+    assert escape_name("service.a_b", .Underscores) == "service_a_b"
+    assert escape_name("service.a_b", .Dots) == "service_dot_a__b"
+    assert escape_name("service.a_b", .Values) == "U__service_2e_a__b"
+    assert escape_name("a_b", .Values) == "a_b"
+    let out = ""
+    push_line(mut out, "a.b", [("c", "d"), ("e.f", "\"")], "", "1")
+    push_line(mut out, "a", [], "5", "2")
+    assert out == "{\"a.b\",c=\"d\",\"e.f\"=\"\\\"\"} 1\na{le=\"5\"} 2\n"
+}

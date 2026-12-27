@@ -1,0 +1,510 @@
+/// The validating pass over an OTLP request: it accepts what pdata's unmarshaler accepts, counts
+/// the items and tells whether marshaling the parsed request would give the same bytes back.
+namespace otlp
+
+/// A telemetry signal, which selects the request message.
+@derive(Copy, Eq, Show)
+pub enum Signal {
+    Traces,
+    Metrics,
+    Logs,
+    Profiles,
+}
+
+/// What `scan` learned about a request.
+@derive(Copy, Eq, Show)
+pub struct Info {
+    /// Spans, data points, log records or profile samples.
+    pub items: u64
+    /// Metrics or profiles; 0 for the other signals.
+    pub metrics: u64
+    /// Resource entries.
+    pub resources: u64
+    /// Whether Go's unmarshal and marshal would reproduce the input.
+    pub canonical: bool
+}
+
+/// A rejected input. `msg` is Go's error text. Go may quote input bytes that are not UTF-8; then
+/// `raw` holds the exact bytes and `msg` has them replaced, otherwise `raw` is empty.
+pub struct Error {
+    pub msg: str
+    pub raw: Vec<u8>
+}
+
+priv fn err(move msg: str) -> Error { Error { msg, raw: [] } }
+
+/// The limit pdata puts on nested AnyValue messages.
+priv const DEPTH_LIMIT: u32 = 100
+
+/// Room for the fixed levels of a request plus DEPTH_LIMIT nested values.
+priv const FRAMES: u64 = 112
+
+@derive(Copy)
+priv struct Frame {
+    msg: u32
+    last: u32
+    seen: u32
+    depth: u32
+    start: u64
+    end: u64
+}
+
+priv const BLANK: Frame = Frame { msg: 0, last: 0, seen: 0, depth: 0, start: 0, end: 0 }
+
+priv const FAULT_EOF: u32 = 1
+priv const FAULT_OVERFLOW: u32 = 2
+priv const FAULT_LENGTH: u32 = 3
+priv const FAULT_DEPTH: u32 = 4
+priv const FAULT_GROUP: u32 = 5
+priv const FAULT_WIRE: u32 = 6
+priv const FAULT_FIELD: u32 = 7
+priv const FAULT_FIELD_WIRE: u32 = 8
+priv const FAULT_FIELD_LEN: u32 = 9
+priv const FAULT_ID16: u32 = 10
+priv const FAULT_ID8: u32 = 11
+priv const FAULT_IDP: u32 = 12
+
+/// The state of a walk. It keeps its frames, so one walker serves many small checks.
+priv struct Walker {
+    frames: Vec<Frame>
+    items: u64
+    metrics: u64
+    resources: u64
+    canonical: bool
+    /// A replaced oneof or a deprecated field was seen, so the counts may include dropped items.
+    recount: bool
+    fault: u32
+    a: i64
+    b: u64
+    c: u64
+}
+
+pub fn Walker.new() -> Walker {
+    Walker {
+        frames: Vec.filled(FRAMES, BLANK), items: 0, metrics: 0, resources: 0,
+        canonical: true, recount: false, fault: 0, a: 0, b: 0, c: 0,
+    }
+}
+
+pub fn Walker.error(w: Walker) -> Error {
+    err(match w.fault {
+        FAULT_OVERFLOW => "proto: integer overflow",
+        FAULT_LENGTH => "proto: negative length found during unmarshaling",
+        FAULT_DEPTH => "proto: exceeded max recursion depth",
+        FAULT_GROUP => "proto: unexpected end of group",
+        FAULT_WIRE => "proto: illegal wireType ${w.a}",
+        FAULT_FIELD => "proto: Link: illegal field=${w.a} (tag=${w.b}, pos=${w.c})",
+        FAULT_FIELD_WIRE => "proto: wrong wireType = ${w.a} for field ${fld(w.b).name}",
+        FAULT_FIELD_LEN => "proto: invalid field len = ${w.a} for field ${fld(w.b).name}",
+        FAULT_ID16 => "unmarshal: invalid TraceID length",
+        FAULT_ID8 => "unmarshal: invalid SpanID length",
+        FAULT_IDP => "unmarshal: invalid ProfileID length",
+        _ => "unexpected EOF",
+    })
+}
+
+@cold
+priv fn Walker.var_fault(mut w: Walker, pos: u64) -> bool {
+    w.fault = if pos == VAR_OVERFLOW { FAULT_OVERFLOW } else { FAULT_EOF }
+    false
+}
+
+@cold
+priv fn Walker.set_fault(mut w: Walker, fault: u32) -> bool {
+    w.fault = fault
+    false
+}
+
+/// Reads a tag at `pos`. The result holds the tag, or a fault is set and the position is VAR_EOF.
+priv fn Walker.tag(mut w: Walker, data: [u8], pos: u64, start: u64, end: u64) -> Var {
+    let t = read_var(data, pos, end)
+    if t.pos >= VAR_OVERFLOW {
+        w.var_fault(t.pos)
+        return Var { v: 0, pos: VAR_EOF }
+    }
+    let num = (t.v >> 3).to_u32().to_i32()
+    if num <= 0 {
+        w.fault = FAULT_FIELD
+        w.a = num.to_i64()
+        w.b = t.v
+        w.c = t.pos - start
+        return Var { v: 0, pos: VAR_EOF }
+    }
+    t
+}
+
+/// Skips the value of a field pdata does not know. Returns VAR_EOF with a fault set on bad input.
+/// Go returns from a group at the first plain field inside it and then rejects the end-group tag,
+/// so only groups of empty groups are accepted.
+priv fn Walker.skip(mut w: Walker, data: [u8], from: u64, start: u64, end: u64, first: u64) -> u64 {
+    let pos = from
+    let wire = first
+    let depth: u64 = 0
+    while pos < end {
+        if wire == 3 {
+            depth += 1
+        } else if wire == 4 {
+            if depth == 0 {
+                w.fault = FAULT_GROUP
+                return VAR_EOF
+            }
+            depth -= 1
+        } else {
+            return w.skip_scalar(data, pos, end, wire)
+        }
+        if depth == 0 { return pos }
+        let t = w.tag(data, pos, start, end)
+        if w.fault != 0 { return VAR_EOF }
+        pos = t.pos
+        wire = t.v & 7
+    }
+    w.fault = FAULT_EOF
+    VAR_EOF
+}
+
+priv fn Walker.skip_scalar(mut w: Walker, data: [u8], pos: u64, end: u64, wire: u64) -> u64 {
+    if wire == 1 || wire == 5 {
+        let n: u64 = if wire == 1 { 8 } else { 4 }
+        if end - pos >= n { return pos + n }
+        w.fault = FAULT_EOF
+        return VAR_EOF
+    }
+    if wire > 5 {
+        w.fault = FAULT_WIRE
+        w.a = wire.to_i64()
+        return VAR_EOF
+    }
+    let x = read_var(data, pos, end)
+    if x.pos >= VAR_OVERFLOW {
+        w.var_fault(x.pos)
+        return VAR_EOF
+    }
+    if wire == 0 { return x.pos }
+    if x.v > 0x7FFF_FFFF_FFFF_FFFF {
+        w.fault = FAULT_LENGTH
+        return VAR_EOF
+    }
+    if x.v > end - x.pos {
+        w.fault = FAULT_EOF
+        return VAR_EOF
+    }
+    x.pos + x.v
+}
+
+/// Whether a decoded varint is the value and encoding pdata would write for a field of `kind`.
+@inline(always)
+priv fn is_canonical_var(kind: u32, data: [u8], v: u64, from: u64, to: u64) -> bool {
+    if !is_minimal(data, v, from, to) { return false }
+    if kind <= K_I64 { return true }
+    if kind == K_BOOL { return v <= 1 }
+    if kind == K_I32 || kind == K_ENUM { return v == sext32(v) }
+    v <= 0xFFFF_FFFF
+}
+
+/// Whether the AnyValue payload of `size >= 2` bytes at `at` is a canonical short string, bool, double
+/// or int of at most three bytes.
+@inline(always)
+priv fn small_value(data: [u8], at: u64, size: u64) -> bool {
+    let tag = data[at]
+    if tag == 0x0A { return data[at + 1].to_u64() == size - 2 && size < 0x82 }
+    if tag == 0x21 { return size == 9 }
+    if tag == 0x10 { return size == 2 && data[at + 1] <= 1 }
+    if tag != 0x18 || size > 4 { return false }
+    let last = data[at + size - 1]
+    if last >= 0x80 || (last == 0 && size > 2) { return false }
+    (size < 3 || data[at + 1] >= 0x80) && (size < 4 || data[at + 2] >= 0x80)
+}
+
+/// The end of the KeyValue whose length byte is at `pos` when it is small, has a plain value and is
+/// in canonical form, which puts the value before the key. Otherwise 0.
+@inline(always)
+priv fn small_key_value(data: [u8], pos: u64, end: u64) -> u64 {
+    if end - pos < 8 { return 0 }
+    let len = data[pos].to_u64()
+    let size = data[pos + 2].to_u64()
+    let stop = pos + 1 + len
+    let key = pos + 3 + size
+    if len >= 0x80 || stop > end || data[pos + 1] != 0x12 || size < 2 || key + 3 > stop { return 0 }
+    if data[key] != 0x0A || key + 2 + data[key + 1].to_u64() != stop { return 0 }
+    if small_value(data, pos + 3, size) { stop } else { 0 }
+}
+
+/// The byte at `pos`, or 0 at the end of the message.
+@inline(always)
+priv fn data_at(data: [u8], pos: u64, end: u64) -> u64 { if pos < end { data[pos].to_u64() } else { 0 } }
+
+/// Where the value field starts in the KeyValue payload `data[at..end]` when it is small, has a plain
+/// value and would be canonical with its two fields swapped, which is how most senders write it.
+/// Otherwise 0.
+@inline(always)
+priv fn key_first(data: [u8], at: u64, end: u64) -> u64 {
+    let size = end - at
+    if size < 7 || size > 127 || data[at] != 0x0A { return 0 }
+    let key = data[at + 1].to_u64()
+    let mid = at + 2 + key
+    if key == 0 || key + 6 > size || data[mid] != 0x12 || data[mid + 1].to_u64() != end - mid - 2 { return 0 }
+    if small_value(data, mid + 2, end - mid - 2) { mid } else { 0 }
+}
+
+/// Walks `data[from..to]` as message `top_msg` at value depth `depth`. False means the input is
+/// invalid (`fault` is set) or, with `probe`, that it is not canonical.
+pub fn Walker.walk(mut w: Walker, data: [u8], top_msg: u32, from: u64, to: u64, depth0: u32, probe: bool) -> bool {
+    if to > data.len() || from > to { return w.set_fault(FAULT_EOF) }
+    if top_msg <= M_KEY_VALUE && depth0 >= DEPTH_LIMIT { return w.set_fault(FAULT_DEPTH) }
+    let msg = top_msg
+    let last: u32 = 0
+    let seen: u32 = 0
+    let depth = depth0
+    let start = from
+    let end = to
+    let pos = from
+    let top: u64 = 0
+    let clean = true
+    loop {
+        if pos >= end {
+            if seen & NEED[msg.to_u64()] != NEED[msg.to_u64()] { clean = false }
+            if !clean {
+                w.canonical = false
+                if probe { return false }
+            }
+            if top == 0 { return true }
+            top -= 1
+            let f = w.frames[top]
+            msg = f.msg
+            last = f.last
+            seen = f.seen
+            depth = f.depth
+            start = f.start
+            end = f.end
+            clean = true
+            continue
+        }
+        let e = TAGS[msg.to_u64() * 256 + data[pos].to_u64()]
+        pos += 1
+        if e == 0 {
+            let t = w.tag(data, pos - 1, start, end)
+            if w.fault != 0 { return false }
+            let slot = num_slot((t.v >> 3).to_u32())
+            let known = if slot == 0 { 0 } else { NUMS[msg.to_u64() * 18 + slot] }
+            if known == 0 {
+                clean = false
+                pos = w.skip(data, t.pos, start, end, t.v & 7)
+                if w.fault != 0 { return false }
+                continue
+            }
+            let row = t_row(known)
+            let wire = (t.v & 7).to_u32()
+            e = known
+            if wire != fld(row).wire {
+                if wire != 2 || !is_packable(row) {
+                    w.a = wire.to_i64()
+                    w.b = row
+                    return w.set_fault(FAULT_FIELD_WIRE)
+                }
+                e = known | T_PACKED
+            }
+            if slot == 17 {
+                clean = false
+                w.recount = true
+            }
+            if t.v >> 32 != 0 || !is_minimal(data, t.v, pos - 1, t.pos) { clean = false }
+            pos = t.pos
+        }
+        let kind = t_kind(e)
+        let order = t_order(e)
+        if order <= last {
+            // Only repeated messages and strings may appear twice in a row.
+            if order < last || e & T_REP == 0 || kind > K_BYTES {
+                clean = false
+            }
+        }
+        // The data points of a metric type that a later one replaces are counted but do not remain.
+        if seen & (1 << order) != 0 && e & T_ONEOF != 0 && msg == M_METRIC { w.recount = true }
+        last = order
+        seen |= 1 << order
+        if probe && (!clean || NEED[msg.to_u64()] & ((1 << order) - 1) & (seen ^ 0xFFFF_FFFF) != 0) {
+            w.canonical = false
+            return false
+        }
+
+        if kind <= K_IDP || e & T_PACKED != 0 {
+            let child = t_child(e)
+            if child == M_KEY_VALUE && kind == K_MSG {
+                if depth + 2 < DEPTH_LIMIT {
+                    let next = small_key_value(data, pos, end)
+                    if next != 0 {
+                        pos = next
+                        continue
+                    }
+                    let stop = pos + 1 + data_at(data, pos, end)
+                    if !probe && stop <= end && key_first(data, pos + 1, stop) != 0 {
+                        w.canonical = false
+                        pos = stop
+                        continue
+                    }
+                }
+            }
+            let n = read_var(data, pos, end)
+            if n.pos >= VAR_OVERFLOW { return w.var_fault(n.pos) }
+            if n.v > 0x7FFF_FFFF_FFFF_FFFF { return w.set_fault(FAULT_LENGTH) }
+            if n.v > end - n.pos { return w.set_fault(FAULT_EOF) }
+            if !is_minimal(data, n.v, pos, n.pos) { clean = false }
+            pos = n.pos
+            let stop = n.pos + n.v
+            if kind == K_MSG {
+                let class = t_class(e)
+                if class != 0 {
+                    if class == 1 { w.items += 1 } else if class == 2 { w.metrics += 1 } else { w.resources += 1 }
+                }
+                let inner: u32 = 0
+                if child <= M_KEY_VALUE {
+                    if msg <= M_KEY_VALUE { inner = depth + 1 }
+                    if inner >= DEPTH_LIMIT { return w.set_fault(FAULT_DEPTH) }
+                }
+                if !clean {
+                    w.canonical = false
+                    if probe { return false }
+                }
+                w.frames[top] = Frame { msg, last, seen, depth, start, end }
+                top += 1
+                msg = child
+                last = 0
+                seen = 0
+                depth = inner
+                start = pos
+                end = stop
+                clean = true
+                continue
+            }
+            if kind <= K_BYTES {
+                if n.v == 0 && e & (T_REP | T_ONEOF) == 0 { clean = false }
+                pos = stop
+                continue
+            }
+            if kind <= K_IDP {
+                if n.v != 0 {
+                    let want: u64 = if kind == K_ID8 { 8 } else { 16 }
+                    if n.v != want {
+                        return w.set_fault(if kind == K_ID16 { FAULT_ID16 } else if kind == K_ID8 { FAULT_ID8 } else { FAULT_IDP })
+                    }
+                    if is_zero(data, pos, stop) { clean = false }
+                }
+                pos = stop
+                continue
+            }
+            if n.v == 0 { clean = false }
+            if kind <= K_DOUBLE {
+                if n.v % 8 != 0 {
+                    w.a = (n.v % 8).to_i64()
+                    w.b = t_row(e)
+                    return w.set_fault(FAULT_FIELD_LEN)
+                }
+                pos = stop
+                continue
+            }
+            while pos < stop {
+                let x = read_var(data, pos, stop)
+                if x.pos >= VAR_OVERFLOW { return w.var_fault(x.pos) }
+                if !is_canonical_var(kind, data, x.v, pos, x.pos) { clean = false }
+                pos = x.pos
+            }
+            continue
+        }
+        if e & T_REP != 0 { clean = false }
+        if kind <= K_DOUBLE {
+            if end - pos < 8 { return w.set_fault(FAULT_EOF) }
+            if e & (T_OPT | T_ONEOF) == 0 {
+                let v = std.bytes.load_u64_le(data, pos)
+                if v == 0 || (kind == K_DOUBLE && v == NEG_ZERO) { clean = false }
+            }
+            pos += 8
+            continue
+        }
+        if kind == K_FIX32 {
+            if end - pos < 4 { return w.set_fault(FAULT_EOF) }
+            if std.bytes.load_u32_le(data, pos) == 0 { clean = false }
+            pos += 4
+            continue
+        }
+        let x = read_var(data, pos, end)
+        if x.pos >= VAR_OVERFLOW { return w.var_fault(x.pos) }
+        if x.v == 0 && e & T_ONEOF == 0 { clean = false }
+        if !is_canonical_var(kind, data, x.v, pos, x.pos) { clean = false }
+        pos = x.pos
+    }
+}
+
+/// The bits of -0.0, which pdata treats as unset like 0.
+priv const NEG_ZERO: u64 = 0x8000_0000_0000_0000
+
+priv fn is_zero(data: [u8], from: u64, to: u64) -> bool {
+    for i in from..to { if data[i] != 0 { return false } }
+    true
+}
+
+/// The request message of a signal.
+priv fn request_msg(sig: Signal) -> u32 {
+    match sig {
+        Signal.Traces => M_EXPORT_TRACE_SERVICE_REQUEST,
+        Signal.Metrics => M_EXPORT_METRICS_SERVICE_REQUEST,
+        Signal.Logs => M_EXPORT_LOGS_SERVICE_REQUEST,
+        Signal.Profiles => M_EXPORT_PROFILES_SERVICE_REQUEST,
+    }
+}
+
+/// Checks a request the way pdata unmarshals it and counts its items.
+pub fn scan(sig: Signal, data: [u8]) -> Info fails { Error } {
+    let w = Walker.new()
+    if !w.walk(data, request_msg(sig), 0, data.len(), 0, false) { fail w.error() }
+    if sig == Signal.Profiles { return scan_profiles(w, data)? }
+    if w.recount {
+        let r = Rewriter.new(data.len() + 64, false, false)
+        Rewriter.message(mut r, data, request_msg(sig), 0, data.len())
+        w = Walker.new()
+        w.walk(r.out.view_of(), request_msg(sig), 0, r.out.len(), 0, false)
+        w.canonical = false
+    }
+    w.info()
+}
+
+pub fn Walker.info(w: Walker) -> Info {
+    Info { items: w.items, metrics: w.metrics, resources: w.resources, canonical: w.canonical }
+}
+
+/// The bytes Go's unmarshal and marshal give for a request.
+pub fn canonicalize(sig: Signal, data: [u8]) -> Vec<u8> fails { Error } {
+    let info = scan(sig, data)?
+    if info.canonical { return data.to_vec() }
+    if sig == Signal.Profiles { return convert_profiles(parse_profiles(data, false)?) }
+    rewrite(sig, data, false)
+}
+
+/// The canonical form of a request that `scan` accepted.
+priv fn rewrite(sig: Signal, data: [u8], neg_zero: bool) -> Vec<u8> {
+    let r = Rewriter.new(data.len() + data.len() / 8 + 64, false, neg_zero)
+    Rewriter.message(mut r, data, request_msg(sig), 0, data.len())
+    r.out.into_vec()
+}
+
+/// What pdata holds after parsing `data`, as the canonical protobuf bytes of that value. For
+/// profiles that is the resolved form. `neg_zero` keeps the -0.0 values that marshaling drops.
+priv fn parsed(sig: Signal, data: [u8], neg_zero: bool) -> Vec<u8> fails { Error } {
+    if sig == Signal.Profiles { return parse_profiles(data, neg_zero)? }
+    let w = Walker.new()
+    if !w.walk(data, request_msg(sig), 0, data.len(), 0, false) { fail w.error() }
+    if w.canonical { data.to_vec() } else { rewrite(sig, data, neg_zero) }
+}
+
+/// The bytes pdata marshals for a value in the form `parsed` returns.
+priv fn marshaled(sig: Signal, move value: Vec<u8>) -> Vec<u8> {
+    if sig == Signal.Profiles { convert_profiles(value) } else { move value }
+}
+
+/// The size pdata's ProtoMarshaler reports for a request, or 0 for one that `scan` rejects. For
+/// profiles Go measures the attribute strings in place of their references.
+pub fn bytes_size(sig: Signal, data: [u8]) -> u64 {
+    match try parsed(sig, data, false) {
+        .Ok(v) => v.len(),
+        .Err(_) => 0,
+    }
+}

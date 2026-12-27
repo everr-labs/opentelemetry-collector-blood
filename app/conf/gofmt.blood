@@ -1,0 +1,488 @@
+/// Go's formatting verbs, as far as configuration messages and printed configs need them.
+namespace otelcol.conf
+
+fn in_ranges(table: [u32], c: u32) -> bool {
+    loop (lo: u64 = 0, hi: u64 = table.len() / 2) {
+        if lo >= hi { break false }
+        let mid = lo + (hi - lo) / 2
+        if c < table[mid * 2] { continue(lo, mid) }
+        if c > table[mid * 2 + 1] { continue(mid + 1, hi) }
+        break true
+    }
+}
+
+pub fn is_print(c: u32) -> bool { in_ranges(PRINTABLE, c) }
+
+/// Whether `s` matches `^[^\pZ\pC\pS]+$`.
+pub fn is_component_name(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for c in s.chars() {
+        if in_ranges(NAME_EXCLUDED, c) { return false }
+    }
+    true
+}
+
+/// `strconv.Quote(s)`, which is also `%q`.
+pub fn quote(s: str) -> str {
+    let out = ""
+    out.push("\"")
+    for ch in s.chars() {
+        let c: u32 = ch
+        match c {
+            7 => out.push("\\a"),
+            8 => out.push("\\b"),
+            9 => out.push("\\t"),
+            10 => out.push("\\n"),
+            11 => out.push("\\v"),
+            12 => out.push("\\f"),
+            13 => out.push("\\r"),
+            34 => out.push("\\\""),
+            92 => out.push("\\\\"),
+            _ => {
+                if is_print(c) {
+                    out.push_scalar(c)
+                } else if c < 128 {
+                    out.push("\\x")
+                    out.push_hex_u64(c.to_u64(), 2)
+                } else if c < 0x10000 {
+                    out.push("\\u")
+                    out.push_hex_u64(c.to_u64(), 4)
+                } else {
+                    out.push("\\U")
+                    out.push_hex_u64(c.to_u64(), 8)
+                }
+            },
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// `%v` of a `float64`: shortest digits, with an exponent below 1e-4 and from 1e6.
+pub fn float_v(x: f64) -> str {
+    if x.is_nan() { return "NaN" }
+    if x.is_infinite() { return if x > 0.0 { "+Inf" } else { "-Inf" } }
+    shortest(x, 6)
+}
+
+/// Shortest round-trip digits; an exponent appears when it is under -4 or at least `limit`.
+pub fn shortest(x: f64, limit: i64) -> str {
+    if x == 0.0 { return if x.to_bits() == 0 { "0" } else { "-0" } }
+    let raw = ""
+    raw.push_f64_shortest(x.abs())
+    // Split the shortest text into digits and a decimal exponent, whichever form it came in.
+    let digits: Vec<u8> = []
+    let point: i64 = 0
+    let seen_point = false
+    let exp: i64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '.' {
+            seen_point = true
+        } else if b == 'e' || b == 'E' {
+            let tail: view str = raw[i + 1..]
+            let unsigned: view str = if tail.starts_with("+") { tail[1..] } else { tail }
+            exp = std.num.parse_i64(unsigned) ?? 0
+            break
+        } else {
+            if !seen_point { point += 1 }
+            digits.push(b)
+        }
+        i += 1
+    }
+    // Drop leading and trailing zeros so `digits` is the significand d.ddd with `exp10`.
+    let lead: u64 = 0
+    while lead < digits.len() && digits[lead] == '0' { lead += 1 }
+    let end = digits.len()
+    while end > lead && digits[end - 1] == '0' { end -= 1 }
+    let exp10 = point - lead.to_i64() - 1 + exp
+    let out = ""
+    if x < 0.0 { out.push("-") }
+    let n = end - lead
+    if exp10 < -4 || exp10 >= limit {
+        out.push_byte(digits[lead])
+        if n > 1 {
+            out.push(".")
+            for k in lead + 1..end { out.push_byte(digits[k]) }
+        }
+        out.push(if exp10 < 0 { "e-" } else { "e+" })
+        let mag = if exp10 < 0 { 0 - exp10 } else { exp10 }
+        if mag < 10 { out.push("0") }
+        out.push_i64(mag)
+    } else if exp10 < 0 {
+        out.push("0.")
+        for _ in 0..(0 - exp10 - 1).to_u64() { out.push("0") }
+        for k in lead..end { out.push_byte(digits[k]) }
+    } else {
+        let whole = exp10.to_u64() + 1
+        for k in 0..whole {
+            if k < n { out.push_byte(digits[lead + k]) } else { out.push("0") }
+        }
+        if n > whole {
+            out.push(".")
+            for k in whole..n { out.push_byte(digits[lead + k]) }
+        }
+    }
+    out
+}
+
+/// `time.Duration.String`.
+pub fn duration(d: i64) -> str {
+    if d == 0 { return "0s" }
+    let neg = d < 0
+    // The magnitude of the smallest i64 only fits unsigned.
+    let u = if neg { 0u64.wrapping_sub(d.to_u64()) } else { d.to_u64() }
+    let out = ""
+    if neg { out.push("-") }
+    if u < 1_000_000_000 {
+        if u < 1_000 {
+            out.push_u64(u)
+            out.push("ns")
+        } else if u < 1_000_000 {
+            push_frac(mut out, u, 1_000)
+            out.push("µs")
+        } else {
+            push_frac(mut out, u, 1_000_000)
+            out.push("ms")
+        }
+        return out
+    }
+    let secs = u / 1_000_000_000
+    let hours = secs / 3600
+    let mins = secs / 60 % 60
+    if hours > 0 {
+        out.push_u64(hours)
+        out.push("h")
+    }
+    if hours > 0 || mins > 0 {
+        out.push_u64(mins)
+        out.push("m")
+    }
+    push_frac(mut out, u - (secs / 60) * 60_000_000_000, 1_000_000_000)
+    out.push("s")
+    out
+}
+
+/// `v / unit` with as many decimals as it needs.
+fn push_frac(mut out: str, v: u64, unit: u64) {
+    out.push_u64(v / unit)
+    let rest = v % unit
+    if rest == 0 { return }
+    out.push(".")
+    let place = unit / 10
+    while rest > 0 {
+        out.push_u64(rest / place)
+        rest = rest % place
+        place = if place >= 10 { place / 10 } else { 1 }
+    }
+}
+
+pub struct BadDuration { pub msg: str }
+
+const DURATION_LIMIT: u64 = 9_223_372_036_854_775_808
+
+/// The library drops the last word of the message, which is the quoted input or its tail.
+fn refused_duration(msg: str, s: str) -> BadDuration {
+    let full = "$msg \""
+    for ch in s.chars() {
+        let c: u32 = ch
+        if c == 34 || c == 92 {
+            full.push("\\")
+            full.push_scalar(c)
+        } else if c < 32 || c >= 128 {
+            let one = ""
+            one.push_scalar(c)
+            let raw: [u8] = one
+            for b in raw {
+                full.push("\\x")
+                full.push_hex_u64(b.to_u64(), 2)
+            }
+        } else {
+            full.push_scalar(c)
+        }
+    }
+    full.push("\"")
+    BadDuration { msg: cut(full, 0, full.rfind(" ") ?? full.len()) }
+}
+
+/// `time.ParseDuration`, failing with the text `mapstructure` reports for it.
+pub fn parse_duration(s: str) -> i64 fails { BadDuration } {
+    let invalid = refused_duration("time: invalid duration", s)
+    let at: u64 = 0
+    let neg = false
+    if s.len() > 0 && (s.byte(0) == '-' || s.byte(0) == '+') {
+        neg = s.byte(0) == '-'
+        at = 1
+    }
+    if s.len() - at == 1 && s.byte(at) == '0' { return 0 }
+    if at == s.len() { fail move invalid }
+    let total: u64 = 0
+    while at < s.len() {
+        let c = s.byte(at)
+        if c != '.' && !std.text.is_ascii_digit(c) { fail move invalid }
+        let whole: u64 = 0
+        let whole_start = at
+        while at < s.len() && std.text.is_ascii_digit(s.byte(at)) {
+            if whole > DURATION_LIMIT / 10 { fail move invalid }
+            whole = whole * 10 + (s.byte(at) - '0').to_u64()
+            if whole > DURATION_LIMIT { fail move invalid }
+            at += 1
+        }
+        let digits_before = at > whole_start
+        let frac: u64 = 0
+        let scale: f64 = 1.0
+        let digits_after = false
+        if at < s.len() && s.byte(at) == '.' {
+            at += 1
+            let frac_start = at
+            let overflow = false
+            while at < s.len() && std.text.is_ascii_digit(s.byte(at)) {
+                if !overflow {
+                    if frac > (DURATION_LIMIT - 1) / 10 {
+                        overflow = true
+                    } else {
+                        let y = frac * 10 + (s.byte(at) - '0').to_u64()
+                        if y > DURATION_LIMIT {
+                            overflow = true
+                        } else {
+                            frac = y
+                            scale *= 10.0
+                        }
+                    }
+                }
+                at += 1
+            }
+            digits_after = at > frac_start
+        }
+        if !digits_before && !digits_after { fail move invalid }
+        let unit_start = at
+        while at < s.len() && s.byte(at) != '.' && !std.text.is_ascii_digit(s.byte(at)) { at += 1 }
+        if at == unit_start { fail refused_duration("time: missing unit in duration", s) }
+        let bytes: [u8] = s
+        let unit = unit_ns(bytes[unit_start..at])
+        if unit == 0 { fail BadDuration { msg: "time: unknown unit" } }
+        if whole > DURATION_LIMIT / unit { fail move invalid }
+        let v = whole * unit
+        if frac > 0 {
+            v += (frac.to_f64() * (unit.to_f64() / scale)).to_u64()
+            if v > DURATION_LIMIT { fail move invalid }
+        }
+        total += v
+        if total > DURATION_LIMIT { fail move invalid }
+    }
+    if neg { return 0u64.wrapping_sub(total).to_i64() }
+    if total > DURATION_LIMIT - 1 { fail move invalid }
+    total.to_i64()
+}
+
+fn unit_ns(u: [u8]) -> u64 {
+    if u.eq(b"ns") { return 1 }
+    if u.eq(b"us") || u.eq(b"\xc2\xb5s") || u.eq(b"\xce\xbcs") { return 1_000 }
+    if u.eq(b"ms") { return 1_000_000 }
+    if u.eq(b"s") { return 1_000_000_000 }
+    if u.eq(b"m") { return 60_000_000_000 }
+    if u.eq(b"h") { return 3_600_000_000_000 }
+    0
+}
+
+/// `reflect.TypeOf(a).String()`.
+pub fn Any.type_name(a: Any) -> str {
+    match a {
+        .Nil => "<nil>",
+        .Bool(_) => "bool",
+        .Int(_) => "int",
+        .Int64(_) => "int64",
+        .Uint64(_) => "uint64",
+        .Float(_) => "float64",
+        .Str(_) => "string",
+        .Time(_) => "time.Time",
+        .Duration(_) => "time.Duration",
+        .List { .. } => "[]interface {}",
+        .Map { .. } => "map[string]interface {}",
+        .LooseMap { .. } => "map[interface {}]interface {}",
+        .Expanded { .. } => "internal.ExpandedValue",
+    }
+}
+
+/// `reflect.TypeOf(a).Kind()`.
+pub fn Any.kind_name(a: Any) -> str {
+    match a {
+        .Time(_) => "struct",
+        .Duration(_) => "int64",
+        .List { .. } => "slice",
+        .Map { .. } | .LooseMap { .. } => "map",
+        .Expanded { .. } => "struct",
+        _ => a.type_name(),
+    }
+}
+
+/// `fmt.Sprintf("%v", a)`.
+pub fn Any.format(a: Any) -> str {
+    let out = ""
+    push_any(mut out, a)
+    out
+}
+
+fn push_any(mut out: str, a: Any) {
+    match a {
+        .Nil => out.push("<nil>"),
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Int(n) | .Int64(n) => out.push_i64(n),
+        .Uint64(n) => out.push_u64(n),
+        .Float(x) => out.push(float_v(x)),
+        .Str(s) => out.push(s),
+        .Time(t) => out.push(stamp_text(t)),
+        .Duration(d) => out.push(duration(d)),
+        .List { items, .. } => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(" ") }
+                push_any(mut out, items[i])
+            }
+            out.push("]")
+        },
+        .Map { items, .. } => {
+            out.push("map[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(" ") }
+                out.push(items[i].key)
+                out.push(":")
+                push_any(mut out, items[i].val)
+            }
+            out.push("]")
+        },
+        .LooseMap { items } => {
+            out.push("map[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(" ") }
+                push_any(mut out, items[i].key)
+                out.push(":")
+                push_any(mut out, items[i].val)
+            }
+            out.push("]")
+        },
+        .Expanded { value, original } => {
+            out.push("{")
+            push_any(mut out, value.view())
+            out.push(" ")
+            out.push(original)
+            out.push("}")
+        },
+    }
+}
+
+/// Civil date of a day number counted from 1970-01-01.
+fn civil(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    (y, m, d)
+}
+
+fn push_pad(mut out: str, n: i64, width: u64) {
+    let digits = ""
+    digits.push_i64(n)
+    for _ in digits.len()..width { out.push("0") }
+    out.push(digits)
+}
+
+fn push_clock(mut out: str, t: Stamp, sep: str) {
+    let local = t.sec + t.offset.to_i64()
+    let secs = std.i64.rem_floor(local, 86400)
+    let days = (local - secs) / 86400
+    let (y, m, d) = civil(days)
+    push_pad(mut out, y, 4)
+    out.push("-")
+    push_pad(mut out, m, 2)
+    out.push("-")
+    push_pad(mut out, d, 2)
+    out.push(sep)
+    push_pad(mut out, secs / 3600, 2)
+    out.push(":")
+    push_pad(mut out, secs / 60 % 60, 2)
+    out.push(":")
+    push_pad(mut out, secs % 60, 2)
+    if t.nsec > 0 {
+        let frac = ""
+        push_pad(mut frac, t.nsec.to_i64(), 9)
+        out.push(".")
+        out.push(strip_zeros(frac))
+    }
+}
+
+fn strip_zeros(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '0' { end -= 1 }
+    s[..end]
+}
+
+/// `time.Time.String`.
+fn stamp_text(t: Stamp) -> str {
+    let out = ""
+    push_clock(mut out, t, " ")
+    out.push(" ")
+    let zone = ""
+    push_zone(mut zone, t.offset, "")
+    out.push(zone)
+    out.push(" ")
+    out.push(if t.utc { "UTC" } else { zone })
+    out
+}
+
+fn push_zone(mut out: str, offset: i32, sep: str) {
+    let mag = (if offset < 0 { 0 - offset } else { offset }).to_i64()
+    out.push(if offset < 0 { "-" } else { "+" })
+    push_pad(mut out, mag / 3600, 2)
+    out.push(sep)
+    push_pad(mut out, mag / 60 % 60, 2)
+}
+
+/// `time.Time` in RFC 3339 with nanoseconds, as both YAML and JSON write it.
+pub fn Stamp.rfc3339(t: Stamp) -> str {
+    let out = ""
+    push_clock(mut out, t, "T")
+    if t.offset == 0 && t.utc { out.push("Z") } else { push_zone(mut out, t.offset, ":") }
+    out
+}
+
+test "quoting follows strconv" {
+    assert quote("a\"b\\c\n") == r#""a\"b\\c\n""#
+    assert quote("é\u{200b}") == "\"é\\u200b\""
+    assert quote("\u{1}") == "\"\\x01\""
+}
+
+test "float formatting follows %v" {
+    assert float_v(1.5) == "1.5"
+    assert float_v(0.0) == "0"
+    assert float_v(1e21) == "1e+21"
+    assert float_v(123456789.0) == "1.23456789e+08"
+    assert float_v(0.00001) == "1e-05"
+    assert float_v(-0.25) == "-0.25"
+    assert float_v(100000.0) == "100000"
+}
+
+test "durations round trip" {
+    assert duration(200_000_000) == "200ms"
+    assert duration(90_000_000_000) == "1m30s"
+    assert duration(1_500_000_000) == "1.5s"
+    assert duration(3_600_000_000_000) == "1h0m0s"
+    assert duration(1_500) == "1.5µs"
+    assert parse_duration("1m30s")? == 90_000_000_000
+    assert parse_duration("-1.5h")? == -5_400_000_000_000
+    assert parse_duration("0")? == 0
+    assert (try parse_duration("5")).ok() is .None
+    assert (try parse_duration("5 parsecs")).ok() is .None
+}
+
+test "times print as Go prints them" {
+    let t = Stamp { sec: 1577934245, nsec: 500_000_000 }
+    assert stamp_text(t) == "2020-01-02 03:04:05.5 +0000 UTC"
+    assert t.rfc3339() == "2020-01-02T03:04:05.5Z"
+}

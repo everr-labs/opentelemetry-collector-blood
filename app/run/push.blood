@@ -1,0 +1,936 @@
+/// The collector's own metrics and logs on their way to an OTLP endpoint or the console, as the
+/// OpenTelemetry Go SDK sends them.
+namespace otelcol.run
+
+const LOG_SCOPE: str = "go.opentelemetry.io/collector/service"
+
+/// Where own telemetry goes: standard output, or a client by its position in the world.
+@derive(Copy, Eq)
+pub enum Outlet { Console, Grpc(u64), Http(u64) }
+
+pub struct OwnGrpc { pub client: std.sync.Mutex<wire.GrpcClient>, pub timeout: i64 }
+
+pub struct OwnHttp { pub client: std.sync.Mutex<wire.HttpClient>, pub url: str, pub agent: str, pub timeout: i64 }
+
+pub fn OwnGrpc.close(move x: OwnGrpc) needs { Sys } {
+    let OwnGrpc { client, .. } = move x
+    wire.GrpcClient.close(std.sync.Mutex.into_inner(move client))
+}
+
+pub fn OwnHttp.close(move x: OwnHttp) needs { Sys } {
+    let OwnHttp { client, .. } = move x
+    wire.HttpClient.close(std.sync.Mutex.into_inner(move client))
+}
+
+/// When a sum starts over at every push.
+@derive(Copy, Eq)
+pub enum Temporality { Cumulative, Delta, LowMemory }
+
+/// What a push last saw of a metric.
+priv struct Past { value: i64 }
+
+pub struct MetricPush {
+    pub outlet: Outlet
+    pub every: i64
+    pub timeout: i64
+    pub temporality: Temporality
+    /// Its number among the metric readers.
+    pub lane: u64
+    pub stop: std.sync.WaitFlag
+    /// The last push and what it saw, by metric.
+    pub past: std.sync.Mutex<(i64, Map<str, Past>)>
+}
+
+pub struct LogPush {
+    pub outlet: Outlet
+    /// Whether every entry goes out by itself.
+    pub simple: bool
+    pub every: i64
+    pub timeout: i64
+    pub size: u64
+    pub room: u64
+}
+
+/// A log entry on its way out.
+pub struct Entry { pub at: i64, pub level: i64, pub caller: str, pub msg: str, pub own: str, pub more: str, pub stack: str }
+
+pub fn MetricPush.close(move p: MetricPush) {
+    let MetricPush { past, .. } = move p
+    let _ = std.sync.Mutex.into_inner(move past)
+}
+
+// ---- Protobuf ----
+
+fn put_varint(mut out: Vec<u8>, n: u64) {
+    let v = n
+    while v >= 128 {
+        out.push((v & 127).to_u8() | 128)
+        v >>= 7
+    }
+    out.push(v.to_u8())
+}
+
+fn put_part(mut out: Vec<u8>, field: u64, data: [u8]) {
+    put_varint(mut out, field << 3 | 2)
+    put_varint(mut out, data.len())
+    out.push_bytes(data)
+}
+
+fn put_number(mut out: Vec<u8>, field: u64, v: u64) {
+    put_varint(mut out, field << 3)
+    put_varint(mut out, v)
+}
+
+/// Two's complement.
+fn bits_of(n: i64) -> u64 { if n >= 0 { n.to_u64() } else { std.u64.MAX - (0 - (n + 1)).to_u64() } }
+
+fn put_raw8(mut out: Vec<u8>, v: u64) {
+    let rest = v
+    for _ in 0..8 {
+        out.push((rest & 255).to_u8())
+        rest >>= 8
+    }
+}
+
+fn put_fixed(mut out: Vec<u8>, field: u64, v: u64) {
+    put_varint(mut out, field << 3 | 1)
+    put_raw8(mut out, v)
+}
+
+fn text_value(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_part(mut out, 1, s)
+    out
+}
+
+fn put_attribute_to(mut out: Vec<u8>, field: u64, key: str, value: [u8]) {
+    let pair: Vec<u8> = []
+    put_part(mut pair, 1, key)
+    put_part(mut pair, 2, value)
+    put_part(mut out, field, pair)
+}
+
+fn resource_bytes(resource: [(str, str)]) -> Vec<u8> {
+    let inner: Vec<u8> = []
+    for a in resource { put_attribute_to(mut inner, 1, a.0, any_value(a.1)) }
+    inner
+}
+
+// ---- Fields ----
+
+/// Splits what is between the brackets of a JSON object or list at its commas.
+fn elements(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = text
+    let depth: u64 = 0
+    let quoted = false
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if quoted {
+            if c == 92 { i += 1 } else if c == '"' { quoted = false }
+        } else {
+            match c {
+                '"' => { quoted = true },
+                '{' | '[' => { depth += 1 },
+                '}' | ']' => { depth -= 1 },
+                ',' => if depth == 0 {
+                    out.push(std.text.trim_matches(otelcol.conf.cut(text, from, i), " "))
+                    from = i + 1
+                },
+                _ => (),
+            }
+        }
+        i += 1
+    }
+    let last = std.text.trim_matches(otelcol.conf.cut(text, from, text.len()), " ")
+    if last != "" { out.push(move last) }
+    out
+}
+
+fn unquote_json(text: str) -> str {
+    let b: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 1
+    while i + 1 < b.len() {
+        if b[i] != 92 {
+            out.push_byte(b[i])
+            i += 1
+            continue
+        }
+        i += 2
+        match b[i - 1] {
+            'n' => out.push_byte(10),
+            't' => out.push_byte(9),
+            'r' => out.push_byte(13),
+            'b' => out.push_byte(8),
+            'f' => out.push_byte(12),
+            'u' => {
+                let code: u32 = 0
+                for k in 0..4 { code = code * 16 + (hex_digit(b[i + k]) ?? 0).to_u32() }
+                i += 4
+                out.push_scalar(code)
+            },
+            other => out.push_byte(other),
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// The names and values of a JSON object's text without its braces.
+fn members(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for e in elements(text) {
+        let b: [u8] = e
+        let end: u64 = 1
+        while end < b.len() && b[end] != '"' { end += if b[end] == 92 { 2 } else { 1 } }
+        let name = unquote_json(otelcol.conf.cut(e, 0, end + 1))
+        let rest = otelcol.conf.cut(e, end + 1, e.len())
+        let colon = rest.find(":") ?? 0
+        out.push((move name, std.text.trim_matches(otelcol.conf.cut(rest, colon + 1, rest.len()), " ")))
+    }
+    out
+}
+
+fn inside(text: str) -> str { otelcol.conf.cut(text, 1, text.len() - 1) }
+
+/// A JSON value as OTLP's `AnyValue`.
+fn any_value(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if text.starts_with("\"") { return text_value(unquote_json(text)) }
+    if text.starts_with("{") {
+        let list: Vec<u8> = []
+        for m in members(inside(text)) { put_attribute_to(mut list, 1, m.0, any_value(m.1)) }
+        put_part(mut out, 6, list)
+    } else if text.starts_with("[") {
+        let list: Vec<u8> = []
+        for e in elements(inside(text)) { put_part(mut list, 1, any_value(e)) }
+        put_part(mut out, 5, list)
+    } else if text == "true" || text == "false" {
+        put_number(mut out, 2, if text == "true" { 1 } else { 0 })
+    } else {
+        let whole: Option<i64> = try std.num.parse_i64(text)
+        if whole is .Some(n) { put_number(mut out, 3, bits_of(n)) } else {
+            let v: Option<f64> = try std.num.parse_f64(text)
+            if v is .Some(x) { put_fixed(mut out, 4, x.to_bits()) }
+        }
+    }
+    out
+}
+
+/// The file and line of a `file:line` text.
+fn split_caller(caller: str) -> (str, str) {
+    let at = caller.rfind(":") ?? caller.len()
+    if at == caller.len() { return (caller.clone(), "0") }
+    (otelcol.conf.cut(caller, 0, at), otelcol.conf.cut(caller, at + 1, caller.len()))
+}
+
+const SEVERITIES: [u64; 4] = [5, 9, 13, 17]
+
+/// The attributes of an entry's record, with JSON values: where it was logged, its stack, its fields. An
+/// error becomes the exception of the record, as in Go. The type of an error is Go's name for it, and only
+/// known here for errors with a gRPC status.
+fn Entry.attributes(e: Entry) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if e.caller != "" {
+        let (file, line) = split_caller(e.caller)
+        out.push(("code.file.path", quoted_json(file)))
+        out.push(("code.line.number", line))
+    }
+    let fields = members(e.more)
+    let wrong: Option<str> = .None
+    for m in fields { if m.0 == "error" { wrong = .Some(m.1.clone()) } }
+    if e.stack != "" { out.push((if wrong is .Some(_) { "exception.stacktrace" } else { "code.stacktrace" }, quoted_json(e.stack))) }
+    for m in fields { if m.0 != "error" { out.push((m.0.clone(), m.1.clone())) } }
+    if wrong is .Some(text) {
+        let status = text.starts_with("\"rpc error: code = ")
+        out.push(("exception.message", text))
+        if status { out.push(("exception.type", "\"*status.Error\"")) }
+    }
+    out
+}
+
+fn log_request(resource: [(str, str)], schema_url: str, entries: [Entry]) -> Vec<u8> {
+    let owners: Vec<str> = []
+    for e in entries { if !owners.contains(e.own) { owners.push(e.own.clone()) } }
+    let group: Vec<u8> = []
+    put_part(mut group, 1, resource_bytes(resource))
+    for own in owners {
+        let scope: Vec<u8> = []
+        put_part(mut scope, 1, LOG_SCOPE)
+        for m in members(own) { put_attribute_to(mut scope, 3, m.0, any_value(m.1)) }
+        let part: Vec<u8> = []
+        put_part(mut part, 1, scope)
+        for e in entries {
+            if e.own != own { continue }
+            let r: Vec<u8> = []
+            put_fixed(mut r, 1, e.at.to_u64())
+            put_number(mut r, 2, SEVERITIES[(e.level + 1).to_u64()])
+            put_part(mut r, 3, LEVELS[(e.level + 1).to_u64()])
+            put_part(mut r, 5, text_value(e.msg))
+            for m in e.attributes() { put_attribute_to(mut r, 6, m.0, any_value(m.1)) }
+            put_fixed(mut r, 11, e.at.to_u64())
+            put_part(mut part, 2, r)
+        }
+        put_part(mut group, 2, part)
+    }
+    if schema_url != "" { put_part(mut group, 3, schema_url) }
+    let out: Vec<u8> = []
+    put_part(mut out, 1, group)
+    out
+}
+
+// ---- Metrics ----
+
+/// A metric as a push sees it.
+priv struct Point { id: u64, labels: Vec<(str, str)>, value: i64, tally: Spread, since: i64 }
+
+/// The metrics that have a value, in groups of the same metric.
+fn World.points(w: World, p: MetricPush, now: i64, last: bool) -> Vec<Point> needs { Sys } {
+    w.refresh(p.lane, last)
+    let born = now - (std.perf.now_ns() - w.started).to_i64()
+    let all = w.meters.points(born, p)
+    if p.temporality == .Cumulative { return all }
+    std.sync.Mutex.with(p.past) { mut held =>
+        let since = if held.0 == 0 { born } else { held.0 }
+        let out: Vec<Point> = []
+        for x in all {
+            let m: view Meter = w.meters.list[x.id]
+            let kept = x.clone()
+            if p.temporality.changes(m) {
+                kept.since = since
+                // The SDK leaves out what nobody recorded since the last push.
+                if m.shape is .Histogram {
+                    if x.tally.count == 0 { continue }
+                } else {
+                    let key = "${x.id}"
+                    for l in x.labels { key.push("\u{1}${l.1}") }
+                    let before_ = held.1.remove(key) ?? Past { value: 0 }
+                    held.1.insert(move key, Past { value: x.value })
+                    kept.value -= before_.value
+                    let used = w.meters.used(x.id, p.lane)
+                    if !m.read && kept.value == 0 && !used { continue }
+                }
+            }
+            out.push(move kept)
+        }
+        held.0 = now
+        out
+    }
+}
+
+fn Meters.points(m: Meters, born: i64, p: MetricPush) -> Vec<Point> {
+    let out: Vec<Point> = []
+    for i in 0..m.list.len() {
+        if !m.seen[i].load(.Relaxed) { continue }
+        let x: view Meter = m.list[i]
+        let tally = if x.shape is .Histogram { m.tally(i, p.lane, p.temporality.changes(x)) } else { Spread {} }
+        out.push(Point { id: i, labels: [(l.0.clone(), l.1.clone()) for l in x.labels], value: m.values[i].load(.Relaxed), tally, since: born })
+    }
+    let loose = m.loose.with { mut all =>
+        let now = all.clone()
+        for i in 0..all.len() { if all[i].tallies.len() > 0 && p.temporality.changes(m.list[all[i].id]) { all[i].tallies[p.lane] = Spread {} } }
+        now
+    }
+    for l in loose {
+        let labels: Vec<(str, str)> = [(x.0.clone(), x.1.clone()) for x in m.list[l.id].labels]
+        for x in l.labels { labels.push((x.0.clone(), x.1.clone())) }
+        out.push(Point { id: l.id, labels: move labels, value: l.value, tally: if l.tallies.len() > 0 { l.tallies[p.lane].clone() } else { Spread {} }, since: born })
+    }
+    out.sort_by({ a, b => m.list[a.id].scope.cmp(m.list[b.id].scope).then(m.list[a.id].name.cmp(m.list[b.id].name)) })
+    out
+}
+
+fn Meter.same(a: Meter, b: Meter) -> bool { a.name == b.name && a.scope == b.scope }
+
+/// Whether a metric's sum is reported as a change since the last push.
+fn Temporality.changes(t: Temporality, m: Meter) -> bool {
+    match t { .Cumulative => false, .Delta => !m.steady, .LowMemory => !m.steady && !m.read }
+}
+
+fn World.metric_request(w: World, all: [Point], t: Temporality, now: i64) -> Vec<u8> {
+    let group: Vec<u8> = []
+    put_part(mut group, 1, resource_bytes(w.facts))
+    let i: u64 = 0
+    while i < all.len() {
+        let scope = w.meters.list[all[i].id].scope.clone()
+        let part: Vec<u8> = []
+        let head: Vec<u8> = []
+        let first: view Meter = w.meters.list[all[i].id]
+        put_part(mut head, 1, scope)
+        if first.version != "" { put_part(mut head, 2, first.version) }
+        put_part(mut part, 1, head)
+        let schema = first.schema.clone()
+        while i < all.len() && w.meters.list[all[i].id].scope == scope {
+            let m: view Meter = w.meters.list[all[i].id]
+            let data: Vec<u8> = []
+            while i < all.len() && w.meters.list[all[i].id].same(m) {
+                put_part(mut data, 1, point_bytes(m, all[i], now))
+                i += 1
+            }
+            if !(m.shape is .Gauge) || m.updown { put_number(mut data, 2, if t.changes(m) { 1 } else { 2 }) }
+            if m.shape is .Counter { put_number(mut data, 3, 1) }
+            let out: Vec<u8> = []
+            put_part(mut out, 1, m.name)
+            if m.help != "" { put_part(mut out, 2, m.help) }
+            if m.unit != "" { put_part(mut out, 3, m.unit) }
+            put_part(mut out, if m.shape is .Histogram { if m.scaling.is_some() { 10 } else { 9 } } else if m.shape is .Counter || m.updown { 7 } else { 5 }, data)
+            put_part(mut part, 2, out)
+        }
+        if schema != "" { put_part(mut part, 3, schema) }
+        put_part(mut group, 2, part)
+    }
+    if w.schema_url != "" { put_part(mut group, 3, w.schema_url) }
+    let out: Vec<u8> = []
+    put_part(mut out, 1, group)
+    out
+}
+
+fn point_bytes(m: Meter, p: Point, now: i64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let hist = m.shape is .Histogram
+    let fine = m.scaling.is_some()
+    let labels = {
+        let all: Vec<u8> = []
+        for l in p.labels { put_attribute_to(mut all, if fine { 1 } else if hist { 9 } else { 7 }, l.0, label_value(l.0, l.1)) }
+        all
+    }
+    if fine { for b in labels.clone() { out.push(b) } }
+    put_fixed(mut out, 2, p.since.to_u64())
+    put_fixed(mut out, 3, now.to_u64())
+    if hist {
+        let t: view Spread = p.tally
+        put_fixed(mut out, 4, t.count)
+        put_fixed(mut out, 5, m.total(t).to_bits())
+        if fine {
+            if t.scale != 0 { put_number(mut out, 6, zigzag(t.scale)) }
+            if t.zeros != 0 { put_fixed(mut out, 7, t.zeros) }
+            put_part(mut out, 8, bucket_bytes(t.above))
+            put_part(mut out, 9, bucket_bytes(t.below))
+        } else {
+            let counts: Vec<u8> = []
+            for n in t.counts { put_raw8(mut counts, n) }
+            put_part(mut out, 6, counts)
+            let bounds: Vec<u8> = []
+            for b in m.bounds { put_raw8(mut bounds, b.to_bits()) }
+            if bounds.len() > 0 { put_part(mut out, 7, bounds) }
+        }
+    }
+    if !fine { for b in labels { out.push(b) } }
+    if !hist { if m.per != 1.0 { put_fixed(mut out, 4, (p.value.to_f64() / m.per).to_bits()) } else { put_fixed(mut out, 6, bits_of(p.value)) } }
+    if hist && m.extremes {
+        put_fixed(mut out, if fine { 12 } else { 11 }, (p.tally.low.to_f64() / m.per).to_bits())
+        put_fixed(mut out, if fine { 13 } else { 12 }, (p.tally.high.to_f64() / m.per).to_bits())
+    }
+    out
+}
+
+fn zigzag(n: i64) -> u64 { if n < 0 { (-n).to_u64() * 2 - 1 } else { n.to_u64() * 2 } }
+
+fn bucket_bytes(b: Buckets) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if b.start != 0 { put_number(mut out, 1, zigzag(b.start)) }
+    let counts: Vec<u8> = []
+    for n in b.counts { put_varint(mut counts, n) }
+    if counts.len() > 0 { put_part(mut out, 2, counts) }
+    out
+}
+
+/// The labels that are numbers in Go.
+const NUMBERS: [str; 2] = ["server.port", "http.response.status_code"]
+
+/// Labels are text here; those that are flags or numbers in Go go out as such.
+fn label_value(name: str, value: str) -> Vec<u8> {
+    if name == "error.permanent" || NUMBERS.any({ x => x == name }) { any_value(value) } else { text_value(value) }
+}
+
+// ---- Console ----
+
+/// JSON text spread over lines, as `json.MarshalIndent` does it.
+fn indent_json(text: str, unit: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = text
+    let depth: u64 = 0
+    let quoted = false
+    for i in 0..b.len() {
+        let c = b[i]
+        if quoted {
+            out.push_byte(c)
+            let back: u64 = 0
+            while back < i && b[i - 1 - back] == 92 { back += 1 }
+            if c == '"' && back % 2 == 0 { quoted = false }
+            continue
+        }
+        match c {
+            '"' => {
+                quoted = true
+                out.push_byte(c)
+            },
+            '{' | '[' => {
+                out.push_byte(c)
+                if i + 1 < b.len() && b[i + 1] != '}' && b[i + 1] != ']' {
+                    depth += 1
+                    new_line(mut out, unit, depth)
+                }
+            },
+            '}' | ']' => {
+                if i > 0 && b[i - 1] != '{' && b[i - 1] != '[' {
+                    depth -= 1
+                    new_line(mut out, unit, depth)
+                }
+                out.push_byte(c)
+            },
+            ',' => {
+                out.push_byte(c)
+                new_line(mut out, unit, depth)
+            },
+            ':' => out.push_str(": "),
+            ' ' => (),
+            _ => out.push_byte(c),
+        }
+    }
+    out.push_str("\n")
+    out.into_str_lossy()
+}
+
+fn new_line(mut out: std.bytes.Bytes, unit: str, depth: u64) {
+    out.push_str("\n")
+    for _ in 0..depth { out.push_str(unit) }
+}
+
+fn quoted_json(s: str) -> str {
+    let out = ""
+    quote_json(mut out, s)
+    out
+}
+
+/// One log entry as `stdoutlog` prints it.
+fn entry_json(resource: [(str, str)], e: Entry) -> str needs { Host } {
+    let attributes: Vec<str> = []
+    for m in e.attributes() { attributes.push("{${quoted_json(m.0)}:${m.1}}") }
+    let about = std.text.join([("${quoted_json(a.0)}:${round_json(a.1)}") for a in resource], ",")
+    let time = go_time(e.at)
+    let level = (e.level + 1).to_u64()
+    let name = LEVELS[level].clone()
+    "{\"Timestamp\":\"$time\",\"ObservedTimestamp\":\"$time\",\"Severity\":${SEVERITIES[level]},\"SeverityText\":\"$name\",\"Body\":${quoted_json(e.msg)},\"Attributes\":[${std.text.join(attributes, ",")}],\"TraceID\":\"00000000000000000000000000000000\",\"SpanID\":\"0000000000000000\",\"TraceFlags\":\"00\",\"Resource\":{$about},\"Scope\":{\"Name\":\"$LOG_SCOPE\",\"Version\":\"\",\"SchemaURL\":\"\",\"Attributes\":{${e.own}}},\"DroppedAttributes\":0}"
+}
+
+/// The metrics as `stdoutmetric` prints them.
+fn World.metrics_json(w: World, all: [Point], t: Temporality, now: i64) -> str needs { Host } {
+    let about = std.text.join([typed_json(a.0, a.1) for a in w.facts], ",")
+    let scopes: Vec<str> = []
+    let i: u64 = 0
+    let time = go_time(now)
+    while i < all.len() {
+        let scope = w.meters.list[all[i].id].scope.clone()
+        let first: view Meter = w.meters.list[all[i].id]
+        let list: Vec<str> = []
+        while i < all.len() && w.meters.list[all[i].id].scope == scope {
+            let m: view Meter = w.meters.list[all[i].id]
+            let points: Vec<str> = []
+            while i < all.len() && w.meters.list[all[i].id].same(m) {
+                let p: view Point = all[i]
+                let head = "\"Attributes\":[${std.text.join([attribute_json(l.0, l.1) for l in p.labels], ",")}],\"StartTime\":\"${go_time(p.since)}\",\"Time\":\"$time\""
+                let shown = otelcol.conf.shortest(p.value.to_f64() / m.per, 21)
+                if m.shape is .Histogram {
+                    let t: view Spread = p.tally
+                    let ends = "\"Min\":${m.end_json(t.low)},\"Max\":${m.end_json(t.high)},\"Sum\":${otelcol.conf.shortest(m.total(t), 21)}"
+                    if m.scaling.is_some() {
+                        points.push("{$head,\"Count\":${t.count},$ends,\"Scale\":${t.scale},\"ZeroCount\":${t.zeros},\"PositiveBucket\":${buckets_json(t.above)},\"NegativeBucket\":${buckets_json(t.below)},\"ZeroThreshold\":0}")
+                    } else {
+                        let bounds = if m.bounds.len() > 0 { "[${std.text.join([otelcol.conf.shortest(b, 21) for b in m.bounds], ",")}]" } else { "null" }
+                        points.push("{$head,\"Count\":${t.count},\"Bounds\":$bounds,\"BucketCounts\":[${std.text.join([("$n") for n in t.counts], ",")}],$ends}")
+                    }
+                } else {
+                    points.push("{$head,\"Value\":$shown}")
+                }
+                i += 1
+            }
+            let kind = if t.changes(m) { "DeltaTemporality" } else { "CumulativeTemporality" }
+            let more = match m.shape {
+                .Histogram => ",\"Temporality\":\"$kind\"",
+                .Counter => ",\"Temporality\":\"$kind\",\"IsMonotonic\":true",
+                .Gauge => if m.updown { ",\"Temporality\":\"$kind\",\"IsMonotonic\":false" } else { "" },
+            }
+            list.push("{\"Name\":${quoted_json(m.name)},\"Description\":${quoted_json(m.help)},\"Unit\":${quoted_json(m.unit)},\"Data\":{\"DataPoints\":[${std.text.join(points, ",")}]$more}}")
+        }
+        scopes.push("{\"Scope\":{\"Name\":${quoted_json(scope)},\"Version\":${quoted_json(first.version)},\"SchemaURL\":${quoted_json(first.schema)},\"Attributes\":null},\"Metrics\":[${std.text.join(list, ",")}]}")
+    }
+    "{\"Resource\":[$about],\"ScopeMetrics\":[${std.text.join(scopes, ",")}]}"
+}
+
+fn Meter.end_json(m: Meter, n: i64) -> str { if m.extremes { otelcol.conf.shortest(n.to_f64() / m.per, 21) } else { "null" } }
+
+fn buckets_json(b: Buckets) -> str {
+    "{\"Offset\":${b.start},\"Counts\":${if b.counts.len() > 0 { "[${std.text.join([("$n") for n in b.counts], ",")}]" } else { "null" }}}"
+}
+
+/// A JSON number the way Go prints a float: without `.0`.
+fn round_json(json: str) -> str { if json.ends_with(".0") { otelcol.conf.cut(json, 0, json.len() - 2) } else { json.clone() } }
+
+fn typed_json(name: str, json: str) -> str {
+    let kind = if json.starts_with("\"") { "STRING" } else if json == "true" || json == "false" { "BOOL" } else if json.contains(".") || json.contains("e") { "FLOAT64" } else { "INT64" }
+    "{\"Key\":${quoted_json(name)},\"Value\":{\"Type\":\"$kind\",\"Value\":${round_json(json)}}}"
+}
+
+fn attribute_json(name: str, value: str) -> str {
+    let kind = if name == "error.permanent" { "BOOL" } else if NUMBERS.any({ x => x == name }) { "INT64" } else { "STRING" }
+    "{\"Key\":${quoted_json(name)},\"Value\":{\"Type\":\"$kind\",\"Value\":${if kind == "STRING" { quoted_json(value) } else { value.clone() }}}}"
+}
+
+// ---- Sending ----
+
+const REJECTS: [str; 4] = ["spans", "metric data points", "logs", ""]
+
+/// What a receiver said it did not take, as an error.
+fn partial_text(sig: otlp.Signal, body: [u8]) -> Option<str> {
+    let got: Option<otlp.Response> = try otlp.decode_response(sig, body)
+    let .Some(p) = got else { return .None }
+    let said = std.text.from_utf8_lossy(p.message)
+    if p.rejected == 0 && said == "" { return .None }
+    .Some("OTLP partial success: ${if said == "" { "empty message" } else { move said }} (${p.rejected} ${REJECTS[slot(sig)]} rejected)")
+}
+
+/// How one try to send went: the error, and for how long to wait when it makes sense to try again.
+priv enum Sent { Fine, Bad(str), Again { text: str, wait: i64 } }
+
+fn OwnGrpc.send(x: OwnGrpc, sig: otlp.Signal, body: [u8], left: i64) -> Sent needs { Sys } {
+    let out = wire.CallResult.new()
+    let client = x.client.with { mut c => c.share() }
+    client.call(grpc_method(sig), body, wire.CallOptions { timeout_ns: left }, mut out)
+    wire.GrpcClient.close(move client)
+    if out.code == 0 { return if partial_text(sig, out.body) is .Some(text) { .Bad(text) } else { .Fine } }
+    let text = "rpc error: code = ${code_name(out.code)} desc = ${out.message}"
+    let delay = delay_in(out.details)
+    if retryable(out.code, delay.is_some()) { .Again { text, wait: delay ?? 0 } } else { .Bad(text) }
+}
+
+fn OwnHttp.send(x: OwnHttp, sig: otlp.Signal, body: [u8], left: i64, why: str) -> Sent needs { Sys } {
+    let headers: Vec<wire.Header> = [
+        wire.Header { name: "Content-Type", value: "application/x-protobuf" }, wire.Header { name: "User-Agent", value: x.agent.clone() },
+    ]
+    let out = wire.HttpResponse.new()
+    let client = x.client.with { mut c => c.share() }
+    let sent = try client.send(wire.HttpRequest { url: x.url.clone(), headers: move headers, body, timeout_ns: left }, mut out)
+    wire.HttpClient.close(move client)
+    let again = "retry-able request failure: "
+    if sent is .Err(e) {
+        let cut = e.text.find("context deadline exceeded") ?? e.text.len()
+        if cut < e.text.len() { return .Bad("${otelcol.conf.cut(e.text, 0, cut)}$why") }
+        let late = e.text.contains("i/o timeout")
+        // The client for traces also takes lost connections for something that passes.
+        let lost = sig == otlp.Signal.Traces && !e.text.contains(": lookup ") && [": dial tcp", ": read tcp", ": write tcp", ": EOF", ": unexpected EOF"].any({ s => e.text.contains(s) })
+        return if late || lost { .Again { text: "$again${e.text}", wait: 0 } } else { .Bad(e.text.clone()) }
+    }
+    if out.status >= 200 && out.status <= 299 {
+        let kind = media_type(out.headers.get("Content-Type") ?? "")
+        if out.body.len() == 0 || kind != PROTOBUF { return .Fine }
+        return if partial_text(sig, out.body) is .Some(text) { .Bad(text) } else { .Fine }
+    }
+    let said = std.text.trim(std.text.from_utf8_lossy(out.body))
+    let about = "body: ${if said == "" { "(empty)" } else { move said }}"
+    if ![429u32, 502, 503, 504].any({ s => s == out.status }) {
+        let what: view str = match sig { .Traces => "", .Metrics => " metrics", _ => " logs" }
+        return .Bad("failed to send$what to ${x.url}: ${out.status} ${wire.reason(out.status)} ($about)")
+    }
+    let after = out.retry_after() ?? ""
+    let wait = match digits(after, 0, after.len()) {
+        .Some(n) => std.num.min(n, 1_000_000_000) * 1_000_000_000,
+        .None => match http_date(after) { .Some(t) => std.num.max(t * 1_000_000_000 - wall_ns(), 0), .None => 0 },
+    }
+    .Again { text: "$again$about", wait }
+}
+
+/// Sends a request, trying again for as long as `timeout` and the exporter's own allow, or until
+/// `stop`. Gives back the error it ended with.
+fn World.ship(w: World, outlet: Outlet, sig: otlp.Signal, body: [u8], timeout: i64, stop: std.sync.WaitFlag) -> Option<str> needs { Sys } {
+    let start = std.perf.now_ns()
+    let own = match outlet { .Grpc(i) => w.own_grpc[i].timeout, .Http(i) => w.own_http[i].timeout, .Console => return .None }
+    let limit = std.num.min(own, timeout)
+    let why: view str = if own <= timeout { "exporter export timeout" } else if sig == otlp.Signal.Metrics { "reader collect and export timeout" } else { "processor export timeout" }
+    let pause: i64 = 5_000_000_000
+    loop {
+        let left = std.num.max(limit - (std.perf.now_ns() - start).to_i64(), 1)
+        let sent = match outlet {
+            .Grpc(i) => w.own_grpc[i].send(sig, body, left),
+            .Http(i) => w.own_http[i].send(sig, body, left, why),
+            .Console => Sent.Fine,
+        }
+        let (text, asked) = match move sent { .Fine => return .None, .Bad(text) => return .Some(text), .Again { text, wait } => (move text, wait) }
+        let spent = (std.perf.now_ns() - start).to_i64()
+        if spent >= limit { return .Some("$why: $text") }
+        let delay = std.num.max(asked, jitter(pause, 0.5))
+        pause = std.num.min(pause * 3 / 2, 30_000_000_000)
+        if delay > 60_000_000_000 - spent { return .Some("max retry time would elapse: $text") }
+        let rest = limit - spent
+        if stop.wait_timeout(std.num.max(std.num.min(delay, rest), 1).to_u64()) { return .Some("context canceled: $text") }
+        if delay >= rest { return .Some("$why: $text") }
+    }
+}
+
+/// Logs that a push failed, or keeps it for the exit when this was the last one.
+fn World.report(w: World, error: Option<str>, last: bool, kind: str) needs { Sys } {
+    let .Some(text) = error else { return }
+    if last {
+        w.complaints.with { mut all => all.push("failed to shutdown $kind: $text") }
+        return
+    }
+    let f = w.log.fields()
+    f.str("error", text)
+    // Not to the pushes: a push that fails must not make more to push.
+    w.log.write(ERROR, "otelconftelemetry/logger.go:110", "OpenTelemetry internal telemetry error", "", f.done(), wall_ns(), if ERROR >= w.log.stack_from { stack_text() } else { "" })
+}
+
+fn World.push_metrics(w: World, p: MetricPush, last: bool) needs { Sys } {
+    let now = wall_ns()
+    let all = w.points(p, now, last)
+    if p.outlet == .Console {
+        write_fd(1, indent_json(w.metrics_json(all, p.temporality, now), "  "))
+        return
+    }
+    let body = w.metric_request(all, p.temporality, now)
+    let error = if last { w.ship(p.outlet, .Metrics, body, p.timeout, std.sync.WaitFlag.new()) } else { w.ship(p.outlet, .Metrics, body, p.timeout, p.stop) }
+    w.report(if error is .Some(text) { .Some("failed to upload metrics: $text") } else { .None }, last, "meter provider")
+}
+
+/// The thread of a periodic reader. It pushes a last time when it is told to stop.
+pub fn World.metric_push_loop(w: World, i: u64) needs { Sys } {
+    let p: view MetricPush = w.metric_pushes[i]
+    // Go's ticker: a push that takes too long delays the next one but not those after it.
+    let every = p.every.to_u64()
+    let due = std.perf.now_ns() + every
+    loop {
+        let now = std.perf.now_ns()
+        if p.stop.wait_timeout(if due > now { due - now } else { 1 }) { break }
+        due += every
+        w.push_metrics(p, false)
+        while due + every <= std.perf.now_ns() { due += every }
+    }
+    w.push_metrics(p, true)
+}
+
+fn World.push_logs(w: World, p: LogPush, entries: [Entry], last: bool) needs { Sys } {
+    if entries.len() == 0 { return }
+    if p.outlet == .Console {
+        for e in entries { write_fd(1, indent_json(entry_json(w.facts, e), "\t")) }
+        return
+    }
+    w.report(w.ship(p.outlet, .Logs, log_request(w.facts, w.schema_url, entries), p.timeout, std.sync.WaitFlag.new()), last && !p.simple, "logger")
+}
+
+/// The thread of a log processor. It ends when the log's lane closes, after a last push.
+pub fn World.log_push_loop(w: World, i: u64) needs { Sys } {
+    let p: view LogPush = w.log_pushes[i]
+    let held: Vec<Entry> = []
+    let due = std.perf.now_ns() + p.every.to_u64()
+    let open = true
+    while open {
+        let now = std.perf.now_ns()
+        let got = w.log.taps[i].recv_timeout(if p.simple { 3_600_000_000_000 } else if due > now { due - now } else { 1 })
+        if got is .Err(.Closed) { open = false }
+        let next: Option<Entry> = got.ok()
+        if move next is .Some(e) {
+            held.push(move e)
+            if !p.simple && held.len() < p.size { continue }
+        }
+        w.push_logs(p, held, !open)
+        held = []
+        due = std.perf.now_ns() + p.every.to_u64()
+    }
+}
+
+/// Sends what is left when no thread did it, because the service never came up.
+pub fn World.push_last(w: World) needs { Sys } {
+    for i in 0..w.metric_pushes.len() {
+        w.metric_pushes[i].end()
+        w.metric_push_loop(i)
+    }
+    w.log.close_taps()
+    for i in 0..w.log_pushes.len() { w.log_push_loop(i) }
+}
+
+/// What went wrong with the last pushes, for the collector's exit.
+pub fn World.last_errors(w: World) -> str {
+    let all = w.complaints.with { mut c => c.clone() }
+    std.text.join(all, "; ")
+}
+
+// ---- Settings ----
+
+/// The headers of both forms: a pair of the list wins over one in the text. Errors do not quote the
+/// text, since headers often hold credentials.
+fn own_headers(s: otelcol.conf.Schema, c: otelcol.conf.Cfg) -> Vec<wire.Header> fails { Failure } {
+    let out: Vec<wire.Header> = []
+    let line = s.text(c, "HeadersList").to_owned()
+    if line != "" {
+        for part in std.text.split(line, ",") {
+            let eq = part.find("=") ?? part.len()
+            let name = std.text.trim(otelcol.conf.cut(part, 0, eq))
+            if eq == part.len() || name == "" { fail Failure { text: "invalid headers list" } }
+            let value = std.text.split(otelcol.conf.cut(part, eq + 1, part.len()), ";")
+            let first: str = ""
+            for v in value { first = v.clone(); break }
+            set_header(mut out, name, unescape_percent(std.text.trim(first)))
+        }
+    }
+    for h in s.at(c, "Headers").kids {
+        if !s.has(h, "Value") { continue }
+        if s.text(h, "Name") == "" { fail Failure { text: "invalid header: empty name" } }
+        set_header(mut out, s.text(h, "Name").to_owned(), s.text(h, "Value").to_owned())
+    }
+    out
+}
+
+fn set_header(mut all: Vec<wire.Header>, name: str, move value: str) {
+    let at = all.find_index({ x => x.name == name })
+    if at is .Some(i) { all[i].value = move value } else { all.push(wire.Header { name: name.clone(), value }) }
+}
+
+/// The checks of the SDK's configuration on TLS files, whose errors differ from the exporters'.
+fn own_tls(s: otelcol.conf.Schema, c: otelcol.conf.Cfg) -> wire.TlsConfig needs { Host, std.os.Libc } fails { Failure } {
+    let cert = s.has(c, "ClientCertificate")
+    let key = s.has(c, "ClientKey")
+    if s.has(c, "Certificate") { check_readable(s.text(c, "Certificate").to_owned())? }
+    if key && !cert { fail Failure { text: "client key was provided but no client certificate was provided" } }
+    if cert && !key { fail Failure { text: "client certificate was provided but no client key was provided" } }
+    for x in ["ClientCertificate", "ClientKey"] {
+        if !cert { break }
+        try { check_readable(s.text(c, x).to_owned())? } catch { Failure { text } => fail Failure { text: "could not use client certificate: $text" } }
+    }
+    wire.TlsConfig { ca_file: s.text(c, "Certificate").to_owned(), cert_file: s.text(c, "ClientCertificate").to_owned(), key_file: s.text(c, "ClientKey").to_owned() }
+}
+
+fn check_readable(path: str) needs { Host, std.os.Libc } fails { Failure } {
+    let fd = try { std.os.Libc.open(path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)? } catch {
+        std.os.Errno { code } => fail Failure { text: "open $path: ${errno_words(code)}" },
+    }
+    let _ = Host.close(fd)
+}
+
+/// Opens the client that an exporter's settings describe. `kind` is the signal's name.
+fn World.open_outlet(mut w: World, s: otelcol.conf.Schema, e: otelcol.conf.Cfg, kind: str) -> Outlet needs { Sys } fails { Failure } {
+    let one = match kind { "metrics" => "metric", "traces" => "span", _ => "log" }
+    let console = s.has(e, "Console")
+    if console && s.has(e, "OTLP") { fail Failure { text: "must not specify multiple exporters" } }
+    if console { return .Console }
+    if !s.has(e, "OTLP") || !s.has(e, "OTLP.Protocol") { fail Failure { text: "no valid $one exporter" } }
+    let c = s.at(e, "OTLP")
+    let grpc = match s.text(c, "Protocol") {
+        "grpc" => true,
+        "http/protobuf" => false,
+        other => fail Failure { text: "unsupported protocol ${otelcol.conf.quote(other)}" },
+    }
+    let at = s.text(c, "Endpoint").to_owned()
+    let bare: str = ""
+    let secure = !s.flag(c, "Insecure")
+    let path = "/v1/$kind"
+    let scheme: str = if grpc { "" } else { "https" }
+    if s.has(c, "Endpoint") {
+        try {
+            let u = otelcol.conf.parse_request_url(at)?
+            bare = if u.host != "" || !grpc { u.host.clone() } else { at.clone() }
+            if u.scheme == "http" { secure = false } else if u.scheme == "https" || !grpc { secure = true }
+            if u.path != "" { path = u.path.clone() }
+            scheme = u.scheme.clone()
+        } catch {
+            otelcol.conf.BadUrl { msg } => {
+                // What has exactly one colon and no brackets is a host and a port to Go.
+                let parts = std.text.split(at, ":")
+                if !grpc || parts.len() != 2 || at.contains("[") || at.contains("]") { fail Failure { text: msg } }
+                bare = at.clone()
+            },
+        }
+    } else {
+        bare = if grpc { "localhost:4317" } else { "localhost:4318" }
+    }
+    let packing = s.text(c, "Compression")
+    if packing != "" && packing != "gzip" && packing != "none" { fail Failure { text: "unsupported compression ${otelcol.conf.quote(packing)}" } }
+    let headers = own_headers(s, c)?
+    if kind == "metrics" {
+        let wanted = s.text(c, "TemporalityPreference").to_owned()
+        if !["", "cumulative", "delta", "lowmemory"].any({ x => x == wanted }) { fail Failure { text: "unsupported temporality preference ${otelcol.conf.quote(wanted)}" } }
+    }
+    let files = if grpc || scheme != "http" { own_tls(s, c)? } else { wire.TlsConfig {} }
+    let tls = wire.TlsClientConfig { common: files, insecure: !secure }
+    let limit = s.int(c, "Timeout") * 1_000_000
+    if limit <= 0 { limit = 10_000_000_000 }
+    let sdk: view str = if kind == "metrics" { "1.48.0" } else { "0.24.0" }
+    try {
+        if grpc {
+            let g = wire.GrpcClientConfig {
+                endpoint: bare, verbatim: true, compression: if packing == "gzip" { "gzip" } else { "" }, headers, tls, balancer_name: "pick_first", keepalive: .None,
+                user_agent: if kind == "traces" { SPAN_AGENT } else { "OTel Go OTLP over gRPC $kind exporter/$sdk" },
+            }
+            w.own_grpc.push(OwnGrpc { client: std.sync.Mutex.new(wire.GrpcClient.open(g)?), timeout: limit })
+            return .Grpc(w.own_grpc.len() - 1)
+        }
+        let h = wire.HttpClientConfig { tls, timeout: limit, headers, compression: if packing == "gzip" { "gzip" } else { "" } }
+        let agent = if kind == "traces" { SPAN_AGENT } else { "OTel Go OTLP over HTTP/protobuf $kind exporter/${if kind == "metrics" { "1.43.0" } else { "0.14.0" }}" }
+        w.own_http.push(OwnHttp { client: std.sync.Mutex.new(wire.HttpClient.open(h)?), url: "${if secure { "https" } else { "http" }}://$bare$path", agent, timeout: limit })
+        .Http(w.own_http.len() - 1)
+    } catch { wire.Error { text, .. } => fail Failure { text } }
+}
+
+const SPAN_AGENT: str = "OTel OTLP Exporter Go/1.48.0"
+
+/// How many log processors are set, so that the log can keep entries for them from the start.
+pub fn log_lanes(s: otelcol.conf.Schema, t: otelcol.conf.Cfg) -> u64 { s.at(t, "Logs.Processors").kids.len() }
+
+/// Opens the log processors; every one that cannot be opened adds a line to the error.
+fn World.open_log_pushes(mut w: World, s: otelcol.conf.Schema, t: otelcol.conf.Cfg) needs { Sys } fails { Failure } {
+    let bad: Vec<str> = []
+    for p in s.at(t, "Logs.Processors").kids { try { w.log_pushes.push(w.open_push(s, p, "logs")?) } catch { Failure { text } => bad.push(text) } }
+    if bad.len() > 0 { fail Failure { text: std.text.join(bad, "\n") } }
+}
+
+/// Opens one processor of logs or spans.
+fn World.open_push(mut w: World, s: otelcol.conf.Schema, p: otelcol.conf.Cfg, kind: str) -> LogPush needs { Sys } fails { Failure } {
+    {
+        let what: view str = if kind == "traces" { "span" } else { "log" }
+        let batch = s.has(p, "Batch")
+        if batch && s.has(p, "Simple") { fail Failure { text: "must not specify multiple $what processor type" } }
+        if !batch && !s.has(p, "Simple") { fail Failure { text: "unsupported $what processor type, must be one of simple or batch" } }
+        let c = s.at(p, if batch { "Batch" } else { "Simple" })
+        let outlet = w.open_outlet(s, s.at(c, "Exporter"), kind)?
+        let x = LogPush { outlet, simple: !batch, every: if kind == "traces" { 5_000_000_000 } else { 1_000_000_000 }, timeout: 30_000_000_000, size: 512, room: 2048 }
+        if batch {
+            for k in [("ExportTimeout", "export timeout"), ("MaxExportBatchSize", "batch size"), ("MaxQueueSize", "queue size"), ("ScheduleDelay", "schedule delay")] {
+                let n = s.int(c, k.0)
+                if n < 0 { fail Failure { text: "invalid ${k.1} $n" } }
+                if n == 0 { continue }
+                match k.0 {
+                    "ExportTimeout" => { x.timeout = n * 1_000_000 },
+                    "MaxExportBatchSize" => { x.size = n.to_u64() },
+                    "MaxQueueSize" => { x.room = n.to_u64() },
+                    _ => { x.every = n * 1_000_000 },
+                }
+            }
+            x.size = std.num.min(x.size, x.room)
+        }
+        x
+    }
+}
+
+fn World.open_metric_push(mut w: World, s: otelcol.conf.Schema, c: otelcol.conf.Cfg, lane: u64) needs { Sys } fails { Failure } {
+    let outlet = w.open_outlet(s, s.at(c, "Exporter"), "metrics")?
+    let every = s.int(c, "Interval") * 1_000_000
+    let timeout = s.int(c, "Timeout") * 1_000_000
+    let wanted = if s.has(c, "Exporter.OTLP") { s.text(c, "Exporter.OTLP.TemporalityPreference").to_owned() } else { "" }
+    let temporality: Temporality = match wanted { "delta" => .Delta, "lowmemory" => .LowMemory, _ => .Cumulative }
+    w.metric_pushes.push(MetricPush {
+        outlet, every: if every > 0 { every } else { 60_000_000_000 }, timeout: if timeout > 0 { timeout } else { 30_000_000_000 },
+        temporality, lane, stop: std.sync.WaitFlag.new(), past: std.sync.Mutex.new((0i64, Map.new())),
+    })
+}
+
+test "fields become attributes" {
+    assert members("\"a\": \"x, \\\"y\\\"\", \"b\": [1, {\"c\": 2}],\"d\":true") == [("a", "\"x, \\\"y\\\"\""), ("b", "[1, {\"c\": 2}]"), ("d", "true")]
+    assert unquote_json("\"a\\n\\u0001\\\"\"") == "a\n\u{1}\""
+    assert any_value("true") == [16, 1]
+    assert any_value("[1]") == [42, 4, 10, 2, 24, 1]
+}
+
+test "JSON is spread over lines" {
+    assert indent_json("{\"a\":[],\"b\":[1, {\"c\":\"x, y\"}]}", "  ") == "{\n  \"a\": [],\n  \"b\": [\n    1,\n    {\n      \"c\": \"x, y\"\n    }\n  ]\n}\n"
+}

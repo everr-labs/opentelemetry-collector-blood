@@ -1,0 +1,109 @@
+/// Protobuf wire primitives with the limits and quirks of pdata/internal/proto.
+namespace otlp
+
+/// A decoded varint and the position after it, or a position of VAR_EOF or VAR_OVERFLOW.
+@derive(Copy)
+priv struct Var {
+    v: u64
+    pos: u64
+}
+
+priv const VAR_OVERFLOW: u64 = 0xFFFF_FFFF_FFFF_FFFE
+priv const VAR_EOF: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Reads a varint of at most ten bytes from `data[pos..end]`. Like Go, the bits of the tenth byte
+/// that do not fit are dropped without an error.
+@inline(always)
+priv fn read_var(data: [u8], pos: u64, end: u64) -> Var {
+    if pos < end {
+        let b = data[pos]
+        if b < 0x80 { return Var { v: b.to_u64(), pos: pos + 1 } }
+    }
+    read_var_long(data, pos, end)
+}
+
+priv fn read_var_long(data: [u8], from: u64, end: u64) -> Var {
+    let v: u64 = 0
+    let shift: u64 = 0
+    let pos = from
+    loop {
+        if shift >= 64 { return Var { v: 0, pos: VAR_OVERFLOW } }
+        if pos >= end { return Var { v: 0, pos: VAR_EOF } }
+        let b = data[pos]
+        pos += 1
+        v |= (b & 0x7F).to_u64() << shift
+        if b < 0x80 { return Var { v, pos } }
+        shift += 7
+    }
+}
+
+/// The bytes a varint of `v` takes.
+@inline(always)
+priv fn var_len(v: u64) -> u64 { ((64 - v.leading_zeros()) * 9 + 64) / 64 }
+
+/// Whether the varint of `v` read from `data[from..to]` is the encoding a writer would produce.
+@inline(always)
+priv fn is_minimal(data: [u8], v: u64, from: u64, to: u64) -> bool {
+    let n = to - from
+    n == 1 || (n == var_len(v) && (n < 10 || data[to - 1] == 1))
+}
+
+@inline(always)
+priv fn push_var(mut out: std.bytes.Bytes, v: u64) {
+    let x = v
+    while x >= 0x80 {
+        out.push_byte((x & 0x7F).to_u8() | 0x80)
+        x = x >> 7
+    }
+    out.push_byte(x.to_u8())
+}
+
+/// Sign-extends the low 32 bits, the value pdata keeps and writes for int32 and enum fields.
+@inline(always)
+priv fn sext32(v: u64) -> u64 { v.to_u32().to_i32().to_i64().to_u64() }
+
+/// The int32 that Go decodes from a zigzag varint; bits above 32 are dropped.
+@inline(always)
+priv fn unzigzag32(v: u64) -> i32 {
+    let half = (v >> 1).to_u32()
+    if v & 1 == 1 { (half ^ 0xFFFF_FFFF).to_i32() } else { half.to_i32() }
+}
+
+@inline(always)
+priv fn zigzag32(v: i32) -> u64 {
+    let x = v.to_u32()
+    let doubled = (x & 0x7FFF_FFFF) << 1
+    if v < 0 { (doubled ^ 0xFFFF_FFFF).to_u64() } else { doubled.to_u64() }
+}
+
+/// Starts a length-delimited payload whose size is not known yet, reserving the length bytes that
+/// `guess` payload bytes would need. Returns the mark for `close_len`.
+@inline(always)
+priv fn open_len(mut out: std.bytes.Bytes, guess: u64) -> u64 {
+    let width = var_len(guess)
+    let at = out.len()
+    for _ in 0..width { out.push_byte(0) }
+    at * 16 + width
+}
+
+/// Writes the length of the payload that started at `mark`, moving it when the guess was wrong.
+priv fn close_len(mut out: std.bytes.Bytes, mark: u64) {
+    let width = mark & 15
+    let at = mark / 16
+    let body = at + width
+    let n = out.len() - body
+    let need = var_len(n)
+    if need > width {
+        for _ in 0..need - width { out.push_byte(0) }
+        out.copy_within(at + need, body, n)
+    } else if need < width {
+        out.copy_within(at + need, body, n)
+        out.truncate(at + need + n)
+    }
+    let x = n
+    for i in 0..need {
+        let more: u8 = if i + 1 < need { 0x80 } else { 0 }
+        out.set(at + i, (x & 0x7F).to_u8() | more)
+        x = x >> 7
+    }
+}

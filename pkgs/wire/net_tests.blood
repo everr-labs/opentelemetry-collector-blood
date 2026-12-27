@@ -1,0 +1,41 @@
+namespace wire
+
+priv fn split_text(s: str) -> str {
+    try {
+        let hp = split_host_port(s)?
+        "${s[hp.host_from..hp.host_to]}|${s[hp.port_from..s.len()]}"
+    } catch { Error { text, .. } => text.clone() }
+}
+
+test "split_host_port matches net.SplitHostPort" {
+    assert split_text("localhost:80") == "localhost|80"
+    assert split_text("[::1]:80") == "::1|80"
+    assert split_text(":80") == "|80"
+    assert split_text("foo") == "address foo: missing port in address"
+    assert split_text("") == "missing port in address"
+    assert split_text("::1:80") == "address ::1:80: too many colons in address"
+    assert split_text("[::1") == "address [::1: missing ']' in address"
+    assert split_text("[::1]") == "address [::1]: missing port in address"
+    assert split_text("a[b:80") == "address a[b:80: unexpected '[' in address"
+}
+
+test "listen, dial, refuse" {
+    provide { Native } {
+        let l = listen_on(AddrConfig { endpoint: "localhost:0" })?
+        assert l.addr.starts_with("127.0.0.1:")
+        let d = dial("tcp", l.addr, now_ns() + 1_000_000_000)?
+        assert d.addr == l.addr
+        assert wait_fd(l.fd, false, now_ns() + 1_000_000_000)
+        let got = accept_one(l.fd, false)?
+        assert got is .Some(_)
+        let again = try { let _ = listen_on(AddrConfig { endpoint: l.addr.clone() })?; "" } catch { Error { text, .. } => text.clone() }
+        assert again == "listen tcp ${l.addr}: bind: address already in use"
+        let _ = Sys.close(d.fd)
+        Listener.close(l)
+        let refused = try { let _ = dial("tcp", "127.0.0.1:1", NEVER)?; "" } catch { Error { text, .. } => text.clone() }
+        assert refused == "dial tcp 127.0.0.1:1: connect: connection refused"
+        let w = listen_on(AddrConfig { endpoint: ":0" })?
+        assert w.addr.starts_with("[::]:")
+        Listener.close(w)
+    }
+}

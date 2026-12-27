@@ -1,0 +1,5 @@
+/// `yamlv4`: a behaviour-compatible port of `go.yaml.in/yaml/v4` v4.0.0 for dynamic values.
+Package {
+    name: "yamlv4"
+    caps: []
+}

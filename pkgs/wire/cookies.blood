@@ -1,0 +1,221 @@
+/// The cookie jar of the HTTP client: Go's `cookiejar.Jar` with the collector's bounds. Domains
+/// are held to the last label of a name and a short list of shared second-level suffixes instead
+/// of the full public suffix list.
+namespace wire
+
+priv const COOKIE_BYTES: u64 = 4096
+priv const COOKIES_MAX: u64 = 3000
+
+priv struct Cookie {
+    name: str, value: str, quoted: bool, domain: str, path: str, secure: bool, host_only: bool,
+    /// Unix seconds; the largest value for a session cookie.
+    expires: i64, seq: u64,
+}
+
+priv struct CookieJar {
+    items: Vec<Cookie>, next: u64,
+    /// One entry per distinct cookie ever given; reaching the bound empties the jar.
+    stored: Vec<str>,
+}
+
+priv fn jar_new() -> CookieJar { CookieJar { items: [], next: 0, stored: [] } }
+
+priv const NO_EXPIRY: i64 = 0x7fff_ffff_ffff_ffff
+
+/// A `Set-Cookie` line. `max_age` is 0 when absent and -1 for "delete".
+priv struct SetCookie { name: str, value: str, quoted: bool, domain: str, path: str, secure: bool, max_age: i64, expires: Option<i64>, size: u64 }
+
+priv fn cookie_value(raw: [u8], unquote: bool) -> Option<(str, bool)> {
+    let v = raw
+    let quoted = false
+    if unquote && v.len() > 1 && v[0] == '"' && v[v.len() - 1] == '"' { v = v[1..v.len() - 1]; quoted = true }
+    for c in v { if c < 0x20 || c >= 0x7f || c == '"' || c == ';' || c == '\\' { return .None } }
+    .Some((owned(v), quoted))
+}
+
+priv fn read_set_cookie(line: [u8]) -> Option<SetCookie> {
+    let all = trim_blank(line)
+    let end = all.find_byte(0, all.len(), ';')
+    let first = trim_blank(all[0..end])
+    let eq = first.find_byte(0, first.len(), '=')
+    if eq == first.len() { return .None }
+    let name = trim_blank(first[0..eq])
+    if !is_token(name) { return .None }
+    let .Some(v) = cookie_value(first[eq + 1..first.len()], true) else { return .None }
+    let (value, quoted) = v
+    let c = SetCookie { name: owned(name), value, quoted, domain: "", path: "", secure: false, max_age: 0, expires: .None, size: all.len() }
+    let at = end + 1
+    while at < all.len() {
+        let stop = all.find_byte(at, all.len(), ';')
+        let part = trim_blank(all[at..stop])
+        at = stop + 1
+        if part.len() == 0 { continue }
+        let cut = part.find_byte(0, part.len(), '=')
+        let raw = if cut < part.len() { part[cut + 1..part.len()] } else { part[part.len()..part.len()] }
+        let .Some(got) = cookie_value(raw, false) else { continue }
+        let (text, _) = got
+        let attr = std.text.ascii_lower_str(owned(part[0..cut]))
+        if attr == "secure" { c.secure = true }
+        if attr == "domain" { c.domain = text.clone() }
+        if attr == "path" { c.path = text.clone() }
+        if attr == "expires" { c.expires = cookie_date(text) }
+        if attr == "max-age" {
+            let n: i64 = std.text.parse_i64(text) catch { _ => continue }
+            if n != 0 && text.starts_with("0") { continue }
+            c.max_age = if n <= 0 { -1 } else { n }
+        }
+    }
+    .Some(c)
+}
+
+/// `Mon, 02 Jan 2006 15:04:05 MST`, also with dashes, as unix seconds.
+priv fn cookie_date(t: str) -> Option<i64> {
+    let b: [u8] = t
+    if b.len() < 28 || b[3] != ',' || b[4] != ' ' || b[16] != ' ' || b[19] != ':' || b[22] != ':' || b[25] != ' ' { return .None }
+    if !((b[7] == ' ' && b[11] == ' ') || (b[7] == '-' && b[11] == '-')) { return .None }
+    let day = parse_decimal(b[5..7]) ?? 99
+    let year = parse_decimal(b[12..16]) ?? 99_999
+    let hour = parse_decimal(b[17..19]) ?? 99
+    let min = parse_decimal(b[20..22]) ?? 99
+    let sec = parse_decimal(b[23..25]) ?? 99
+    let months = "janfebmaraprmayjunjulaugsepoctnovdec"
+    let m: [u8] = months
+    let low = std.text.ascii_lower_str(owned(b[8..11]))
+    let at = m.find(0, m.len(), low)
+    if at == m.len() || at % 3 != 0 || day == 0 || day > 31 || year > 9999 || hour > 23 || min > 59 || sec > 59 { return .None }
+    for c in b[26..b.len()] { if !std.text.is_ascii_upper(c) { return .None } }
+    // Days since 1970 of a proleptic Gregorian date.
+    let month = (at / 3 + 1).to_i64()
+    let y = year.to_i64() - (if month <= 2 { 1 } else { 0 })
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let yoe = y - era * 400
+    let doy = (153 * (month + (if month > 2 { -3 } else { 9 })) + 2) / 5 + day.to_i64() - 1
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+    .Some(days * 86_400 + hour.to_i64() * 3600 + min.to_i64() * 60 + sec.to_i64())
+}
+
+priv fn dot_suffix(s: str, suffix: str) -> bool {
+    let a: [u8] = s
+    a.len() > suffix.len() && a[a.len() - suffix.len() - 1] == '.' && s.ends_with(suffix)
+}
+
+/// Whether anyone can register names right under `domain`.
+priv fn public_suffix(domain: str) -> bool {
+    if !domain.contains(".") { return true }
+    let shared: [str; 40] = [
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "ltd.uk", "plc.uk", "net.uk", "com.au", "net.au", "org.au", "edu.au", "gov.au",
+        "co.nz", "org.nz", "net.nz", "co.jp", "or.jp", "ne.jp", "ac.jp", "go.jp", "com.br", "net.br", "org.br", "com.cn", "net.cn", "org.cn",
+        "co.in", "co.kr", "co.za", "com.mx", "com.tr", "com.sg", "com.hk", "com.tw", "github.io", "gitlab.io", "herokuapp.com", "vercel.app", "cloudfront.net",
+    ]
+    for s in shared { if domain == s { return true } }
+    false
+}
+
+/// `canonicalHost`.
+priv fn cookie_host(u: Url) -> str {
+    let (host, _) = url_host_port(u)
+    if host.ends_with(".") { host = host[0..host.len() - 1].clone() }
+    std.text.ascii_lower_str(host)
+}
+
+priv fn host_is_ip(host: str) -> bool needs { Sys } { host.contains(":") || host.contains("%") || parse_ip(host) is .Some(_) }
+
+/// Stores what a response to `u` set.
+priv fn jar_store(mut j: CookieJar, u: Url, h: HeaderList, now: i64) needs { Sys } {
+    let host = cookie_host(u)
+    let p: [u8] = u.path
+    let slash = p.rfind_byte('/') ?? 0
+    let default_path = if !u.path.starts_with("/") || slash == 0 { "/" } else { u.path[0..slash].clone() }
+    let at: u64 = 0
+    let kept: Vec<SetCookie> = []
+    let keys: Vec<str> = []
+    while h.find("Set-Cookie", at) is .Some(i) {
+        at = i + 1
+        let .Some(c) = read_set_cookie(h.value(i)) else { continue }
+        if c.size > COOKIE_BYTES || kept.len() >= COOKIES_MAX { continue }
+        keys.push("${u.host}\n${c.domain}\n${if c.path.starts_with("/") { c.path.clone() } else { u.path.clone() }}\n${c.name}")
+        kept.push(c)
+    }
+    let fresh: Vec<str> = []
+    for k in keys {
+        let known = false
+        for s in j.stored { if s == k { known = true; break } }
+        if !known { fresh.push(k.clone()) }
+    }
+    if j.stored.len() + fresh.len() > COOKIES_MAX { j.items.clear(); j.stored.clear(); fresh = keys.clone() }
+    for k in fresh { j.stored.push(k.clone()) }
+    for c in kept {
+        let domain = std.text.ascii_lower_str(c.domain)
+        let host_only = domain.is_empty()
+        if host_only { domain = host.clone() } else if host_is_ip(host) {
+            if host != domain { continue }
+            host_only = true
+        } else {
+            if domain.starts_with(".") { domain = domain[1..domain.len()].clone() }
+            if domain.is_empty() || domain.starts_with(".") || domain.ends_with(".") { continue }
+            if public_suffix(domain) {
+                if host != domain { continue }
+                host_only = true
+            } else if host != domain && !dot_suffix(host, domain) { continue }
+        }
+        let path = if c.path.starts_with("/") { c.path.clone() } else { default_path.clone() }
+        let expires = NO_EXPIRY
+        let gone = c.max_age < 0
+        if c.max_age > 0 { expires = now.saturating_add(c.max_age) } else if c.expires is .Some(t) { if c.max_age == 0 { expires = t; gone = t <= now } }
+        let old: Option<u64> = .None
+        for k in 0..j.items.len() { if j.items[k].name == c.name && j.items[k].domain == domain && j.items[k].path == path { old = .Some(k) } }
+        let seq = j.next
+        if old is .Some(k) {
+            seq = j.items[k].seq
+            cookie_drop(mut j.items, k)
+        }
+        if gone { continue }
+        if old is .None { j.next += 1 }
+        j.items.push(Cookie { name: c.name.clone(), value: c.value.clone(), quoted: c.quoted, domain, path, secure: c.secure, host_only, expires, seq })
+    }
+}
+
+/// The `Cookie` header for a request to `u`, or `""`.
+priv fn jar_header(mut j: CookieJar, u: Url, now: i64) -> str needs { Sys } {
+    let host = cookie_host(u)
+    let path = if u.path.is_empty() { "/" } else { u.path.clone() }
+    let bytes: [u8] = path
+    let picked: Vec<u64> = []
+    let i: u64 = 0
+    while i < j.items.len() {
+        if j.items[i].expires <= now { cookie_drop(mut j.items, i); continue }
+        i += 1
+    }
+    for k in 0..j.items.len() {
+        let c: view Cookie = j.items[k]
+        if c.domain != host && (c.host_only || !dot_suffix(host, c.domain)) { continue }
+        if path != c.path && !(path.starts_with(c.path) && (c.path.ends_with("/") || bytes[c.path.len()] == '/')) { continue }
+        if c.secure && u.scheme != "https" {
+            let local = c.domain == "localhost" || c.domain.ends_with(".localhost")
+            if parse_ip(c.domain) is .Some(ip) { local = if ip.v4 { ip.octets[0] == 127 } else { c.domain == "::1" } }
+            if !local { continue }
+        }
+        // Longest path first (Go compares the paths as text), then oldest first.
+        let at = picked.len()
+        while at > 0 {
+            let o: view Cookie = j.items[picked[at - 1]]
+            if o.path > c.path || (o.path == c.path && o.seq < c.seq) { break }
+            at -= 1
+        }
+        try { picked.insert(at, k)? } catch { std.NotFound { .. } => picked.push(k) }
+    }
+    let out: str = ""
+    for k in picked {
+        let c: view Cookie = j.items[k]
+        if !out.is_empty() { out.push("; ") }
+        out.push(c.name)
+        out.push("=")
+        let wrap = c.quoted || c.value.contains(" ") || c.value.contains(",")
+        if wrap { out.push("\"") }
+        out.push(c.value)
+        if wrap { out.push("\"") }
+    }
+    out
+}
+
+priv fn cookie_drop(mut v: Vec<Cookie>, i: u64) { try { let _ = v.remove(i)?; () } catch { std.NotFound { .. } => () } }

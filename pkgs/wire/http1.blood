@@ -1,0 +1,436 @@
+/// HTTP/1 messages, with the acceptance rules and error answers of Go's `net/http`.
+namespace wire
+
+/// A request head, reused between requests.
+priv struct Head {
+    method: str, path: str, query: str, host: str, headers: HeaderList,
+    /// Body bytes announced; -1 when chunked or unknown.
+    length: i64, chunked: bool, http11: bool, close: bool, keep10: bool, expect: bool,
+    /// Bytes that came, once the body is read, and how many the client sends. A body over the limit is
+    /// not kept in full.
+    raw: u64, sent: u64,
+}
+
+priv fn head_new() -> Head {
+    Head {
+        method: "", path: "", query: "", host: "", headers: HeaderList.new(),
+        length: 0, chunked: false, http11: true, close: false, keep10: false, expect: false, raw: 0, sent: 0,
+    }
+}
+
+priv fn head_clear(mut h: Head) {
+    h.method.clear()
+    h.path.clear()
+    h.query.clear()
+    h.host.clear()
+    h.headers.clear()
+    h.length = 0
+    h.raw = 0
+    h.sent = 0
+    h.chunked = false
+    h.http11 = true
+    h.close = false
+    h.keep10 = false
+    h.expect = false
+}
+
+/// What the start of the input holds.
+priv enum HeadRead { More, Ready, TooLarge, Reject { status: u32, text: str }, Drop }
+
+/// Go's default `MaxHeaderBytes` and the slack it adds.
+priv const MAX_HEAD: u64 = 1_052_672
+
+@inline
+priv fn line_end(b: [u8], from: u64) -> u64 { b.find_byte(from, b.len(), '\n') }
+
+/// Reads a request head at `at`, leaving `at` unmoved until it is complete.
+priv fn read_request_head(b: [u8], mut at: u64, mut h: Head, lenient_start: bool) -> HeadRead {
+    let from = at
+    if lenient_start {
+        // RFC 7230 3.5: old clients send an extra CRLF after a POST body.
+        while from < b.len() && from - at < 4 && (b[from] == '\r' || b[from] == '\n') { from += 1 }
+    }
+    let eol = line_end(b, from)
+    if eol == b.len() { return if b.len() - from > MAX_HEAD { .TooLarge } else { .More } }
+    // The whole head has to be here before anything is stored.
+    let end = head_end(b, eol + 1)
+    if end == 0 { return if b.len() - from > MAX_HEAD { .TooLarge } else { .More } }
+    if end - from > MAX_HEAD { return .TooLarge }
+    at = end
+    head_clear(mut h)
+    let line = strip_cr(b[from..eol])
+    let s1 = line.find_byte(0, line.len(), ' ')
+    if s1 == line.len() { return bad_request() }
+    let s2 = line.find_byte(s1 + 1, line.len(), ' ')
+    if s2 == line.len() { return bad_request() }
+    if !is_token(line[0..s1]) { return bad_request() }
+    let proto = line[s2 + 1..line.len()]
+    let major: u8 = 0
+    let minor: u8 = 0
+    if std.bytes.eq(proto, "HTTP/1.1") { major = 1 } else if std.bytes.eq(proto, "HTTP/1.0") { major = 1; h.http11 = false } else {
+        if proto.len() != 8 || !std.bytes.starts_with(proto, "HTTP/") || proto[6] != '.' { return bad_request() }
+        if !std.text.is_ascii_digit(proto[5]) || !std.text.is_ascii_digit(proto[7]) { return bad_request() }
+        major = proto[5] - '0'
+        minor = proto[7] - '0'
+    }
+    h.method.push(owned(line[0..s1]))
+    if !split_target(line[s1 + 1..s2], mut h) { return bad_request() }
+    let absolute = !h.host.is_empty()
+    match read_fields(b, eol + 1, end, mut h.headers) { .Ready => (), other => return other }
+    if h.headers.count("Host") > 1 { return bad_request() }
+    if major == 2 && minor == 0 && h.method == "PRI" && h.headers.len() == 0 && h.path == "*" {
+        // The HTTP/2 preface on a connection that does not speak it reaches the handler.
+        h.close = true
+        return .Ready
+    }
+    if h.headers.bytes("Pragma") is .Some(v) {
+        if std.bytes.eq(v, "no-cache") && !h.headers.has("Cache-Control") { let _ = h.headers.add_canonical("Cache-Control", "no-cache") }
+    }
+    match read_framing(mut h) { .Ready => (), other => return other }
+    if major != 1 { return .Reject { status: 505, text: "unsupported protocol version" } }
+    if h.http11 && !h.headers.has("Host") && h.method != "CONNECT" {
+        return .Reject { status: 400, text: "missing required Host header" }
+    }
+    if h.headers.find("Host", 0) is .Some(i) {
+        for c in h.headers.value(i) {
+            if !(std.text.is_ascii_alnum(c) || std.bytes.find_byte("!$%&'()*+,-.:;=[]_~", 0, 19, c) < 19) {
+                return .Reject { status: 400, text: "malformed Host header" }
+            }
+        }
+        if !absolute { h.host.push(owned(h.headers.value(i))) }
+        h.headers.remove("Host")
+    }
+    for i in 0..h.headers.len() {
+        if !is_token(h.headers.name(i)) { return .Reject { status: 400, text: "invalid header name" } }
+        if !valid_header_value(h.headers.value(i)) { return .Reject { status: 400, text: "invalid header value" } }
+    }
+    if h.headers.bytes("Expect") is .Some(v) {
+        if has_token(v, "100-continue") { h.expect = h.http11 && h.length != 0 } else if v.len() > 0 { return .Reject { status: 417, text: "" } }
+    }
+    .Ready
+}
+
+priv fn bad_request() -> HeadRead { .Reject { status: 400, text: "" } }
+
+@inline
+priv fn trim_end(b: [u8]) -> [u8] from { b } {
+    let n = b.len()
+    while n > 0 && (b[n - 1] == ' ' || b[n - 1] == '\t' || b[n - 1] == '\r' || b[n - 1] == '\n') { n -= 1 }
+    b[0..n]
+}
+
+@inline
+priv fn strip_cr(b: [u8]) -> [u8] from { b } { if b.len() > 0 && b[b.len() - 1] == '\r' { b[0..b.len() - 1] } else { b } }
+
+/// The offset just past the empty line that ends a head whose fields start at `from`; 0 if it is
+/// not there yet.
+priv fn head_end(b: [u8], from: u64) -> u64 {
+    let at = from
+    loop {
+        if at >= b.len() { break 0u64 }
+        if b[at] == '\n' { break at + 1 }
+        if b[at] == '\r' {
+            if at + 1 >= b.len() { break 0u64 }
+            if b[at + 1] == '\n' { break at + 2 }
+        }
+        let e = line_end(b, at)
+        if e == b.len() { break 0u64 }
+        at = e + 1
+        continue
+    }
+}
+
+/// `textproto.Reader.ReadMIMEHeader` plus the server's own name and value checks.
+priv fn read_fields(b: [u8], from: u64, end: u64, mut out: HeaderList) -> HeadRead {
+    let at = from
+    if b[at] == ' ' || b[at] == '\t' { return bad_request() }
+    while at < end {
+        let e = b.find_byte(at, end, '\n')
+        let line = strip_cr(b[at..e])
+        at = e + 1
+        if line.len() == 0 { break }
+        let colon = line.find_byte(0, line.len(), ':')
+        if colon == line.len() || !mime_key(line[0..colon]) { return bad_request() }
+        let value = trim_blank(line[colon + 1..line.len()])
+        if at < end && (b[at] == ' ' || b[at] == '\t') {
+            // An obsolete folded value: continuation lines join with one space.
+            let joined = value.to_vec()
+            unfold(b, mut at, end, mut joined)
+            let all = trim_start(joined)
+            if !valid_header_value(all) { return bad_request() }
+            let _ = out.add_canonical(line[0..colon], all)
+            continue
+        }
+        if !valid_header_value(value) { return bad_request() }
+        let _ = out.add_canonical(line[0..colon], value)
+    }
+    .Ready
+}
+
+/// Appends the continuation lines at `at` to `out`, each trimmed and behind one space.
+priv fn unfold(b: [u8], mut at: u64, end: u64, mut out: Vec<u8>) {
+    while at < end && (b[at] == ' ' || b[at] == '\t') {
+        let f = b.find_byte(at, end, '\n')
+        out.push(' ')
+        out.push_bytes(trim_blank(strip_cr(b[at..f])))
+        at = std.num.min<u64>(f + 1, end)
+    }
+}
+
+/// What `body.readTrailer` says when the input ends after the last chunk with `rest` bytes left.
+priv fn trailer_cut(rest: u64) -> str {
+    if rest < 2 { "http: unexpected EOF reading trailer" } else { "http: suspiciously long trailer after chunked body" }
+}
+
+/// `canonicalMIMEHeaderKey` lets spaces through; the server refuses them later, with a better text.
+priv fn mime_key(k: [u8]) -> bool {
+    for c in k { if c != ' ' && !is_token_byte(c) { return false } }
+    k.len() > 0
+}
+
+/// Splits a request target into path, query and, for the absolute form, host.
+priv fn split_target(t: [u8], mut h: Head) -> bool {
+    if t.len() == 0 { return false }
+    for c in t { if c < 0x20 || c == 0x7f { return false } }
+    if t[0] != '/' {
+        if std.bytes.eq(t, "*") { h.path.push("*"); return true }
+        let whole = if h.method == "CONNECT" { "http://${owned(t)}" } else { owned(t) }
+        let u = parse_url(whole, true) catch { Error { .. } => return false }
+        h.host.push(u.host)
+        h.path.push(u.path)
+        h.query.push(u.query)
+        return true
+    }
+    let q = t.find_byte(0, t.len(), '?')
+    if q < t.len() { h.query.push(owned(t[q + 1..t.len()])) }
+    push_decoded_path(mut h.path, t[0..q])
+}
+
+priv fn push_decoded_path(mut out: str, p: [u8]) -> bool {
+    if p.find_byte(0, p.len(), '%') == p.len() {
+        out.push_utf8(p) catch { std.Malformed { .. } => out.push(owned(p)) }
+        return true
+    }
+    let raw: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < p.len() {
+        if p[i] != '%' { raw.push(p[i]); i += 1; continue }
+        if i + 2 >= p.len() { return false }
+        let .Some(hi) = std.enc.hex_nibble(p[i + 1]) else { return false }
+        let .Some(lo) = std.enc.hex_nibble(p[i + 2]) else { return false }
+        raw.push((hi << 4) | lo)
+        i += 3
+    }
+    out.push(owned(raw))
+    true
+}
+
+/// `readTransfer` for requests: how long the body is and whether the connection survives.
+priv fn read_framing(mut h: Head) -> HeadRead {
+    if h.http11 && h.headers.has("Transfer-Encoding") {
+        if h.headers.count("Transfer-Encoding") != 1 || !(h.headers.bytes("Transfer-Encoding") is .Some(v) && same_fold(v, "chunked")) {
+            return .Reject { status: 501, text: "" }
+        }
+        h.chunked = true
+    }
+    // A length that makes no sense is refused even where the chunks decide, or two servers could
+    // disagree about where the next request starts.
+    if h.headers.find("Content-Length", 0) is .Some(first) {
+        let value = trim_blank(h.headers.value(first))
+        let at = first + 1
+        while h.headers.find("Content-Length", at) is .Some(i) {
+            if !std.bytes.eq(trim_blank(h.headers.value(i)), value) { return bad_request() }
+            at = i + 1
+        }
+        let .Some(n) = parse_decimal(value) else { return bad_request() }
+        if n > 0x7fff_ffff_ffff_ffff { return bad_request() }
+        h.length = n.to_i64()
+    }
+    if h.chunked {
+        h.headers.remove("Transfer-Encoding")
+        h.headers.remove("Content-Length")
+        h.length = -1
+        if take_trailer_names(mut h.headers) is .Some(_) { return bad_request() }
+    }
+    let first: [u8] = h.headers.bytes("Connection") ?? b""
+    if h.http11 {
+        h.close = has_token(first, "close")
+        for i in 0..h.headers.len() {
+            if h.headers.name(i) == "Connection" && list_contains_token(h.headers.value(i), "close") { h.close = true }
+        }
+    } else {
+        h.keep10 = has_token(first, "keep-alive")
+        h.close = !h.keep10
+    }
+    .Ready
+}
+
+// ---- chunked bodies ----
+
+@derive(Copy, Eq)
+priv enum ChunkPhase { Size, Data, DataEnd, Trailer, Done }
+
+/// `seen` counts all data, also what was past the limit; `excess` is Go's measure of framing overhead.
+@derive(Copy)
+priv struct Chunks { phase: ChunkPhase, left: u64, seen: u64, excess: u64 }
+
+priv fn chunks_new() -> Chunks { Chunks { phase: .Size, left: 0, seen: 0, excess: 0 } }
+
+/// Moves chunked input at `at` into `out`. The answer is the read error's text, if any.
+priv fn read_chunks(mut c: Chunks, b: [u8], mut at: u64, mut out: Vec<u8>, limit: u64) -> Option<str> {
+    loop {
+        match c.phase {
+            .Done => break Option<str>.None,
+            .Size => {
+                let e = line_end(b, at)
+                if e == b.len() {
+                    if b.len() - at >= 4096 { break .Some("header line too long") }
+                    break .None
+                }
+                let whole = b[at..e]
+                if whole.len() >= 4096 { break .Some("header line too long") }
+                let cr = whole.find_byte(0, whole.len(), '\r')
+                if cr == whole.len() { break .Some("chunked line ends with bare LF") }
+                if cr != whole.len() - 1 { break .Some("invalid CR in chunked line") }
+                // Blanks may end the line, but not stand before an extension.
+                let line = trim_end(whole[0..cr])
+                c.excess += e + 1 - at
+                at = e + 1
+                let digits = line[0..line.find_byte(0, line.len(), ';')]
+                if digits.len() == 0 { break .Some("empty hex number for chunk length") }
+                let n: u64 = 0
+                for i in 0..digits.len() {
+                    let .Some(v) = std.enc.hex_nibble(digits[i]) else { return .Some("invalid byte in chunk length") }
+                    if i == 16 { return .Some("http chunk length too large") }
+                    n = (n << 4) | v.to_u64()
+                }
+                c.left = n
+                c.excess = c.excess.saturating_sub(n.saturating_mul(2).saturating_add(16))
+                if n != 0 && c.excess > 16_384 { break .Some("chunked encoding contains too much non-data") }
+                c.phase = if n == 0 { .Trailer } else { .Data }
+                continue
+            },
+            .Data => {
+                let n = std.num.min<u64>(c.left, b.len() - at)
+                if n == 0 { break .None }
+                // Bytes past the limit are dropped; one extra byte says the limit was passed.
+                let room = limit.saturating_add(1) - std.num.min(limit.saturating_add(1), out.len())
+                out.push_bytes(b[at..at + std.num.min(n, room)])
+                at += n
+                c.left -= n
+                c.seen += n
+                if c.left == 0 { c.phase = .DataEnd }
+                continue
+            },
+            .DataEnd => {
+                if b.len() - at < 2 { break .None }
+                if b[at] != '\r' || b[at + 1] != '\n' { break .Some("malformed chunked encoding") }
+                at += 2
+                c.excess += 2
+                c.phase = .Size
+                continue
+            },
+            .Trailer => {
+                if b.len() - at < 2 { break .None }
+                if b[at] == '\r' && b[at + 1] == '\n' { at += 2; c.phase = .Done; continue }
+                let end = b.find(at, b.len(), "\r\n\r\n")
+                if end == b.len() || end - at > 4092 {
+                    if b.len() - at > 4096 { break .Some("http: suspiciously long trailer after chunked body") }
+                    break .None
+                }
+                let bad = read_trailers(b[0..end + 4], mut at)
+                if bad is .Some(text) { break .Some(text.clone()) }
+                c.phase = .Done
+                continue
+            },
+        }
+    }
+}
+
+/// Moves `at` past the first empty line, where the trailers end, and returns why `ReadMIMEHeader`
+/// refuses them, if it does. They are not used otherwise.
+priv fn read_trailers(b: [u8], mut at: u64) -> Option<str> {
+    if b[at] == ' ' || b[at] == '\t' { return .Some("malformed MIME header initial line: ${owned(strip_cr(b[at..line_end(b, at)]))}") }
+    while at < b.len() {
+        let e = line_end(b, at)
+        let line = strip_cr(b[at..e])
+        at = std.num.min(e + 1, b.len())
+        if line.len() == 0 { break }
+        let colon = line.find_byte(0, line.len(), ':')
+        if colon == line.len() { return .Some("malformed MIME header: missing colon: ${quote(line)}") }
+        let whole = trim_blank(line).to_vec()
+        unfold(b, mut at, b.len(), mut whole)
+        if mime_fault(whole, colon - (line.len() - trim_start(line).len())) is .Some(text) { return .Some(text) }
+    }
+    .None
+}
+
+// ---- responses ----
+
+@inline priv fn body_allowed(status: u32) -> bool { !(status >= 100 && status <= 199) && status != 204 && status != 304 }
+
+/// A response the server makes before any handler runs; the connection closes after it.
+priv fn put_plain_error(mut tx: std.bytes.Bytes, status: u32, text: str) {
+    let line = "$status ${status_text(status)}"
+    let shown = if text.is_empty() { move line } else { "$line: $text" }
+    tx.push_str("HTTP/1.1 $shown\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n")
+    tx.push_str(if status == 501 { "Unsupported transfer encoding" } else { shown })
+}
+
+priv fn put_response(mut tx: std.bytes.Bytes, h: Head, r: Reply, close: bool, date: str) {
+    tx.push_str(if h.http11 { "HTTP/1.1 " } else { "HTTP/1.0 " })
+    tx.push_u64(r.status.to_u64())
+    let text = status_text(r.status)
+    if text.is_empty() { tx.push_str(" status code "); tx.push_u64(r.status.to_u64()) } else { tx.push_byte(' '); tx.push_str(text) }
+    tx.push_str("\r\n")
+    let allowed = body_allowed(r.status)
+    let has_type = false
+    let has_date = false
+    for i in 0..r.headers.len() {
+        let name = r.headers.name(i)
+        if same_fold(name, "Content-Length") || same_fold(name, "Transfer-Encoding") || same_fold(name, "Connection") { continue }
+        if same_fold(name, "Content-Type") {
+            if r.status == 304 { continue }
+            has_type = true
+        }
+        if same_fold(name, "Date") { has_date = true }
+        put_field(mut tx, name, r.headers.value(i))
+    }
+    if !has_date { put_field(mut tx, "Date", date) }
+    let head_only = h.method == "HEAD"
+    if allowed && (!head_only || r.body.len() > 0) {
+        tx.push_str("Content-Length: ")
+        tx.push_u64(r.body.len())
+        tx.push_str("\r\n")
+        if !has_type && r.body.len() > 0 { put_field(mut tx, "Content-Type", sniff_type(r.body.view_of())) }
+    }
+    if close { if h.http11 { tx.push_str("Connection: close\r\n") } } else if h.keep10 { tx.push_str("Connection: keep-alive\r\n") }
+    tx.push_str("\r\n")
+    if allowed && !head_only { tx.push_bytes(r.body.view_of()) }
+}
+
+/// A header line. CR and LF in a value become spaces, as in Go's header writer.
+priv fn put_field(mut tx: std.bytes.Bytes, name: str, value: [u8]) {
+    tx.push_str(name)
+    tx.push_str(": ")
+    let v = trim_lines(value)
+    if v.find_byte2(0, v.len(), '\r', '\n') == v.len() { tx.push_bytes(v) } else {
+        for c in v { tx.push_byte(if c == '\r' || c == '\n' { ' ' } else { c }) }
+    }
+    tx.push_str("\r\n")
+}
+
+priv fn sniff_type(b: [u8]) -> str {
+    let kind = std.mime.sniff(b)
+    kind
+}
+
+/// `http.TimeFormat`.
+priv fn http_date(unix: i64) -> str {
+    let iso = rfc3339(unix, 0)
+    let days = unix / 86_400
+    let names: [str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
+    let months: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let m: u64 = std.text.parse_u64(iso[5..7].clone()) catch { _ => 1 }
+    "${names[(days % 7).to_u64()]}, ${iso[8..10]} ${months[m - 1]} ${iso[0..4]} ${iso[11..19]} GMT"
+}

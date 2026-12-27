@@ -1,0 +1,414 @@
+/// The `otlp` receiver: requests in, telemetry to the pipelines, answers out.
+namespace otelcol.run
+
+/// One protocol of one `otlp` receiver.
+pub struct Receiver {
+    pub id: str
+    /// Its log fields, its configured endpoint and what its spans call its protocol.
+    pub own: str
+    pub endpoint: str
+    pub transport: str
+    /// The pipelines it feeds, by signal. An empty list means the signal is not served.
+    pub lines: Vec<Vec<u64>>
+    /// HTTP paths by signal; empty for gRPC.
+    pub paths: Vec<str>
+    /// Memory limiters that guard the server.
+    pub guards: Vec<u64>
+    pub reject: bool
+    pub sanitize: bool
+    /// Counts errors as failed, not as refused, and the requests by outcome. Go tells the refusals of a
+    /// pipeline apart only with the gate `telemetry.newPipelineTelemetry` on.
+    pub split: bool
+    pub m_accepted: Vec<u64>
+    pub m_refused: Vec<u64>
+    pub m_failed: Vec<u64>
+    pub m_requests: u64
+}
+
+const SIGNALS: [otlp.Signal; 4] = [otlp.Signal.Traces, otlp.Signal.Metrics, otlp.Signal.Logs, otlp.Signal.Profiles]
+const NOT_UTF8: str = "request contains invalid UTF-8"
+
+/// What came of a request.
+priv struct Outcome { fault: Option<Fault>, rejected: u64 }
+
+fn World.count(w: World, r: Receiver, at: u64, items: u64, fault: bool) needs { Sys } {
+    let n = items.to_i64()
+    let failed = fault && r.split
+    w.measure(r.m_accepted[at], if fault { 0 } else { n })
+    w.measure(r.m_refused[at], if fault && !failed { n } else { 0 })
+    w.measure(r.m_failed[at], if failed { n } else { 0 })
+    if r.split {
+        let word = if fault { "failure" } else { "success" }
+        w.measure_with(r.m_requests, [("outcome", word)], 1)
+    }
+}
+
+const RECEIVED: [str; 4] = ["TraceDataReceived", "MetricsReceived", "LogsReceived", "ProfilesReceived"]
+
+/// Starts the span of taking data in.
+fn World.open_receipt(w: World, r: Receiver, sig: otlp.Signal, at: Place) -> Place needs { Host } {
+    if !w.traced() { return Place {} }
+    w.span(at, "receiver/${r.id}/${RECEIVED[slot(sig)]}", 1, Origin { name: r.id.clone(), own: r.own.clone() }, [("transport", quoted_json(r.transport))], [])
+}
+
+fn World.close_receipt(w: World, r: Receiver, sig: otlp.Signal, at: Place, items: u64, fault: Option<str>) needs { Host } {
+    if !w.traced() { return }
+    let word = item_word(sig)
+    let failed = fault.is_some() && r.split
+    w.tag(at, "format", "\"protobuf\"")
+    w.tag(at, "accepted_$word", if fault.is_some() { "0" } else { "$items" })
+    w.tag(at, "refused_$word", if fault.is_some() && !failed { "$items" } else { "0" })
+    w.tag(at, "failed_$word", if failed { "$items" } else { "0" })
+    w.end_span(at, fault.clone())
+}
+
+/// Client metadata the pipelines key on.
+fn World.metadata_of(w: World, req: wire.Request) -> Vec<(str, Vec<str>)> {
+    let out: Vec<(str, Vec<str>)> = []
+    if w.keys.len() == 0 { return out }
+    let all = wire.HeaderList.new()
+    req.client_metadata(mut all)
+    for k in w.keys {
+        let values: Vec<str> = []
+        for i in 0..all.len() {
+            if std.text.lower(all.name(i)) == k { values.push(std.text.from_utf8_lossy(all.value(i))) }
+        }
+        if values.len() > 0 { out.push((k.clone(), move values)) }
+    }
+    out
+}
+
+/// Takes in a request that parsed: `body` in protobuf form with what `scan` found.
+fn World.admit(w: World, r: Receiver, sig: otlp.Signal, body: [u8], info: otlp.Info, req: wire.Request, from: Place) -> Outcome needs { Sys } {
+    let at = slot(sig)
+    let items = info.items
+    let rejected: u64 = 0
+    let data: Vec<u8> = []
+    let done = false
+    if r.reject || r.sanitize {
+        if otlp.invalid_utf8(sig, body) {
+            done = true
+            if r.reject {
+                let left = otlp.reject_utf8(sig, body)
+                rejected = left.rejected
+                items = items - rejected
+                data = move left.data
+            } else {
+                data = otlp.sanitize_utf8(sig, body)
+            }
+        }
+    }
+    if rejected > 0 {
+        w.close_receipt(r, sig, w.open_receipt(r, sig, from), rejected, .Some("Permanent error: $NOT_UTF8"))
+        w.count(r, at, rejected, true)
+    }
+    if items == 0 { return Outcome { fault: .None, rejected } }
+    // The bytes go on as they came: another order of fields means the same to every reader.
+    if !done { data = body.to_vec() }
+    let span = w.open_receipt(r, sig, from)
+    let fault = w.enter(r.lines[at], Parcel { sig, data: move data, items, meta: w.metadata_of(req), at: span.clone(), due: req.deadline_ns ?? 0 })
+    w.close_receipt(r, sig, span, items, if fault is .Some(f) { .Some(f.text.clone()) } else { .None })
+    w.count(r, at, items, fault.is_some())
+    Outcome { fault: move fault, rejected }
+}
+
+/// The gRPC status of a fault, as `errors.GetStatusFromError` makes it.
+fn status_of(f: Fault) -> otlp.Status {
+    let code = if f.code != 0 { f.code } else if f.permanent { 13 } else { 14 }
+    let said: view str = if f.bare != "" { f.bare } else { f.text }
+    let s = otlp.Status.new(code.to_i32(), said.to_owned())
+    if f.code != 0 && f.details.len() > 0 {
+        if (try otlp.decode_status(f.details)) is .Ok(from) {
+            s = move from
+            s.message = said.to_owned()
+        }
+    }
+    s
+}
+
+fn World.guarded(w: World, r: Receiver) -> bool {
+    for g in r.guards {
+        if w.limiters[g].refuses() { return true }
+    }
+    false
+}
+
+pub fn World.serve_grpc(w: World, i: u64, req: wire.Request, mut reply: wire.Reply) -> wire.Verdict needs { Sys } {
+    let r: view Receiver = w.receivers[i]
+    if !w.watched() { return w.take_grpc(r, req, mut reply, Place {}) }
+    let start = std.perf.now_ns()
+    let at = if w.traced() { w.open_call(r.own, req) } else { Place {} }
+    let verdict = w.take_grpc(r, req, mut reply, at)
+    if verdict is .Block { w.drop_span(at) } else {
+        w.close_call(at, reply)
+        w.count_call(req, reply, start)
+    }
+    verdict
+}
+
+fn World.take_grpc(w: World, r: Receiver, req: wire.Request, mut reply: wire.Reply, from: Place) -> wire.Verdict needs { Sys } {
+    let at: u64 = 0
+    while at < 4 && req.path != SERVICES[at] { at += 1 }
+    if at == 4 {
+        reply.fail_with(12, "unknown method ${req.path}")
+        return .Done
+    }
+    if !req.may_block && !w.all_ready(r.lines[at]) { return .Block }
+    if w.guarded(r) {
+        reply.fail_with(8, "RESOURCE_EXHAUSTED")
+        return .Done
+    }
+    let sig = SIGNALS[at]
+    let info = match try otlp.scan(sig, req.body) {
+        .Ok(x) => x,
+        .Err(e) => {
+            reply.fail_with(13, "grpc: failed to unmarshal the received message: ${e.msg}")
+            return .Done
+        },
+    }
+    let got = w.admit(r, sig, req.body, info, req, from)
+    match got.fault {
+        .Some(f) => {
+            let s = status_of(f)
+            reply.fail_with(s.code.to_u32(), s.message)
+            if s.details.len() > 0 { reply.details = otlp.encode_status(s) }
+        },
+        .None => reply.body.push_bytes(success_body(got.rejected)),
+    }
+    .Done
+}
+
+fn response_of(rejected: u64) -> otlp.Response {
+    let r = otlp.Response.accepted()
+    if rejected > 0 {
+        r.rejected = rejected.to_i64()
+        r.message = std.bytes.of_str(NOT_UTF8)
+    }
+    r
+}
+
+fn success_body(rejected: u64) -> Vec<u8> {
+    if rejected == 0 { [10, 0] } else { otlp.encode_response(response_of(rejected)) }
+}
+
+const PROTOBUF: str = "application/x-protobuf"
+const JSON: str = "application/json"
+
+fn is_token(b: u8) -> bool {
+    if b <= 32 || b >= 127 { return false }
+    match b {
+        '(' | ')' | '<' | '>' | '@' | ',' | ';' | ':' | '\\' | '"' | '/' | '[' | ']' | '?' | '=' => false,
+        _ => true,
+    }
+}
+
+/// The media type of a `Content-Type` value in lower case; empty when `mime.ParseMediaType` refuses it.
+fn media_type(v: str) -> str {
+    let end = v.find(";") ?? v.len()
+    let kind = std.text.lower(otelcol.conf.trim_space(otelcol.conf.cut(v, 0, end)))
+    let b: [u8] = v
+    let at = end
+    let names: Vec<str> = []
+    while at < b.len() {
+        // At a semicolon.
+        at += 1
+        while at < b.len() && (b[at] == ' ' || b[at] == '\t') { at += 1 }
+        if at == b.len() { break }
+        let from = at
+        while at < b.len() && is_token(b[at]) { at += 1 }
+        if at == from || at >= b.len() || b[at] != '=' { return "" }
+        let name = std.text.lower(otelcol.conf.cut(v, from, at))
+        if names.contains(name) { return "" }
+        names.push(move name)
+        at += 1
+        if at < b.len() && b[at] == '"' {
+            at += 1
+            while at < b.len() && b[at] != '"' { at += if b[at] == '\\' { 2 } else { 1 } }
+            if at >= b.len() { return "" }
+            at += 1
+        } else {
+            let value = at
+            while at < b.len() && is_token(b[at]) { at += 1 }
+            if at == value { return "" }
+        }
+        while at < b.len() && (b[at] == ' ' || b[at] == '\t') { at += 1 }
+        if at < b.len() && b[at] != ';' { return "" }
+    }
+    kind
+}
+
+fn plain_reply(mut reply: wire.Reply, status: u32, text: str) {
+    reply.status = status
+    reply.headers.set("Content-Type", "text/plain")
+    reply.body.push_str(text)
+}
+
+fn error_reply(mut reply: wire.Reply, e: otlp.Reply) {
+    reply.status = e.http
+    if e.retry_after is .Some(n) { reply.headers.set("Retry-After", "$n") }
+    reply.headers.set("Content-Type", e.content_type)
+    reply.body.push_bytes(e.body)
+}
+
+/// Whether a path pattern of Go's `ServeMux` covers `path`; one that ends in a slash covers what is below.
+fn covers(pattern: str, path: str) -> bool {
+    if pattern == "" { return false }
+    path == pattern || pattern.ends_with("/") && path.starts_with(pattern)
+}
+
+/// `path` as `ServeMux` cleans it.
+fn mux_path(path: str) -> str {
+    if path == "" { return "/" }
+    let p = if path.starts_with("/") { path.clone() } else { "/$path" }
+    let clean = otelcol.conf.clean_path(p)
+    if p.ends_with("/") && clean != "/" { "$clean/" } else { clean }
+}
+
+/// Answers for a path without a handler, the way `ServeMux` does.
+fn unrouted(req: wire.Request, mut reply: wire.Reply) {
+    let path = req.path.to_owned()
+    let clean = mux_path(path)
+    if clean != path && req.method != "CONNECT" {
+        let url = if req.query == "" { move clean } else { "$clean?${req.query}" }
+        reply.status = 307
+        reply.headers.set("Location", url)
+        if req.method == "GET" || req.method == "HEAD" {
+            reply.headers.set("Content-Type", "text/html; charset=utf-8")
+            if req.method == "GET" { reply.body.push_str("<a href=\"${escape_html(url)}\">Temporary Redirect</a>.\n\n") }
+        }
+        return
+    }
+    reply.http_error(404, "404 page not found")
+}
+
+pub fn escape_html(s: str) -> str {
+    let out = ""
+    for ch in s.chars() {
+        let c: u32 = ch
+        match c {
+            38 => out.push("&amp;"),
+            60 => out.push("&lt;"),
+            62 => out.push("&gt;"),
+            34 => out.push("&#34;"),
+            39 => out.push("&#39;"),
+            _ => out.push_scalar(ch),
+        }
+    }
+    out
+}
+
+/// For answers given without reading the body: Go does not reuse a connection with this much left on it.
+fn leave_body(req: wire.Request, mut reply: wire.Reply) {
+    let size = (req.header("Content-Length") ?? "").parse_u64() ?? 0
+    if size >= 262_144 { reply.headers.set("Connection", "close") }
+}
+
+pub fn World.serve_http(w: World, i: u64, req: wire.Request, mut reply: wire.Reply) -> wire.Verdict needs { Sys } {
+    let r: view Receiver = w.receivers[i]
+    if !w.watched() { return w.take_http(r, req, mut reply, Place {}) }
+    let start = std.perf.now_ns()
+    let at = if w.traced() { w.open_visit(r.own, r.endpoint, req) } else { Place {} }
+    let verdict = w.take_http(r, req, mut reply, at)
+    if verdict is .Done {
+        w.close_visit(at, req, reply)
+        w.count_visit(r.endpoint, r.route(req.path.to_owned()), req, reply, start)
+    } else {
+        w.drop_span(at)
+    }
+    verdict
+}
+
+/// The path the receiver serves a request by; empty when there is none.
+fn Receiver.route(r: Receiver, path: str) -> str {
+    let clean = mux_path(path)
+    for p in r.paths { if covers(p, clean) { return p.clone() } }
+    ""
+}
+
+fn World.take_http(w: World, r: Receiver, req: wire.Request, mut reply: wire.Reply, from: Place) -> wire.Verdict needs { Sys } {
+    if req.phase == .Head {
+        if !w.guarded(r) { return .Continue }
+        reply.http_error(429, "Too Many Requests")
+        return .Done
+    }
+    let kind = media_type(req.header("Content-Type") ?? "")
+    if req.fault is .Some(f) {
+        if f.stage == .Decoder {
+            error_reply(mut reply, otlp.reply_message(kind != PROTOBUF, f.status, f.text))
+            return .Done
+        }
+    }
+    let at: u64 = 0
+    while at < 4 && !covers(r.paths[at], req.path) { at += 1 }
+    if from.is_set() {
+        let route = r.route(req.path.to_owned())
+        if route != "" { w.rename_span(from, "${method_word(req.method.to_owned(), "HTTP")} $route") }
+    }
+    if at == 4 {
+        unrouted(req, mut reply)
+        leave_body(req, mut reply)
+        return .Done
+    }
+    if req.method != "POST" {
+        plain_reply(mut reply, 405, "405 method not allowed, supported: [POST]")
+        leave_body(req, mut reply)
+        return .Done
+    }
+    let json = kind == JSON
+    if !json && kind != PROTOBUF {
+        plain_reply(mut reply, 415, "415 unsupported media type, supported: [application/json, application/x-protobuf]")
+        leave_body(req, mut reply)
+        return .Done
+    }
+    if req.fault is .Some(f) {
+        error_reply(mut reply, otlp.reply_message(json, 400, f.text))
+        return .Done
+    }
+    if !req.may_block && !w.all_ready(r.lines[at]) { return .Block }
+    let sig = SIGNALS[at]
+    let parsed: Vec<u8> = []
+    if json {
+        match try otlp.from_json(sig, req.body) {
+            .Ok(v) => { parsed = move v },
+            .Err(e) => {
+                error_reply(mut reply, otlp.reply_message(true, 400, if e.raw.len() > 0 { e.raw } else { std.bytes.of_str(e.msg) }))
+                return .Done
+            },
+        }
+    }
+    let body: [u8] = if json { parsed } else { req.body }
+    let info = match try otlp.scan(sig, body) {
+        .Ok(x) => x,
+        .Err(e) => {
+            error_reply(mut reply, otlp.reply_message(json, 400, std.bytes.of_str(e.msg)))
+            return .Done
+        },
+    }
+    let got = w.admit(r, sig, body, info, req, from)
+    match got.fault {
+        .Some(f) => error_reply(mut reply, otlp.reply_status(json, status_of(f))),
+        .None => {
+            reply.headers.set("Content-Type", if json { JSON } else { PROTOBUF })
+            if json {
+                reply.body.push_bytes(otlp.response_to_json(sig, response_of(got.rejected)))
+            } else {
+                reply.body.push_bytes(success_body(got.rejected))
+            }
+        },
+    }
+    .Done
+}
+
+test "a content type is read as Go's mime package reads it" {
+    assert media_type("application/json") == "application/json"
+    assert media_type(" Application/JSON ; charset=utf-8; a=\"x;\\\"y\"") == "application/json"
+    assert media_type("application/json;") == "application/json"
+    assert media_type("application/json; charset") == ""
+    assert media_type("application/json; a=1; A=2") == ""
+}
+
+test "paths are cleaned as ServeMux cleans them" {
+    assert mux_path("//v1/./traces/") == "/v1/traces/"
+    assert mux_path("") == "/"
+    assert covers("/v1/", "/v1/traces") && !covers("/v1/traces", "/v1/traces/")
+}

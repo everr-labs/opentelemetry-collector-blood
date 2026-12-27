@@ -1,0 +1,312 @@
+/// The collector's telemetry about itself: who it is, its log, its metrics and who may read them.
+namespace otelcol.run
+
+const VERSION: str = "0.167.0-dev"
+
+/// A random version 4 UUID.
+fn new_uuid() -> str needs { Host } {
+    let b: Vec<u8> = Vec.filled(16, 0u8)
+    let _ = Host.getentropy(mut b)
+    b[6] = b[6] & 15 | 64
+    b[8] = b[8] & 63 | 128
+    let out = ""
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push("-") }
+        out.push_hex_u64(b[i].to_u64(), 2)
+    }
+    out
+}
+
+/// The text of Go's `syscall.Errno`.
+pub fn errno_words(code: i32) -> str {
+    let e = std.os.Errno { code }
+    let text = e.message()
+    "${std.text.lower(otelcol.conf.cut(text, 0, 1))}${otelcol.conf.cut(text, 1, text.len())}"
+}
+
+/// Opens a place for log output: `stdout`, `stderr`, a path or a `file:` URL.
+fn open_sink(path: str) -> i32 needs { std.os.Libc } fails { Failure } {
+    let file = path.clone()
+    if !path.starts_with("/") {
+        let u = try { otelcol.conf.parse_url(path)? } catch {
+            otelcol.conf.BadUrl { msg } => fail Failure { text: "open sink ${otelcol.conf.quote(path)}: can't parse ${otelcol.conf.quote(path)} as a URL: $msg" },
+        }
+        if u.scheme != "" && u.scheme != "file" {
+            fail Failure { text: "open sink ${otelcol.conf.quote(path)}: no sink found for scheme ${otelcol.conf.quote(u.scheme)}" }
+        }
+        file = u.path.clone()
+    }
+    match file {
+        "stdout" => return 1,
+        "stderr" => return 2,
+        _ => (),
+    }
+    try { std.os.Libc.open(file, std.os.O_WRONLY | std.os.O_APPEND | std.os.O_CREAT | std.os.O_CLOEXEC, 0o666)? } catch {
+        std.os.Errno { code } => fail Failure { text: "open sink ${otelcol.conf.quote(path)}: open $file: ${errno_words(code)}" },
+    }
+}
+
+fn open_sinks(paths: otelcol.conf.Cfg) -> Vec<i32> needs { std.os.Libc } fails { Failure } {
+    let out: Vec<i32> = []
+    for p in paths.kids { out.push(open_sink(p.text)?) }
+    out
+}
+
+/// The collector's logger as `service::telemetry::logs` sets it.
+pub fn log_of(s: otelcol.conf.Schema, t: otelcol.conf.Cfg, resource: [Fact]) -> Log needs { std.os.Libc } fails { Failure } {
+    let c = s.at(t, "Logs")
+    let encoding = s.text(c, "Encoding")
+    if encoding != "json" && encoding != "console" {
+        fail Failure { text: if encoding == "" { "no encoder name specified" } else { "no encoder registered for name ${otelcol.conf.quote(encoding)}" } }
+    }
+    let outs = open_sinks(s.at(c, "OutputPaths"))?
+    let _ = open_sinks(s.at(c, "ErrorOutputPaths"))?
+    let f = Fields { spaced: encoding == "console", text: "" }
+    let first = s.encode(s.at(c, "InitialFields"), true)
+    if first is .Map { items, .. } {
+        for e in items {
+            let text = ""
+            compact(mut text, e.val)
+            f.raw(e.key, text)
+        }
+    }
+    if !s.flag(c, "DisableZapResource") && resource.len() > 0 {
+        let r = Fields { spaced: f.spaced, text: "" }
+        for a in resource { r.str(a.name, a.shown) }
+        f.raw("resource", "{${r.done()}}")
+    }
+    let sampler: Option<Sampler> = .None
+    if s.has(c, "Sampling") {
+        if s.flag(c, "Sampling.Enabled") {
+            sampler = .Some(Sampler { tick: s.int(c, "Sampling.Tick"), initial: s.int(c, "Sampling.Initial"), thereafter: s.int(c, "Sampling.Thereafter") })
+        }
+    }
+    let log = Log.new(s.int(c, "Level"), encoding == "json", move outs, f.done(), move sampler)
+    log.caller = !s.flag(c, "DisableCaller")
+    if !s.flag(c, "DisableStacktrace") { log.stack_from = if s.flag(c, "Development") { WARN } else { ERROR } }
+    log
+}
+
+fn migration_link(log: Log) -> str {
+    let link = log.fields()
+    link.str("url", "https://opentelemetry.io/docs/specs/otel/configuration/#declarative-configuration")
+    link.done()
+}
+
+/// Says that the log settings are in an old form.
+pub fn warn_old_logs(log: Log, s: otelcol.conf.Schema, t: otelcol.conf.Cfg) needs { Host, std.os.Libc } {
+    if !s.flag(t, "Logs.MigratedFromV02") { return }
+    log.put(WARN, "otelconftelemetry/logger.go:64", "Telemetry logs configuration is using the deprecated v0.2.0 Declarative Configuration format, please migrate to the v0.3.0 format", "", migration_link(log))
+}
+
+/// Says what else in the telemetry section is old or off.
+pub fn warn_telemetry(log: Log, s: otelcol.conf.Schema, t: otelcol.conf.Cfg) needs { Host, std.os.Libc } {
+    let legacy = s.encode(s.at(t, "Resource.LegacyAttributes"), true)
+    if legacy is .Map { items, .. } {
+        if items.len() > 0 {
+            let names = ""
+            for e in items {
+                if names != "" { names.push(if log.json { "," } else { ", " }) }
+                quote_json(mut names, e.key)
+            }
+            let f = log.fields()
+            f.raw("legacy_resource_attributes", "[$names]")
+            log.put(WARN, "otelconftelemetry/logger.go:149", "Using legacy service.telemetry.resource inline map format; prefer service.telemetry.resource.attributes (array of maps with `name` and `value` keys)", "", f.done())
+        }
+    }
+    if s.flag(t, "Metrics.MigratedFromV02") {
+        log.put(WARN, "otelconftelemetry/metrics.go:25", "Telemetry metrics configuration is using the deprecated v0.2.0 Declarative Configuration format, please migrate to the v0.3.0 format", "", migration_link(log))
+    }
+    if s.int(t, "Metrics.Level") < 0 { log.put(INFO, "otelconftelemetry/metrics.go:29", "Internal metrics telemetry disabled", "", "") }
+}
+
+/// Says when there are no traces.
+pub fn warn_traces(log: Log, s: otelcol.conf.Schema, t: otelcol.conf.Cfg) needs { Host, std.os.Libc } {
+    if s.int(t, "Traces.Level") < 0 || s.at(t, "Traces.TracerProvider.Processors").kids.len() == 0 {
+        log.put(INFO, "otelconftelemetry/tracer.go:47", "Internal trace telemetry disabled", "", "")
+    }
+}
+
+/// Both lists of an `IncludeExclude`; a name in both is an error.
+fn chosen(s: otelcol.conf.Schema, c: otelcol.conf.Cfg) -> (Vec<str>, Vec<str>) fails { Failure } {
+    let only = texts(s.at(c, "Included"))
+    let without = texts(s.at(c, "Excluded"))
+    for x in without { if only.contains(x) { fail Failure { text: "attribute cannot be in both include and exclude list: $x" } } }
+    (only, without)
+}
+
+const KINDS: [str; 6] = ["counter", "histogram", "observable_counter", "observable_gauge", "observable_up_down_counter", "up_down_counter"]
+
+/// One view of `service::telemetry::metrics::views`.
+fn view_of(s: otelcol.conf.Schema, v: otelcol.conf.Cfg) -> View fails { Failure } {
+    if !s.has(v, "Selector") { fail Failure { text: "view: no selector provided" } }
+    let kind = s.text(v, "Selector.InstrumentType").to_owned()
+    if s.has(v, "Selector.InstrumentType") && !KINDS.any({ k => k == kind }) { fail Failure { text: "view_selector: instrument_type: invalid value" } }
+    let x = View {
+        name: s.text(v, "Selector.InstrumentName").to_owned(), kind, unit: s.text(v, "Selector.Unit").to_owned(), scope: s.text(v, "Selector.MeterName").to_owned(),
+        version: s.text(v, "Selector.MeterVersion").to_owned(), schema: s.text(v, "Selector.MeterSchemaUrl").to_owned(),
+    }
+    if x.name == "" && x.kind == "" && x.unit == "" && x.scope == "" && x.version == "" && x.schema == "" { fail Failure { text: "view_selector: empty selector not supporter" } }
+    if !s.has(v, "Stream") { return x }
+    x.rename = s.text(v, "Stream.Name").to_owned()
+    x.help = s.text(v, "Stream.Description").to_owned()
+    if s.has(v, "Stream.AttributeKeys") {
+        let (only, without) = chosen(s, s.at(v, "Stream.AttributeKeys"))?
+        x.only = .Some(only)
+        x.without = move without
+    }
+    if s.has(v, "Stream.Aggregation") {
+        let a = s.at(v, "Stream.Aggregation")
+        if s.has(a, "Base2ExponentialBucketHistogram") {
+            let b = s.at(a, "Base2ExponentialBucketHistogram")
+            x.shaping = .Exponential
+            x.scaling = Scaling { size: s.int(b, "MaxSize"), scale: s.int(b, "MaxScale") }
+            x.extremes = s.flag(b, "RecordMinMax")
+        } else if s.has(a, "Default") {
+            x.shaping = .Usual
+        } else if s.has(a, "Drop") {
+            x.shaping = .Drop
+        } else if s.has(a, "ExplicitBucketHistogram") {
+            let b = s.at(a, "ExplicitBucketHistogram")
+            x.shaping = .Buckets
+            x.bounds = [k.float for k in s.at(b, "Boundaries").kids]
+            x.extremes = s.flag(b, "RecordMinMax")
+        } else if s.has(a, "LastValue") {
+            x.shaping = .Last
+        } else if s.has(a, "Sum") {
+            x.shaping = .Sum
+        }
+    }
+    x
+}
+
+/// What is wrong with the histogram a view asks for; empty when nothing is.
+fn View.trouble(v: View) -> str {
+    match v.shaping {
+        .Exponential => {
+            let n = v.scaling
+            let why = if n.scale > FINEST {
+                "max scale ${n.scale} is greater than maximum scale 20"
+            } else if n.scale < COARSEST {
+                "max scale ${n.scale} is less than minimum scale -10"
+            } else if n.size <= 0 {
+                "max size ${n.size} is less than or equal to zero"
+            } else {
+                return ""
+            }
+            "aggregation: exponential histogram: $why"
+        },
+        .Buckets => {
+            for i in 1..v.bounds.len() { if v.bounds[i - 1] >= v.bounds[i] { return "aggregation: explicit bucket histogram: non-monotonic boundaries: ${v.edges()}" } }
+            ""
+        },
+        _ => "",
+    }
+}
+
+fn View.edges(v: View) -> str { "[${std.text.join([otelcol.conf.float_v(b) for b in v.bounds], " ")}]" }
+
+const KIND_NAMES: [(str, str); 6] = [
+    ("counter", "Counter"), ("up_down_counter", "UpDownCounter"), ("histogram", "Histogram"), ("observable_counter", "ObservableCounter"),
+    ("observable_up_down_counter", "ObservableUpDownCounter"), ("observable_gauge", "ObservableGauge"),
+]
+
+/// Tells which views are left out or change less than they ask for, in the words of the Go SDK's own log.
+fn tell_views(s: otelcol.conf.Schema, t: otelcol.conf.Cfg) needs { Host, std.os.Libc } {
+    for c in s.at(t, "Metrics.MeterProvider.Views").kids {
+        let v = try { view_of(s, c)? } catch { Failure { .. } => continue }
+        let trouble = v.trouble()
+        let useless = v.wild() && v.rename != ""
+        let what = if useless { "dropping view" } else { "not using aggregation with view" }
+        let why = if useless { "name replacement for multiple instruments" } else { move trouble }
+        if why == "" { continue }
+        let kind = "instrumentKindUndefined"
+        for k in KIND_NAMES { if k.0 == v.kind { kind = k.1.clone() } }
+        let shape = match v.shaping {
+            .Exponential => "{\"MaxSize\"=${v.scaling.size} \"MaxScale\"=${v.scaling.scale} \"NoMinMax\"=${!v.extremes}}",
+            .Buckets => "{\"Boundaries\"=${v.edges()} \"NoMinMax\"=${!v.extremes}}",
+            .Usual => "null",
+            _ => "{}",
+        }
+        let from = "{\"Name\"=${otelcol.conf.quote(v.name)} \"Description\"=\"\" \"Kind\"=${otelcol.conf.quote(kind)} \"Unit\"=${otelcol.conf.quote(v.unit)} \"Scope\"={\"Name\"=${otelcol.conf.quote(v.scope)} \"Version\"=${otelcol.conf.quote(v.version)} \"SchemaURL\"=${otelcol.conf.quote(v.schema)} \"Attributes\"={}}}"
+        let to = "{\"Name\"=${otelcol.conf.quote(v.rename)} \"Description\"=${otelcol.conf.quote(v.help)} \"Unit\"=\"\" \"Aggregation\"=$shape \"AttributeFilter\"=\"<unhandled-func>\" \"ExemplarReservoirProviderSelector\"=\"<unhandled-func>\"}"
+        write_fd(2, "${plain_time(wall_ns())} internal_logging.go:50: \"msg\"=\"$what\" \"error\"=${otelcol.conf.quote(why)} \"criteria\"=$from \"mask\"=$to\n")
+    }
+}
+
+/// A Prometheus endpoint: where it listens and how it writes names.
+pub struct PromReader { pub host: str, pub port: i64, pub style: PromStyle, pub lane: u64 }
+
+fn prom_reader(s: otelcol.conf.Schema, p: otelcol.conf.Cfg, resource: [(str, str)]) -> PromReader fails { Failure } {
+    if !s.has(p, "Host") { fail Failure { text: "host must be specified" } }
+    if !s.has(p, "Port") { fail Failure { text: "port must be specified" } }
+    let style = PromStyle { scope_info: !s.flag(p, "WithoutScopeInfo"), suffixes: !(s.flag(p, "WithoutUnits") && s.flag(p, "WithoutTypeSuffix")) }
+    if s.has(p, "WithResourceConstantLabels") {
+        let (only, without) = chosen(s, s.at(p, "WithResourceConstantLabels"))?
+        for a in resource {
+            // Two empty lists mean no labels, not all of them.
+            let wanted = if only.len() == 0 { without.len() > 0 } else { only.contains(a.0) }
+            if wanted && !without.contains(a.0) { style.constants.push((a.0.clone(), a.1.clone())) }
+        }
+    }
+    PromReader { host: s.text(p, "Host").to_owned(), port: s.int(p, "Port"), style, lane: 0 }
+}
+
+/// The metrics that are read when somebody asks.
+pub struct Gauges {
+    pub cpu: u64 = NO_METER
+    pub rss: u64 = NO_METER
+    pub heap: u64 = NO_METER
+    pub held: u64 = NO_METER
+    pub uptime: u64 = NO_METER
+}
+
+pub fn Gauges.register(mut m: Meters) -> Gauges {
+    Gauges {
+        cpu: m.named("otelcol_process_cpu_seconds", []), rss: m.named("otelcol_process_memory_rss", []),
+        heap: m.named("otelcol_process_runtime_heap_alloc_bytes", []),
+        held: m.named("otelcol_process_runtime_total_sys_memory_bytes", []), uptime: m.named("otelcol_process_uptime", []),
+    }
+}
+
+/// Brings the metrics that mirror a state up to date for reader number `lane`. At the last time the
+/// queues are gone already.
+pub fn World.refresh(w: World, lane: u64, last: bool) needs { Sys } {
+    let g: view Gauges = w.gauges
+    let (used, held) = heap()
+    w.meters.set(g.cpu, cpu_ns(), lane)
+    w.meters.set(g.rss, (std.perf.rss_bytes() ?? 0).to_i64(), lane)
+    w.meters.set(g.heap, used.to_i64(), lane)
+    w.meters.set(g.held, held.to_i64(), lane)
+    w.meters.set(g.uptime, (std.perf.now_ns() - w.started).to_i64(), lane)
+    for i in 0..w.helpers.len() { if last { w.helpers[i].hide(w.meters) } else { w.helpers[i].show(w.meters, lane) } }
+    // Instances of one component share a metric, so their numbers add up.
+    let sums: Vec<(u64, i64)> = []
+    for i in 0..w.batchers.len() {
+        let id = w.batchers[i].m_keys
+        let n = w.batchers[i].cardinality()
+        let at = sums.find_index({ x => x.0 == id })
+        if at is .Some(k) { sums[k].1 += n } else { sums.push((id, n)) }
+    }
+    for x in sums { w.meters.set(x.0, x.1, lane) }
+}
+
+fn Helper.hide(h: Helper, m: Meters) { for id in [h.m_size, h.m_room, h.m_parts, h.m_parts_room] { m.hide(id) } }
+
+fn Helper.show(h: Helper, m: Meters, lane: u64) {
+    if h.queued {
+        m.set(h.m_size, h.used.load(.Relaxed), lane)
+        m.set(h.m_room, h.room, lane)
+    }
+    if h.batching is .Some(b) {
+        if b.keys.len() > 0 {
+            m.set(h.m_parts, h.partitions.load(.Relaxed), lane)
+            m.set(h.m_parts_room, b.cache.to_i64(), lane)
+        }
+    }
+}
+
+fn Batcher.cardinality(b: Batcher) -> i64 {
+    if b.keys.len() == 0 { return 1 }
+    std.sync.Mutex.with(b.shards) { mut s => s.len().to_i64() }
+}

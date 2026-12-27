@@ -1,0 +1,173 @@
+/// The OTLP/JSON encoding, byte for byte as pdata's JSONMarshaler writes it.
+namespace otlp
+
+/// The OTLP/JSON form of a protobuf request.
+pub fn to_json(sig: Signal, data: [u8]) -> Vec<u8> fails { Error } {
+    let v = canonicalize(sig, data)?
+    let out = std.bytes.Bytes.with_capacity(v.len() * 3 + 64)
+    write_json(mut out, v, request_msg(sig), 0, v.len())
+    out.into_vec()
+}
+
+/// Writes a canonical message. pdata writes JSON fields in the reverse of the protobuf order.
+priv fn write_json(mut out: std.bytes.Bytes, data: [u8], msg: u32, from: u64, to: u64) {
+    let first = [0u64; 20]
+    let present: u32 = 0
+    let pos = from
+    while pos < to {
+        let f = field_at(data, msg, pos, to)
+        let o = t_order(f.e)
+        if present >> o & 1 == 0 {
+            present |= 1 << o
+            first[o.to_u64()] = pos
+        }
+        pos = f.next
+    }
+    out.push_byte('{')
+    let more = false
+    let o = ORDERS[msg.to_u64()]
+    while o > 0 {
+        if present >> o & 1 == 1 {
+            let at = first[o.to_u64()]
+            let f = field_at(data, msg, at, to)
+            let kind = t_kind(f.e)
+            if kind < K_ID16 || kind > K_IDP || !is_zero(data, f.at, f.next) {
+                if more { out.push_byte(',') }
+                more = true
+                out.push_byte('"')
+                out.push_str(fld(t_row(f.e)).json)
+                out.push_str("\":")
+                if f.e & T_REP != 0 { write_list(mut out, data, msg, at, to, f) } else { write_value(mut out, data, f) }
+            }
+        }
+        o -= 1
+    }
+    out.push_byte('}')
+}
+
+priv fn write_list(mut out: std.bytes.Bytes, data: [u8], msg: u32, from: u64, to: u64, head: Field) {
+    out.push_byte('[')
+    if t_kind(head.e) >= K_FIX64 {
+        let at = head.at
+        while at < head.next {
+            if at > head.at { out.push_byte(',') }
+            let next = if t_kind(head.e) <= K_DOUBLE { at + 8 } else { read_var(data, at, head.next).pos }
+            write_value(mut out, data, Field { e: head.e, at, next })
+            at = if next > head.next { head.next } else { next }
+        }
+    } else {
+        let pos = from
+        while pos < to {
+            let f = field_at(data, msg, pos, to)
+            if t_order(f.e) != t_order(head.e) { break }
+            if pos > from { out.push_byte(',') }
+            write_value(mut out, data, f)
+            pos = f.next
+        }
+    }
+    out.push_byte(']')
+}
+
+priv fn write_value(mut out: std.bytes.Bytes, data: [u8], f: Field) {
+    let kind = t_kind(f.e)
+    if kind == K_MSG {
+        write_json(mut out, data, t_child(f.e), f.at, f.next)
+    } else if kind == K_STR {
+        push_json_string(mut out, data[f.at..f.next])
+    } else if kind == K_BYTES {
+        out.push_byte('"')
+        push_base64(mut out, data[f.at..f.next])
+        out.push_byte('"')
+    } else if kind <= K_IDP {
+        out.push_byte('"')
+        push_hex(mut out, data[f.at..f.next])
+        out.push_byte('"')
+    } else if kind == K_FIX64 || kind == K_U64 {
+        out.push_byte('"')
+        out.push_u64(if kind == K_FIX64 { std.bytes.load_u64_le(data, f.at) } else { var_at(data, f.at) })
+        out.push_byte('"')
+    } else if kind == K_SFIX64 || kind == K_I64 {
+        out.push_byte('"')
+        out.push_i64(if kind == K_SFIX64 { std.bytes.load_i64_le(data, f.at) } else { var_at(data, f.at).to_i64() })
+        out.push_byte('"')
+    } else if kind == K_DOUBLE {
+        let v = std.f64.from_bits(std.bytes.load_u64_le(data, f.at))
+        if v != v {
+            out.push_str("\"NaN\"")
+        } else if v == std.f64.INFINITY {
+            out.push_str("\"Infinity\"")
+        } else if v == 0.0 - std.f64.INFINITY {
+            out.push_str("\"-Infinity\"")
+        } else {
+            push_json_float(mut out, v, false)
+        }
+    } else if kind == K_FIX32 {
+        out.push_u64(std.bytes.load_u32_le(data, f.at).to_u64())
+    } else if kind == K_BOOL {
+        out.push_str(if var_at(data, f.at) != 0 { "true" } else { "false" })
+    } else if kind == K_U32 {
+        out.push_u64(var_at(data, f.at))
+    } else if kind == K_SINT32 {
+        out.push_i64(unzigzag32(var_at(data, f.at)).to_i64())
+    } else {
+        out.push_i64(var_at(data, f.at).to_i64())
+    }
+}
+
+priv fn push_hex(mut out: std.bytes.Bytes, bytes: [u8]) {
+    for b in bytes {
+        out.push_byte(std.enc.hex_digit_lower((b >> 4).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b & 15).to_u64()))
+    }
+}
+
+priv const BASE64: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+/// Padded standard base64.
+priv fn push_base64(mut out: std.bytes.Bytes, bytes: [u8]) {
+    let i: u64 = 0
+    while i < bytes.len() {
+        let left = bytes.len() - i
+        let a = bytes[i].to_u64()
+        let b = if left > 1 { bytes[i + 1].to_u64() } else { 0 }
+        let c = if left > 2 { bytes[i + 2].to_u64() } else { 0 }
+        let v = a << 16 | b << 8 | c
+        out.push_byte(BASE64.byte(v >> 18))
+        out.push_byte(BASE64.byte(v >> 12 & 63))
+        out.push_byte(if left > 1 { BASE64.byte(v >> 6 & 63) } else { '=' })
+        out.push_byte(if left > 2 { BASE64.byte(v & 63) } else { '=' })
+        i += 3
+    }
+}
+
+/// A string as jsoniter writes it: only quotes, backslashes and control characters are escaped, and
+/// bytes that are not UTF-8 pass through.
+priv fn push_json_string(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_byte('"')
+    let run: u64 = 0
+    for i in 0..s.len() {
+        let b = s[i]
+        if b >= 0x20 && b != '"' && b != '\\' { continue }
+        out.push_bytes(s[run..i])
+        run = i + 1
+        push_escape(mut out, b)
+    }
+    out.push_bytes(s[run..s.len()])
+    out.push_byte('"')
+}
+
+priv fn push_escape(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte('\\')
+    if b == '\n' {
+        out.push_byte('n')
+    } else if b == '\r' {
+        out.push_byte('r')
+    } else if b == '\t' {
+        out.push_byte('t')
+    } else if b < 0x20 {
+        out.push_str("u00")
+        push_hex(mut out, [b])
+    } else {
+        out.push_byte(b)
+    }
+}

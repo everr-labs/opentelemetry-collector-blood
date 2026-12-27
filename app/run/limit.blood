@@ -1,0 +1,131 @@
+/// The memory limiter, shared by the processor and the extension.
+namespace otelcol.run
+
+const MIB: u64 = 1_048_576
+
+pub struct Limiter {
+    /// Its component: a processor's id, or an extension's after `extension:`.
+    pub name: str
+    pub own: str
+    /// Milliseconds are too coarse for tests; all times are nanoseconds.
+    pub every: i64
+    pub limit: u64
+    pub spike: u64
+    pub collect: bool
+    pub soft_gap: i64
+    pub hard_gap: i64
+    pub soft_gap_max: i64
+    pub hard_gap_max: i64
+    pub refusing: std.sync.Atomic<bool>
+    pub stop: std.sync.WaitFlag
+    /// Accepted and refused items by signal, then items in and out and time spent; or requests refused.
+    pub accepted: Vec<u64>
+    pub refused: Vec<u64>
+    pub incoming: Vec<u64>
+    pub outgoing: Vec<u64>
+    pub spent: Vec<u64>
+}
+
+/// Whether memory is short, so that data is turned away.
+pub fn Limiter.refuses(l: Limiter) -> bool { l.refusing.load(.Relaxed) }
+
+pub const REFUSED: str = "data refused due to high memory usage"
+
+fn World.limit_pass(w: World, i: u64, line: u64, at: u64, move p: Parcel) -> Option<Fault> needs { Sys } {
+    let start = std.perf.now_ns()
+    let l: view Limiter = w.limiters[i]
+    let s = slot(p.sig)
+    let n = p.items.to_i64()
+    w.measure(l.incoming[s], n)
+    w.mark(p.at, "Start processing.", l.name)
+    let refused = l.refuses()
+    w.mark(p.at, "End processing.", l.name)
+    if refused {
+        w.measure(l.refused[s], n)
+        w.measure(l.outgoing[s], 0)
+        return .Some(Fault { text: REFUSED })
+    }
+    w.measure(l.accepted[s], n)
+    w.measure(l.outgoing[s], n)
+    w.measure(l.spent[s], (std.perf.now_ns() - start).to_i64())
+    w.deliver(line, at + 1, move p)
+}
+
+/// The signal's place in lists kept by signal.
+fn slot(s: otlp.Signal) -> u64 {
+    match s { .Traces => 0, .Metrics => 1, .Logs => 2, .Profiles => 3 }
+}
+
+priv struct Watch { last_heap: u64, last_done: u64, soft: i64, hard: i64 }
+
+fn next_gap(now: i64, low: i64, high: i64, every: i64) -> i64 {
+    if high == 0 { return low }
+    let least = std.num.max(low, (every.to_f64() * 0.95).to_i64())
+    std.num.min(std.num.max(now, least) * 2, std.num.max(high, low))
+}
+
+/// The limiter's thread.
+pub fn World.limit_loop(w: World, i: u64) needs { Sys } {
+    let l: view Limiter = w.limiters[i]
+    let s = Watch { last_heap: 0, last_done: std.perf.now_ns(), soft: 0, hard: 0 }
+    while !l.stop.wait_timeout(l.every.to_u64()) { w.limit_check(l, mut s) }
+}
+
+const LIMITER_GO: str = "memorylimiter@v0.167.0/memorylimiter.go"
+
+fn World.limit_say(w: World, l: Limiter, level: i64, at: u64, msg: str, heap: u64) needs { Sys } {
+    if level < w.log.level { return }
+    let f = w.log.fields()
+    f.uint("cur_mem_mib", heap / MIB)
+    w.log.put(level, "$LIMITER_GO:$at", msg, l.own, f.done())
+}
+
+/// Whether the heap is above the soft limit, adjusting how often a collection may be forced.
+fn World.limit_judge(w: World, l: Limiter, mut s: Watch, used: u64, collected: bool) -> bool needs { Sys } {
+    let above = used >= l.limit - l.spike
+    let helped = !above || used <= s.last_heap * 95 / 100
+    s.last_heap = used
+    if helped {
+        s.soft = 0
+        s.hard = 0
+        return above
+    }
+    if !collected { return above }
+    s.soft = next_gap(s.soft, l.soft_gap, l.soft_gap_max, l.every)
+    s.hard = next_gap(s.hard, l.hard_gap, l.hard_gap_max, l.every)
+    let f = w.log.fields()
+    f.seconds("next_soft_gc_interval", s.soft)
+    f.seconds("next_hard_gc_interval", s.hard)
+    f.uint("cur_mem_mib", used / MIB)
+    w.log.put(WARN, "$LIMITER_GO:235", "Forced GC did not reclaim enough memory. Will back off GC frequency to preserve CPU for recovery.", l.own, f.done())
+    above
+}
+
+fn World.limit_check(w: World, l: Limiter, mut s: Watch) needs { Sys } {
+    let (used, _) = heap()
+    w.limit_say(l, DEBUG, 262, "Currently used memory.", used)
+    let above = w.limit_judge(l, mut s, used, false)
+    let refusing = l.refuses()
+    if !above {
+        if refusing { w.limit_say(l, INFO, 272, "Memory usage back within limits. Resuming normal operation.", used) }
+        l.refusing.store(false, .Relaxed)
+        return
+    }
+    let hard = used >= l.limit
+    let gap = if hard { std.num.max(l.hard_gap, s.hard) } else { std.num.max(l.soft_gap, s.soft) }
+    if l.collect && (std.perf.now_ns() - s.last_done).to_i64() > gap {
+        if hard {
+            w.limit_say(l, WARN, 284, "Memory usage is above hard limit. Forcing a GC.", used)
+        } else {
+            w.limit_say(l, INFO, 294, "Memory usage is above soft limit. Forcing a GC.", used)
+        }
+        trim_heap()
+        s.last_done = std.perf.now_ns()
+        let (after, _) = heap()
+        used = after
+        w.limit_say(l, INFO, 209, "Memory usage after GC.", used)
+        above = w.limit_judge(l, mut s, used, true)
+    }
+    if !refusing && above { w.limit_say(l, WARN, 303, "Memory usage is above soft limit. Refusing data.", used) }
+    l.refusing.store(above, .Relaxed)
+}

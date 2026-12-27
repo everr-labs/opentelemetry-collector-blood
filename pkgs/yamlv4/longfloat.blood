@@ -1,0 +1,149 @@
+/// `strconv.ParseFloat` for text of more than 800 characters, where Go's result is not always the
+/// nearest float.
+namespace yamlv4
+
+/// Significant digits that Go's slow path keeps. It also places the decimal point by this count,
+/// so a whole part with more digits than this comes out too small by a power of ten.
+priv const KEPT_DIGITS: u64 = 800
+priv const MANTISSA_DIGITS: u64 = 19
+
+/// `s` is a decimal number without underscores. `.None` when it is beyond the float range.
+priv fn long_float(s: [u8]) -> Option<f64> {
+    let digits: Vec<u8> = Vec.with_capacity(s.len())
+    let point: i64 = 0
+    let whole: u64 = 0
+    let seen_dot = false
+    let i: u64 = if s[0] == '-' || s[0] == '+' { 1 } else { 0 }
+    while i < s.len() && s[i] | 0x20 != 'e' {
+        if s[i] == '.' {
+            seen_dot = true
+            point = digits.len().to_i64()
+            whole = digits.len()
+        } else if s[i] == '0' && digits.is_empty() {
+            point -= 1
+        } else {
+            digits.push(s[i])
+        }
+        i += 1
+    }
+    if !seen_dot {
+        point = digits.len().to_i64()
+        whole = digits.len()
+    }
+    let shift = read_exponent(s[i..s.len()])
+    let negative = s[0] == '-'
+    if digits.is_empty() { return .Some(if negative { -0.0 } else { 0.0 }) }
+    if whole > KEPT_DIGITS {
+        if fast_float(digits, point + shift) is .Some(f) { return .Some(if negative { -f } else { f }) }
+        let rest = false
+        for c in digits[KEPT_DIGITS..digits.len()] { rest = rest || c != '0' }
+        digits.truncate(KEPT_DIGITS)
+        // Anything dropped still decides a tie.
+        if rest { digits.push('1') }
+        point = KEPT_DIGITS.to_i64()
+    }
+    let text: Vec<u8> = Vec.with_capacity(digits.len() + 16)
+    text.push_str(if negative { "-0." } else { "0." })
+    text.push_bytes(digits)
+    text.push('e')
+    text.push_i64(point + shift)
+    nearest_float(text)
+}
+
+/// Go stops reading an exponent once it has reached 10000.
+priv fn read_exponent(s: [u8]) -> i64 {
+    let value: i64 = 0
+    for c in s {
+        if is_digit(c) && value < 10000 { value = value * 10 + (c - '0').to_i64() }
+    }
+    if s.len() > 1 && s[1] == '-' { -value } else { value }
+}
+
+/// Go's fast path for `0.digits * 10^point`; `.None` sends Go down the slow path.
+priv fn fast_float(digits: [u8], point: i64) -> Option<f64> {
+    let mantissa: u64 = 0
+    for c in digits[0..MANTISSA_DIGITS] { mantissa = mantissa * 10 + (c - '0').to_u64() }
+    let exp = point - MANTISSA_DIGITS.to_i64()
+    if exp < -348 || exp > 347 { return .None }
+    let power = power_of_ten(exp)
+    let low = eisel_lemire(mantissa, exp, power)?
+    for c in digits[MANTISSA_DIGITS..digits.len()] {
+        if c != '0' {
+            let high = eisel_lemire(mantissa + 1, exp, power)?
+            return if low == high { .Some(std.f64.from_bits(low)) } else { .None }
+        }
+    }
+    .Some(std.f64.from_bits(low))
+}
+
+@derive(Copy)
+priv struct Wide128 { hi: u64, lo: u64 }
+
+/// `eiselLemire64`: the bits of `man * 10^exp`, unless that is too close to call.
+priv fn eisel_lemire(man: u64, exp: i64, power: Wide128) -> Option<u64> {
+    let clz = std.u64.leading_zeros(man)
+    let m = man << clz
+    let exp2 = 1 + floor_div(exp * 108853, 32768) + 63 + 1023 - clz.to_i64()
+    let x = Wide128 { hi: std.u64.mul_hi(m, power.hi), lo: m.wrapping_mul(power.hi) }
+    if x.hi & 0x1FF == 0x1FF && x.lo.wrapping_add(m) < m {
+        let y = Wide128 { hi: std.u64.mul_hi(m, power.lo), lo: m.wrapping_mul(power.lo) }
+        let merged = Wide128 { hi: x.hi, lo: x.lo.wrapping_add(y.hi) }
+        if merged.lo < x.lo { merged.hi = merged.hi.wrapping_add(1) }
+        if merged.hi & 0x1FF == 0x1FF && merged.lo.wrapping_add(1) == 0 && y.lo.wrapping_add(m) < m { return .None }
+        x = merged
+    }
+    let msb = x.hi >> 63
+    let mantissa = x.hi >> (msb + 9)
+    if msb == 0 { exp2 -= 1 }
+    if x.lo == 0 && x.hi & 0x1FF == 0 && mantissa & 3 == 1 { return .None }
+    mantissa = (mantissa + (mantissa & 1)) >> 1
+    if mantissa >> 53 > 0 {
+        mantissa = mantissa >> 1
+        exp2 += 1
+    }
+    if exp2 < 1 || exp2 >= 0x7FF { return .None }
+    .Some(exp2.to_u64() << 52 | mantissa & 0xF_FFFF_FFFF_FFFF)
+}
+
+/// The first 128 bits of `10^exp`, rounded down.
+priv fn power_of_ten(exp: i64) -> Wide128 {
+    // A big integer in 32-bit limbs, lowest first: `10^exp`, or `2^1312 / 10^-exp`.
+    let limbs: Vec<u64> = [1]
+    if exp < 0 {
+        limbs = []
+        for _ in 0..41 { limbs.push(0) }
+        limbs.push(1)
+    }
+    for _ in 0..exp.abs() {
+        let carry: u64 = 0
+        if exp < 0 {
+            for k in 0..limbs.len() {
+                let at = limbs.len() - 1 - k
+                let part = carry << 32 | limbs[at]
+                limbs[at] = part / 10
+                carry = part % 10
+            }
+        } else {
+            for k in 0..limbs.len() {
+                let part = limbs[k] * 10 + carry
+                limbs[k] = part & 0xFFFF_FFFF
+                carry = part >> 32
+            }
+            if carry > 0 { limbs.push(carry) }
+        }
+    }
+    while limbs[limbs.len() - 1] == 0 { limbs.truncate(limbs.len() - 1) }
+    let a = limb_pair(limbs, 0)
+    let b = limb_pair(limbs, 2)
+    let c = limb_pair(limbs, 4)
+    let clz = std.u64.leading_zeros(a)
+    if clz == 0 { return Wide128 { hi: a, lo: b } }
+    Wide128 { hi: a << clz | b >> (64 - clz), lo: b << clz | c >> (64 - clz) }
+}
+
+/// Two limbs as one number, `from` limbs below the highest; missing ones count as 0.
+priv fn limb_pair(limbs: [u64], from: u64) -> u64 {
+    let high = if from < limbs.len() { limbs[limbs.len() - 1 - from] } else { 0 }
+    let low = if from + 1 < limbs.len() { limbs[limbs.len() - 2 - from] } else { 0 }
+    high << 32 | low
+}

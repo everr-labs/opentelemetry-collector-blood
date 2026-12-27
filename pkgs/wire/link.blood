@@ -1,0 +1,1019 @@
+/// The client end of HTTP/2. Calling threads encode and write their own requests; one I/O thread
+/// per client connects, reads every connection and wakes the callers.
+namespace wire
+
+/// Receive windows. Bodies are bounded by the caller's limit, so the windows only set the pace.
+priv const STREAM_ROOM: u64 = 4_194_304
+priv const LINK_ROOM: u64 = 67_108_864
+/// Output queued at a time. A larger request goes out in steps, so it is not copied whole.
+priv const TX_STEP: u64 = 1_048_576
+
+/// One request and what came back for it. `Link.bells` has the matching wake-up of the caller.
+priv struct Exchange {
+    used: bool, id: u32, window: i64, sent: u64, sent_all: bool,
+    /// The sender waits for window or for queued output to go.
+    hungry: bool,
+    done: bool, got_head: bool, room: u64, unacked: u64, limit: u64,
+    status: u32, head: FieldBuf, tail: FieldBuf, body: std.bytes.Bytes,
+    failed: bool, code: u32, text: str,
+    /// The peer never looked at the request, so it may be sent again.
+    unprocessed: bool,
+    /// gRPC: the answer is not gRPC and its body is being kept as evidence.
+    odd: bool,
+    /// HTTP: a HEAD request, the announced body length or -1, and the size of 1xx headers.
+    head_only: bool, sized: i64, unread: u64,
+    /// HTTP: the head came with no body to follow.
+    bare: bool,
+}
+
+priv fn exchange_new() -> Exchange {
+    Exchange {
+        used: false, id: 0, window: 0, sent: 0, sent_all: false, hungry: false, done: false, got_head: false,
+        room: 0, unacked: 0, limit: 0, status: 0, head: fields_new(), tail: fields_new(), body: std.bytes.Bytes.new(),
+        failed: false, code: 0, text: "", unprocessed: false, odd: false, head_only: false, sized: -1, unread: 0, bare: false,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum LinkPhase { Opening, Open, Draining, Closed }
+
+/// What the callers and the I/O thread share about one connection.
+priv struct LinkSt {
+    phase: LinkPhase, enc: HpackEncoder,
+    tx: std.bytes.Bytes,
+    /// Output a full socket left over; the I/O thread goes on with it.
+    held: std.bytes.Bytes, held_at: u64, parked: bool,
+    /// Some thread is writing. `writable` records a report that came while it was.
+    flushing: bool, writable: bool,
+    calls: Vec<Exchange>, bells: Vec<std.sync.Shared<std.sync.Semaphore>>, free: Vec<u32>, ids: IdMap, hungry: Vec<u32>,
+    next_id: u32, live: u64, max_streams: u64, waiting: u64,
+    window: i64, peer_window: i64, peer_frame: u64, peer_list: u64,
+    goaway: bool, last_goaway: u32, goaway_code: u32, goaway_text: str, goaway_debug: str,
+    /// The keepalive timer sleeps until there is a stream.
+    dormant: bool,
+}
+
+priv struct Link {
+    fd: i32, grpc: bool, https: bool, waker: Waker,
+    ssl: std.sync.Mutex<Option<Ssl>>, st: std.sync.Mutex<LinkSt>,
+    /// Callers waiting for a free stream.
+    gate: std.sync.Semaphore,
+    /// The address it leads to.
+    label: str,
+    steps: Steps,
+}
+
+priv fn link_new(fd: i32, grpc: bool, https: bool, waker: Waker, ssl: Option<Ssl>, label: str, steps: Steps) -> std.sync.Shared<Link> {
+    std.sync.Shared.new(Link {
+        fd, grpc, https, waker, ssl: std.sync.Mutex.new(ssl), gate: std.sync.Semaphore.new(0), label: label.clone(), steps,
+        st: std.sync.Mutex.new(LinkSt {
+            phase: .Opening, enc: hpack_encoder(), tx: std.bytes.Bytes.new(), held: std.bytes.Bytes.new(), held_at: 0, parked: false,
+            flushing: false, writable: false, calls: [], bells: Vec.new_linear(), free: [], ids: id_map(), hungry: [],
+            next_id: 1, live: 0, max_streams: 100, waiting: 0, window: 65_535, peer_window: 65_535, peer_frame: 16_384, peer_list: std.u64.MAX,
+            goaway: false, last_goaway: 0, goaway_code: 0, goaway_text: "", goaway_debug: "", dormant: false,
+        }),
+    })
+}
+
+priv fn link_release(move l: std.sync.Shared<Link>) needs { Ossl } {
+    std.sync.Shared.release_with(move l) { move k =>
+        let Link { ssl, st, .. } = move k
+        if std.sync.Mutex.into_inner(move ssl) is .Some(s) { Ossl.ssl_free(s) }
+        let LinkSt { bells, .. } = std.sync.Mutex.into_inner(move st)
+        Vec.drain_with(move bells) { move b => std.sync.Shared.release(move b) }
+    }
+}
+
+// ---- callers ----
+
+/// Takes a stream. The caller has checked `phase` and the stream limit.
+priv fn call_open(mut st: LinkSt, limit: u64) -> u64 {
+    let slot = match st.free.try_pop() {
+        .Some(s) => s.to_u64(),
+        .None => {
+            st.calls.push(exchange_new())
+            st.bells.push_linear(std.sync.Shared.new(std.sync.Semaphore.new(0)))
+            st.calls.len() - 1
+        }
+    }
+    let id = st.next_id
+    st.next_id += 2
+    st.live += 1
+    call_reset(mut st.calls[slot], id, st.peer_window, limit)
+    id_put(mut st.ids, id, slot)
+    slot
+}
+
+priv fn call_reset(mut x: Exchange, id: u32, window: i64, limit: u64) {
+    x.used = true
+    x.id = id
+    x.window = window
+    x.sent = 0
+    x.sent_all = false
+    x.hungry = false
+    x.done = false
+    x.got_head = false
+    x.room = STREAM_ROOM
+    x.unacked = 0
+    x.limit = limit
+    x.status = 0
+    fields_clear(mut x.head)
+    fields_clear(mut x.tail)
+    x.body.clear()
+    x.failed = false
+    x.code = 0
+    x.text = ""
+    x.unprocessed = false
+    x.odd = false
+    x.head_only = false
+    x.sized = -1
+    x.unread = 0
+    x.bare = false
+}
+
+/// Whether another stream may start now.
+@inline priv fn call_fits(st: LinkSt) -> bool { st.live < st.max_streams && st.next_id < 0x7fff_ff00 }
+
+/// Appends `n` bytes from `at` of `prefix` with `body` behind it. A small window can cut the prefix.
+priv fn push_piece(mut tx: std.bytes.Bytes, prefix: [u8], body: [u8], at: u64, n: u64) {
+    let front = prefix.len()
+    let to = at + n
+    if at < front { tx.push_bytes(prefix[at..std.num.min<u64>(to, front)]) }
+    if to > front { tx.push_bytes(body[std.num.max<u64>(at, front) - front..to - front]) }
+}
+
+/// Queues as much of the request body as the windows allow: `prefix` and then `body`.
+priv fn put_body(mut st: LinkSt, slot: u64, prefix: [u8], body: [u8]) {
+    let total = prefix.len() + body.len()
+    let id = st.calls[slot].id
+    loop {
+        let sent = st.calls[slot].sent
+        if sent == total { st.calls[slot].sent_all = true; break }
+        let room = std.num.min<i64>(st.window, st.calls[slot].window)
+        if room <= 0 || st.tx.len() >= TX_STEP {
+            if !st.calls[slot].hungry { st.calls[slot].hungry = true; st.hungry.push(slot.to_u32()) }
+            break
+        }
+        let n = std.num.min<u64>(std.num.min<u64>(total - sent, room.to_u64()), st.peer_frame)
+        put_head(mut st.tx, n, F_DATA, if sent + n == total { 1 } else { 0 }, id)
+        push_piece(mut st.tx, prefix, body, sent, n)
+        st.calls[slot].sent += n
+        st.calls[slot].window -= n.to_i64()
+        st.window -= n.to_i64()
+        continue
+    }
+}
+
+/// Claims the right to write. The one who gets it must call `link_flush`.
+@inline priv fn claim_flush(mut st: LinkSt) -> bool {
+    if st.flushing || st.tx.is_empty() { return false }
+    st.flushing = true
+    true
+}
+
+/// Ends an exchange: the stream is gone and the caller, if there is one, can pick up the result.
+priv fn call_done(mut st: LinkSt, slot: u64, gate: std.sync.Semaphore) {
+    if st.calls[slot].done { return }
+    st.calls[slot].done = true
+    id_drop(mut st.ids, st.calls[slot].id)
+    st.live -= 1
+    if st.waiting > 0 && call_fits(st) { st.waiting -= 1; gate.release(1) }
+    std.sync.Shared.with(st.bells[slot]) { b => b.release(1) }
+}
+
+priv fn call_fail(mut st: LinkSt, slot: u64, code: u32, text: str, gate: std.sync.Semaphore) {
+    if st.calls[slot].done { return }
+    st.calls[slot].failed = true
+    st.calls[slot].code = code
+    st.calls[slot].text = text.clone()
+    call_done(mut st, slot, gate)
+}
+
+/// Resets a stream and ends its exchange.
+priv fn call_abort(mut st: LinkSt, slot: u64, reset: u32, code: u32, text: str, gate: std.sync.Semaphore) {
+    if st.calls[slot].done { return }
+    put_rst(mut st.tx, st.calls[slot].id, reset)
+    call_fail(mut st, slot, code, text, gate)
+}
+
+/// Gives the slot back after the caller took what it needs.
+priv fn call_free(mut st: LinkSt, slot: u64) {
+    st.calls[slot].used = false
+    st.free.push(slot.to_u32())
+}
+
+priv fn ring_hungry(mut st: LinkSt) {
+    while st.hungry.try_pop() is .Some(s) {
+        let slot = s.to_u64()
+        if !st.calls[slot].hungry { continue }
+        st.calls[slot].hungry = false
+        std.sync.Shared.with(st.bells[slot]) { b => b.release(1) }
+    }
+}
+
+priv fn link_send(l: Link, all: [u8]) -> Flow needs { Sys, Ossl } {
+    let buf = first_of(all, l.steps.write)
+    if !l.https { return sock_write(l.fd, buf) }
+    std.sync.Mutex.with(l.ssl) { mut s => sock_send(Sock { fd: l.fd, ssl: s }, buf) }
+}
+
+/// Reads into the front of `rx`.
+priv fn link_recv(l: Link, mut rx: std.bytes.Bytes) -> Flow needs { Sys, Ossl } {
+    if !l.https { return sock_read(l.fd, mut rx.slice_mut(0, l.steps.read)) }
+    std.sync.Mutex.with(l.ssl) { mut s => sock_recv(Sock { fd: l.fd, ssl: s }, mut rx.slice_mut(0, l.steps.read)) }
+}
+
+/// Writes queued output until there is none or the socket is full. Only for the holder of
+/// `flushing`.
+priv fn link_flush(l: Link) needs { Sys, Ossl } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let gone = false
+    loop {
+        let go = std.sync.Mutex.with(l.st) { mut st =>
+            if at >= buf.len() {
+                if buf.cap() > 4 * TX_STEP { buf = std.bytes.Bytes.new() } else { buf.clear() }
+                at = 0
+                if st.held.len() > 0 {
+                    std.mem.swap(mut buf, mut st.held)
+                    at = st.held_at
+                } else { std.mem.swap(mut buf, mut st.tx) }
+                ring_hungry(mut st)
+            }
+            st.writable = false
+            gone = st.phase == .Closed
+            let more = buf.len() > at && !gone
+            if !more { st.flushing = false }
+            more
+        }
+        if !go { break }
+        match link_send(l, buf.view_range(at, buf.len())) {
+            .Moved { n } => at += n,
+            .Blocked => {
+                let parked = std.sync.Mutex.with(l.st) { mut st =>
+                    if st.writable || st.phase == .Closed { false } else {
+                        std.mem.swap(mut buf, mut st.held)
+                        st.held_at = at
+                        st.parked = true
+                        true
+                    }
+                }
+                if parked { return }
+            },
+            // The reader sees the same end after whatever the peer still sent.
+            .Ended | .Failed { .. } => {
+                std.sync.Mutex.with(l.st) { mut st =>
+                    gone = st.phase == .Closed
+                    st.flushing = false
+                    st.tx.clear()
+                    ring_hungry(mut st)
+                }
+                break
+            },
+        }
+        continue
+    }
+    // The I/O thread waits for the last writer before it closes the socket.
+    if gone { Waker.wake(l.waker) }
+}
+
+priv fn h2_code_name(code: u32) -> str {
+    match code {
+        0 => "NO_ERROR", 1 => "PROTOCOL_ERROR", 2 => "INTERNAL_ERROR", 3 => "FLOW_CONTROL_ERROR", 4 => "SETTINGS_TIMEOUT",
+        5 => "STREAM_CLOSED", 6 => "FRAME_SIZE_ERROR", 7 => "REFUSED_STREAM", 8 => "CANCEL", 9 => "COMPRESSION_ERROR",
+        10 => "CONNECT_ERROR", 11 => "ENHANCE_YOUR_CALM", 12 => "INADEQUATE_SECURITY", 13 => "HTTP_1_1_REQUIRED",
+        _ => "unknown error code 0x${std.text.fmt_hex_u64(code.to_u64(), 0)}",
+    }
+}
+
+// ---- the I/O thread ----
+
+@derive(Copy, Eq)
+priv enum Step { Free, Tcp, Tunnel, Tls, Greet, Open, Ended }
+
+/// The I/O thread's side of a connection.
+priv struct Port {
+    step: Step, gen: u32, owner: u64, fd: i32,
+    frames: FrameIn, carry: std.bytes.Bytes, readable: bool, writable: bool,
+    /// When connecting must be over.
+    limit: u64,
+    network: str, label: str,
+    /// The name to check the certificate against, and the proxy handshake to go through first.
+    name: str, tunnel: str, tunnel_at: u64,
+    greeted: bool, unacked: u64,
+    last_read: u64, seen_read: u64, ping_at: u64, ping_left: i64, ping_out: bool,
+}
+
+priv fn port_new() -> Port {
+    Port {
+        step: .Free, gen: 0, owner: 0, fd: -1, frames: frame_in(0, false), carry: std.bytes.Bytes.new(), readable: false, writable: false,
+        limit: NEVER, network: "", label: "", name: "", tunnel: "", tunnel_at: 0, greeted: false, unacked: 0,
+        last_read: 0, seen_read: 0, ping_at: NEVER, ping_left: 0, ping_out: false,
+    }
+}
+
+@derive(Copy)
+priv struct Keep { time: i64, timeout: i64, without_stream: bool }
+
+@derive(Copy, Eq)
+priv enum NoteKind { Ready, Draining, Down, Idle }
+
+/// Something the owner of the connections has to know. `text` is Go's description of a failure.
+priv struct Note { port: u64, owner: u64, kind: NoteKind, text: str }
+
+priv struct Hub {
+    /// Slots closed since the last notes were handled. A note names its slot, so these wait.
+    cooling: Vec<u32>,
+    q: Queue, events: Vec<Event>, rx: std.bytes.Bytes, links: Vec<std.sync.Shared<Link>>, ports: Vec<Port>, free: Vec<u32>,
+    hot: Vec<u32>, now: u64, notes: Vec<Note>, keep: Keep, grpc: bool, tls: Vec<ClientTls>, max_list: u64,
+    steps: Steps,
+}
+
+priv fn hub_new(q: Queue, grpc: bool, keep: Keep, move tls: Vec<ClientTls>, max_list: u64, steps: Steps) -> Hub {
+    Hub {
+        q: Queue.reopen(q), events: [], rx: std.bytes.Bytes.zeroed(steps.read), links: Vec.new_linear(), ports: [], free: [], cooling: [], hot: [],
+        now: now_ns(), notes: [], keep, grpc, tls: move tls, max_list, steps,
+    }
+}
+
+priv fn hub_close(move h: Hub) needs { Sys, Ossl } {
+    for i in 0..h.ports.len() {
+        if h.ports[i].step != .Free { port_close(mut h, i, GRPC_CANCELLED, GRPC_CLOSING) }
+    }
+    // A caller may still be inside its last write.
+    let tries: u64 = 0
+    while tries < 200 && hub_busy(mut h) { Queue.wait(mut h.q, mut h.events, now_ns() + 5_000_000); tries += 1 }
+    let Hub { links, tls, .. } = move h
+    Vec.drain_with(move links) { move l => link_release(move l) }
+    for t in tls { Ossl.ctx_free(t.ctx) }
+}
+
+/// Frees connections whose last writer has left. True while some are left.
+priv fn hub_busy(mut h: Hub) -> bool needs { Sys, Ossl } {
+    let busy = false
+    for i in 0..h.ports.len() {
+        if h.ports[i].step != .Ended { continue }
+        let writing = std.sync.Shared.with(h.links[i]) { l => std.sync.Mutex.with(l.st) { mut st => st.flushing } }
+        if writing { busy = true } else { port_free(mut h, i) }
+    }
+    busy
+}
+
+priv fn hub_port(mut h: Hub, move l: std.sync.Shared<Link>) -> u64 needs { Ossl } {
+    if h.free.try_pop() is .Some(at) {
+        let i = at.to_u64()
+        let old = std.mem.replace(mut h.links[i], move l)
+        link_release(move old)
+        let gen = h.ports[i].gen
+        h.ports[i] = port_new()
+        h.ports[i].gen = gen
+        return i
+    }
+    h.links.push_linear(move l)
+    h.ports.push(port_new())
+    h.ports.len() - 1
+}
+
+@inline priv fn port_token(h: Hub, i: u64) -> u64 { i | (h.ports[i].gen.to_u64() << 32) }
+
+/// Starts connecting. The outcome arrives as a note, also when it fails at once.
+priv fn hub_dial(mut h: Hub, ep: Endpoint, network: str, label: str, name: str, tunnel: str, limit: u64, owner: u64) -> u64 needs { Sys, Ossl } {
+    let fd: i32 = -1
+    let what = "socket"
+    let code: i32 = try {
+        open_socket(ep.family, SOCK_STREAM, mut fd)?
+        what = "connect"
+        let _ = Sys.connect(fd, ep.sa, ep.len)?
+        0
+    } catch { std.os.Errno { code } => code }
+    let i = hub_port(mut h, link_new(fd, h.grpc, !h.tls.is_empty(), Queue.waker(h.q), .None, label, h.steps))
+    let p = port_new()
+    p.gen = h.ports[i].gen
+    p.step = .Tcp
+    p.owner = owner
+    p.fd = fd
+    p.network = network.clone()
+    p.label = label.clone()
+    p.name = name.clone()
+    p.tunnel = tunnel.clone()
+    p.limit = limit
+    h.ports[i] = move p
+    if network == "unix" && label.is_empty() {
+        port_down(mut h, i, "transport: Error while dialing: dial unix: missing address")
+        return i
+    }
+    if code != 0 && code != std.os.EINPROGRESS && code != std.os.EINTR {
+        port_down(mut h, i, "transport: Error while dialing: dial $network $label: $what: ${sys_error_text(code)}")
+        return i
+    }
+    Queue.add(h.q, fd, port_token(h, i)) catch {
+        std.os.Errno { code } => { port_down(mut h, i, "transport: Error while dialing: dial $network $label: ${sys_error_text(code)}") }
+    }
+    i
+}
+
+/// Takes over a connected socket on which h2 was negotiated.
+priv fn hub_adopt(mut h: Hub, move l: std.sync.Shared<Link>, owner: u64) -> u64 needs { Sys, Ossl } {
+    let fd = std.sync.Shared.with(l) { k => k.fd }
+    let i = hub_port(mut h, move l)
+    h.ports[i].owner = owner
+    h.ports[i].fd = fd
+    h.ports[i].step = .Greet
+    h.ports[i].readable = true
+    port_greet(mut h, i)
+    Queue.add(h.q, fd, port_token(h, i)) catch { std.os.Errno { code } => { port_down(mut h, i, sys_error_text(code)) } }
+    i
+}
+
+priv fn port_down(mut h: Hub, i: u64, text: str) needs { Sys, Ossl } {
+    let owner = h.ports[i].owner
+    port_close(mut h, i, GRPC_UNAVAILABLE, text)
+    h.notes.push(Note { port: i, owner, kind: .Down, text: text.clone() })
+}
+
+/// Ends every call on the connection and closes it. `code` and `text` are what the calls report.
+priv fn port_close(mut h: Hub, i: u64, code: u32, text: str) needs { Sys, Ossl } {
+    if h.ports[i].step == .Free || h.ports[i].step == .Ended { return }
+    let open = h.ports[i].step == .Open
+    let grpc = h.grpc
+    let busy = std.sync.Shared.with(h.links[i]) { l =>
+        let mine = std.sync.Mutex.with(l.st) { mut st =>
+            if open && grpc { put_goaway(mut st.tx, 0, H2_NO_ERROR, "client transport shutdown") }
+            open && claim_flush(mut st)
+        }
+        if mine { link_flush(l) }
+        std.sync.Mutex.with(l.st) { mut st => link_end(mut st, code, text, l.gate) }
+    }
+    if h.ports[i].fd >= 0 { Queue.remove(h.q, h.ports[i].fd) }
+    if busy { let _ = Sys.shutdown(h.ports[i].fd, 2); h.ports[i].step = .Ended } else { port_free(mut h, i) }
+}
+
+/// Marks a connection closed and fails what was running on it. True while a caller is writing.
+priv fn link_end(mut st: LinkSt, code: u32, text: str, gate: std.sync.Semaphore) -> bool {
+    let shown = text.clone()
+    if code == GRPC_UNAVAILABLE && st.goaway && !st.goaway_text.is_empty() {
+        shown = "closing transport due to: connection error: desc = ${quote(text)}, received prior goaway: ${st.goaway_text}"
+    }
+    st.phase = .Closed
+    for s in 0..st.calls.len() {
+        if st.calls[s].used && !st.calls[s].done { call_fail(mut st, s, code, shown, gate) }
+    }
+    if st.waiting > 0 { gate.release(st.waiting); st.waiting = 0 }
+    ring_hungry(mut st)
+    st.tx.clear()
+    if st.parked { st.parked = false; st.flushing = false; st.held.clear() }
+    st.flushing
+}
+
+priv fn port_free(mut h: Hub, i: u64) needs { Sys, Ossl } {
+    let fd = h.ports[i].fd
+    let ssl = std.sync.Shared.with(h.links[i]) { l => std.sync.Mutex.with(l.ssl) { mut s => std.mem.replace(mut s, .None) } }
+    if fd >= 0 { sock_close(Sock { fd, ssl }) }
+    h.ports[i].step = .Free
+    h.ports[i].fd = -1
+    h.ports[i].gen += 1
+    h.cooling.push(i.to_u32())
+}
+
+/// Sends the client's side of the connection preface.
+priv fn port_greet(mut h: Hub, i: u64) needs { Sys, Ossl } {
+    let grpc = h.grpc
+    let max_list = h.max_list
+    h.ports[i].frames = frame_in(max_list, h.grpc)
+    std.sync.Shared.with(h.links[i]) { l =>
+        let mine = std.sync.Mutex.with(l.st) { mut st =>
+            let was: std.bytes.Bytes = std.mem.replace(mut st.tx, std.bytes.Bytes.new())
+            st.tx.push_str(H2_PREFACE)
+            if grpc {
+                put_head(mut st.tx, 6, F_SETTINGS, 0, 0)
+            } else {
+                put_head(mut st.tx, 18, F_SETTINGS, 0, 0)
+                put_setting(mut st.tx, 2, 0)
+                put_setting(mut st.tx, 6, std.num.min<u64>(max_list, 0xffff_ffff).to_u32())
+            }
+            put_setting(mut st.tx, 4, STREAM_ROOM.to_u32())
+            put_window(mut st.tx, 0, LINK_ROOM - 65_535)
+            // Calls on an adopted connection may have queued output already.
+            st.tx.push_bytes(was.view_of())
+            if !grpc {
+                if st.phase == .Opening { st.phase = .Open }
+                st.flushing = false
+            }
+            claim_flush(mut st)
+        }
+        if mine { link_flush(l) }
+    }
+    if !grpc { h.ports[i].step = .Open; port_awake(mut h, i) }
+}
+
+priv fn port_awake(mut h: Hub, i: u64) {
+    h.ports[i].last_read = h.now
+    h.ports[i].seen_read = h.now
+    h.ports[i].ping_at = after(h.now, h.keep.time)
+}
+
+/// Waits for something to happen until `until`, and handles all of it.
+priv fn hub_turn(mut h: Hub, until: u64) needs { Sys, Ossl } {
+    if h.notes.is_empty() { while h.cooling.try_pop() is .Some(i) { h.free.push(i) } }
+    let at = until
+    if h.hot.len() > 0 { at = 0 }
+    for i in 0..h.ports.len() {
+        match h.ports[i].step {
+            .Free => {},
+            .Ended => at = std.num.min(at, h.now + 20_000_000),
+            .Open => at = std.num.min(at, h.ports[i].ping_at),
+            _ => at = std.num.min(at, h.ports[i].limit),
+        }
+    }
+    Queue.wait(mut h.q, mut h.events, at)
+    h.now = now_ns()
+    let events = std.mem.replace(mut h.events, [])
+    for e in events {
+        if e.token == WAKE_TOKEN { continue }
+        if e.token >> 63 != 0 { h.notes.push(Note { port: 0, owner: e.token & 0x7fff_ffff_ffff_ffff, kind: .Idle, text: "" }); continue }
+        let i = e.token & 0xffff_ffff
+        if i >= h.ports.len() || h.ports[i].gen.to_u64() != e.token >> 32 || h.ports[i].step == .Free { continue }
+        if e.read || e.hangup { h.ports[i].readable = true }
+        if e.write || e.hangup { h.ports[i].writable = true }
+        port_run(mut h, i)
+    }
+    h.events = move events
+    let hot = std.mem.replace(mut h.hot, [])
+    for i in hot { if h.ports[i.to_u64()].readable { port_run(mut h, i.to_u64()) } }
+    let ended = false
+    for i in 0..h.ports.len() {
+        match h.ports[i].step {
+            .Free => {},
+            .Ended => ended = true,
+            .Open => if h.now >= h.ports[i].ping_at { port_keepalive(mut h, i) },
+            _ => if h.now >= h.ports[i].limit { port_late(mut h, i) },
+        }
+    }
+    if ended { let _ = hub_busy(mut h) }
+}
+
+/// The connect deadline passed.
+priv fn port_late(mut h: Hub, i: u64) needs { Sys, Ossl } {
+    let text = match h.ports[i].step {
+        .Tcp => "transport: Error while dialing: dial ${h.ports[i].network} ${h.ports[i].label}: i/o timeout",
+        .Tunnel => "transport: Error while dialing: context deadline exceeded",
+        .Tls => "transport: authentication handshake failed: context deadline exceeded",
+        _ => {
+            let from = local_addr(h.ports[i].fd)
+            "error reading server preface: read ${from.network} ${from.text}->${h.ports[i].label}: use of closed network connection"
+        }
+    }
+    port_down(mut h, i, text)
+}
+
+priv fn port_keepalive(mut h: Hub, i: u64) needs { Sys, Ossl } {
+    let now = h.now
+    let keep = h.keep
+    if h.ports[i].last_read > h.ports[i].seen_read {
+        h.ports[i].ping_out = false
+        h.ports[i].seen_read = h.ports[i].last_read
+        h.ports[i].ping_at = std.num.max<u64>(after(h.ports[i].last_read, keep.time), now + 1)
+        return
+    }
+    if h.ports[i].ping_out && h.ports[i].ping_left <= 0 {
+        port_down(mut h, i, if h.grpc { "keepalive ping failed to receive ACK within timeout" } else { "http2: client connection lost" })
+        return
+    }
+    let send = !h.ports[i].ping_out
+    let asleep = std.sync.Shared.with(h.links[i]) { l =>
+        let sleep = false
+        let mine = std.sync.Mutex.with(l.st) { mut st =>
+            if st.live == 0 && !keep.without_stream { st.dormant = true; sleep = true } else if send { put_ping(mut st.tx, [0, 0, 0, 0, 0, 0, 0, 0], false) }
+            claim_flush(mut st)
+        }
+        if mine { link_flush(l) }
+        sleep
+    }
+    if asleep {
+        // `port_wake` sends the overdue ping when the next stream starts.
+        h.ports[i].ping_out = false
+        h.ports[i].ping_at = NEVER
+        return
+    }
+    if send { h.ports[i].ping_left = keep.timeout; h.ports[i].ping_out = true }
+    let nap = std.num.min<i64>(keep.time, h.ports[i].ping_left)
+    h.ports[i].ping_left -= nap
+    h.ports[i].ping_at = now + std.num.max<i64>(nap, 1).to_u64()
+}
+
+/// Restarts keepalive on connections that got a stream while their timer slept, and closes those
+/// that are finished.
+priv fn hub_wake(mut h: Hub) needs { Sys, Ossl } {
+    for i in 0..h.ports.len() {
+        if h.ports[i].step != .Open { continue }
+        let over = false
+        let roused = std.sync.Shared.with(h.links[i]) { l => std.sync.Mutex.with(l.st) { mut st =>
+            over = st.phase == .Draining && st.live == 0
+            let up = st.live > 0 && st.dormant
+            if up { st.dormant = false }
+            up
+        } }
+        if over { port_down(mut h, i, "no active streams left to process while draining"); continue }
+        if roused { h.ports[i].seen_read = h.ports[i].last_read; port_keepalive(mut h, i) }
+    }
+}
+
+/// Takes a connection as far as it goes without waiting.
+priv fn port_run(mut h: Hub, i: u64) needs { Sys, Ossl } {
+    loop {
+        match h.ports[i].step {
+            .Free | .Ended => return,
+            .Tcp => {
+                if !h.ports[i].writable { return }
+                let fd = h.ports[i].fd
+                let v = CInt { n: 0 }
+                let len = CLen { n: 4 }
+                let _: i32 = Sys.getsockopt(fd, SOL_SOCKET, SO_ERROR, mut v, mut len) catch { std.os.Errno { code } => { v.n = code; -1 } }
+                if v.n != 0 {
+                    port_down(mut h, i, "transport: Error while dialing: dial ${h.ports[i].network} ${h.ports[i].label}: connect: ${sys_error_text(v.n)}")
+                    return
+                }
+                stream_defaults(fd, h.ports[i].network == "unix")
+                if !DARWIN && h.keep.time > 0 && h.ports[i].network != "unix" {
+                    set_option(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, (h.keep.timeout / 1_000_000).to_i32())
+                }
+                h.ports[i].step = if h.ports[i].tunnel.is_empty() { .Tls } else { .Tunnel }
+            },
+            .Tunnel => if !port_tunnel(mut h, i) { return },
+            .Tls => {
+                if h.tls.is_empty() { h.ports[i].step = .Greet; port_greet(mut h, i); continue }
+                if !port_shake(mut h, i) { return }
+                h.ports[i].step = .Greet
+                port_greet(mut h, i)
+            },
+            .Greet | .Open => { port_write(mut h, i); port_read(mut h, i); return },
+        }
+        continue
+    }
+}
+
+/// The CONNECT exchange with a proxy. True when it is through.
+priv fn port_tunnel(mut h: Hub, i: u64) -> bool needs { Sys, Ossl } {
+    let fd = h.ports[i].fd
+    while h.ports[i].tunnel_at < h.ports[i].tunnel.len() {
+        let all: [u8] = h.ports[i].tunnel
+        let from = h.ports[i].tunnel_at
+        match sock_write(fd, all[from..all.len()]) {
+            .Moved { n } => h.ports[i].tunnel_at += n,
+            .Blocked => return false,
+            .Ended => return false,
+            .Failed { code } => {
+                port_down(mut h, i, "transport: Error while dialing: failed to write the HTTP request: ${io_error_text(Sock { fd, ssl: .None }, code, "write")}")
+                return false
+            },
+        }
+    }
+    let ended = false
+    while h.ports[i].readable {
+        // Bytes past the head would be the tunnelled server's; read no further.
+        match sock_read(fd, mut h.rx.slice_mut(0, 1)) {
+            .Moved { n } => h.ports[i].carry.push_bytes(h.rx.view_range(0, n)),
+            .Blocked => { h.ports[i].readable = false; return false },
+            .Ended => ended = true,
+            .Failed { code } => {
+                port_down(mut h, i, "transport: Error while dialing: reading server HTTP response: ${io_error_text(Sock { fd, ssl: .None }, code, "read")}")
+                return false
+            },
+        }
+        let got = h.ports[i].carry.view_of()
+        let head = resp_new()
+        let at: u64 = 0
+        let text = match read_response_head(got, mut at, ended, "CONNECT", mut head) {
+            .More => if got.len() < MAX_HEAD { continue } else { "reading server HTTP response: header too long" },
+            .Bad { text } => "reading server HTTP response: $text",
+            .Ready => {
+                if head.status == 200 { h.ports[i].carry.clear(); h.ports[i].step = .Tls; return true }
+                let full = got.len() > MAX_HEAD
+                match dump_response(head, got[at..got.len()], ended || full) {
+                    .None => continue,
+                    .Some(d) => if d.is_empty() { "failed to do connect handshake, status code: ${head.line}" } else { "failed to do connect handshake, response: ${quote(d)}" },
+                }
+            },
+        }
+        port_down(mut h, i, "transport: Error while dialing: $text")
+        return false
+    }
+    false
+}
+
+priv const ALPN_HELP: str = "If you upgraded from a grpc-go version earlier than 1.67, your TLS connections may have stopped working due to ALPN enforcement. For more details, see: https://github.com/grpc/grpc-go/issues/434"
+
+/// The TLS handshake. True when it is done.
+priv fn port_shake(mut h: Hub, i: u64) -> bool needs { Sys, Ossl } {
+    let fd = h.ports[i].fd
+    let now: Option<Ssl> = std.sync.Shared.with(h.links[i]) { l => std.sync.Mutex.with(l.ssl) { mut s => s } }
+    let ssl: Ssl = match now {
+        .Some(s) => s,
+        .None => {
+            let made: Result<Ssl, Error> = try { .Ok(client_tls_session(mut h.tls[0], fd, .None, h.ports[i].name)?) } catch { Error { kind, text } => .Err(Error { kind, text }) }
+            match made {
+                .Ok(s) => {
+                    std.sync.Shared.with(h.links[i]) { l => std.sync.Mutex.with(l.ssl) { mut slot => slot = .Some(s) } }
+                    s
+                },
+                .Err(e) => { port_down(mut h, i, "transport: authentication handshake failed: ${e.text}"); return false },
+            }
+        }
+    }
+    match tls_handshake(ssl) {
+        .WantRead => { h.ports[i].readable = false; false },
+        .WantWrite => { h.ports[i].writable = false; false },
+        .Failed { code } => {
+            port_down(mut h, i, "transport: authentication handshake failed: ${client_shake_text(Sock { fd, ssl: .Some(ssl) }, code, h.ports[i].name, h.ports[i].label)}")
+            false
+        },
+        .Done => {
+            if negotiated(ssl) == "" {
+                port_down(mut h, i, "transport: authentication handshake failed: credentials: cannot check peer: missing selected ALPN property. $ALPN_HELP")
+                return false
+            }
+            h.ports[i].readable = true
+            true
+        },
+    }
+}
+
+/// Goes on with output that a full socket interrupted.
+priv fn port_write(mut h: Hub, i: u64) needs { Sys, Ossl } {
+    if !h.ports[i].writable { return }
+    h.ports[i].writable = false
+    std.sync.Shared.with(h.links[i]) { l =>
+        let mine = std.sync.Mutex.with(l.st) { mut st =>
+            let parked = st.parked
+            if parked { st.parked = false } else { st.writable = true }
+            parked
+        }
+        if mine { link_flush(l) }
+    }
+}
+
+priv fn port_read(mut h: Hub, i: u64) needs { Sys, Ossl } {
+    let rx = std.mem.replace(mut h.rx, std.bytes.Bytes.new())
+    port_read_into(mut h, i, mut rx)
+    h.rx = move rx
+}
+
+priv fn port_read_into(mut h: Hub, i: u64, mut rx: std.bytes.Bytes) needs { Sys, Ossl } {
+    let budget: u64 = 16
+    while h.ports[i].readable {
+        if budget == 0 { h.hot.push(i.to_u32()); return }
+        budget -= 1
+        let got = std.sync.Shared.with(h.links[i]) { l => link_recv(l, mut rx) }
+        match got {
+            .Moved { n } => port_feed(mut h, i, rx, n),
+            .Blocked => h.ports[i].readable = false,
+            .Ended => {
+                let n = h.ports[i].carry.len()
+                port_lost(mut h, i, if n == 0 || n == 9 { "EOF" } else { "unexpected EOF" })
+            },
+            .Failed { code } => {
+                let ssl: Option<Ssl> = std.sync.Shared.with(h.links[i]) { l => std.sync.Mutex.with(l.ssl) { mut s => s } }
+                port_lost(mut h, i, io_error_to(Sock { fd: h.ports[i].fd, ssl }, code, "read", h.ports[i].label))
+            },
+        }
+        if h.ports[i].step != .Greet && h.ports[i].step != .Open { return }
+    }
+}
+
+/// Reading failed or what was read makes no sense.
+priv fn port_lost(mut h: Hub, i: u64, why: str) needs { Sys, Ossl } {
+    let text = if h.grpc { if h.ports[i].step == .Greet { "error reading server preface: $why" } else { "error reading from server: $why" } } else {
+        let net = why == "EOF" || why.starts_with("read ")
+        let bye = std.sync.Shared.with(h.links[i]) { l => std.sync.Mutex.with(l.st) { mut st =>
+            if st.goaway && net { "http2: server sent GOAWAY and closed the connection; LastStreamID=${st.last_goaway}, ErrCode=${h2_code_name(st.goaway_code)}, debug=${quote(st.goaway_debug)}" } else { "" }
+        } }
+        if !bye.is_empty() { bye } else if why == "EOF" { "unexpected EOF" } else { why.clone() }
+    }
+    port_down(mut h, i, text)
+}
+
+/// What a batch of frames asks of the connection.
+priv struct FrameStop { used: u64, why: str, end: str, ready: bool, drain: bool }
+
+priv fn port_feed(mut h: Hub, i: u64, fresh: std.bytes.Bytes, n: u64) needs { Sys, Ossl } {
+    h.ports[i].last_read = h.now
+    let carried = h.ports[i].carry.len() > 0
+    if carried { h.ports[i].carry.push_bytes(fresh.view_range(0, n)) }
+    let grpc = h.grpc
+    let stop = FrameStop { used: 0, why: "", end: "", ready: false, drain: false }
+    let input = std.mem.replace(mut h.ports[i].carry, std.bytes.Bytes.new())
+    let port = std.mem.replace(mut h.ports[i], port_new())
+    std.sync.Shared.with(h.links[i]) { l =>
+        let mine = std.sync.Mutex.with(l.st) { mut st =>
+            let rx = if carried { input.view_of() } else { fresh.view_range(0, n) }
+            port_frames(mut port, mut st, rx, grpc, l.gate, mut stop)
+            claim_flush(mut st)
+        }
+        if mine { link_flush(l) }
+    }
+    h.ports[i] = move port
+    if carried { input.consume(stop.used) } else if stop.used < n { input.push_bytes(fresh.view_range(stop.used, n)) }
+    h.ports[i].carry = move input
+    if stop.ready {
+        h.ports[i].step = .Open
+        port_awake(mut h, i)
+        h.notes.push(Note { port: i, owner: h.ports[i].owner, kind: .Ready, text: "" })
+    }
+    if stop.drain { h.notes.push(Note { port: i, owner: h.ports[i].owner, kind: .Draining, text: "" }) }
+    if !stop.why.is_empty() { port_lost(mut h, i, stop.why); return }
+    if !stop.end.is_empty() { port_down(mut h, i, stop.end); return }
+}
+
+/// Handles every whole frame in `rx`.
+priv fn port_frames(mut p: Port, mut st: LinkSt, rx: [u8], grpc: bool, gate: std.sync.Semaphore, mut out: FrameStop) {
+    let at: u64 = 0
+    loop {
+        let start = at
+        let f = next_frame(mut p.frames, rx, mut at)
+        if !p.greeted {
+            match f {
+                .More => break,
+                .Settings { .. } => {},
+                .ConnError { .. } | .Broken => {},
+                .StreamError { .. } if !grpc => {},
+                .StreamError { stream, code } => {
+                    let why: str = if p.frames.why.is_empty() { "" } else { "; ${p.frames.why}" }
+                    out.why = "stream error: stream ID $stream; ${h2_code_name(code)}$why"
+                    break
+                },
+                _ => {
+                    if grpc {
+                        let kind = if start + 3 < rx.len() { rx[start + 3] } else { 0 }
+                        out.end = "initial http2 frame from server is not a settings frame: ${frame_type_text(kind)}"
+                    } else { out.why = "connection error: PROTOCOL_ERROR" }
+                    break
+                },
+            }
+        }
+        match f {
+            .More => break,
+            .Skip | .SettingsAck | .Priority { .. } => {},
+            .Settings { from, to } => {
+                if !link_settings(mut st, rx[from..to], !p.greeted, grpc, gate) { out.why = "connection error: FLOW_CONTROL_ERROR"; break }
+                put_head(mut st.tx, 0, F_SETTINGS, 1, 0)
+                if !p.greeted {
+                    p.greeted = true
+                    if st.phase == .Opening { st.phase = .Open }
+                    if grpc { out.ready = true }
+                }
+            },
+            .Ping { from, ack } => {
+                if !ack { put_ping(mut st.tx, rx[from..from + 8], true) }
+                if st.tx.len() > 16 * TX_STEP { out.end = "closing connection since the server is not reading"; break }
+            },
+            .Window { stream, n } => {
+                if stream == 0 {
+                    st.window += n.to_i64()
+                    if !grpc && st.window > 0x7fff_ffff { out.why = "connection error: FLOW_CONTROL_ERROR"; break }
+                    st.window = std.num.min<i64>(st.window, 1 << 40)
+                    ring_hungry(mut st)
+                } else if id_find(st.ids, stream) is .Some(s) {
+                    st.calls[s].window = std.num.min<i64>(st.calls[s].window + n.to_i64(), 1 << 40)
+                    if !grpc && st.calls[s].window > 0x7fff_ffff {
+                        call_abort(mut st, s, H2_FLOW, 0, "stream error: stream ID $stream; FLOW_CONTROL_ERROR", gate)
+                        continue
+                    }
+                    // Its place in the list may be taken later; the bell alone is enough now.
+                    if st.calls[s].hungry && st.calls[s].window > 0 { st.calls[s].hungry = false; std.sync.Shared.with(st.bells[s]) { b => b.release(1) } }
+                }
+            },
+            .Headers { stream, end_stream } => {
+                if id_find(st.ids, stream) is .Some(s) {
+                    if grpc { grpc_on_head(mut st, s, mut p.frames, end_stream, gate) } else {
+                        let bad = http_on_head(mut st, s, mut p.frames, end_stream, gate)
+                        if bad { out.why = "connection error: PROTOCOL_ERROR"; break }
+                    }
+                }
+            },
+            .Data { stream, from, to, flow, end_stream } => {
+                p.unacked += flow
+                if p.unacked >= LINK_ROOM / 4 { put_window(mut st.tx, 0, p.unacked); p.unacked = 0 }
+                let found = id_find(st.ids, stream)
+                let .Some(s) = found else {
+                    if !grpc && stream >= st.next_id { out.why = "connection error: PROTOCOL_ERROR"; break }
+                    continue
+                }
+                if flow > st.calls[s].room {
+                    if grpc { call_abort(mut st, s, H2_FLOW, GRPC_INTERNAL, "received $flow-bytes data exceeding the limit $STREAM_ROOM bytes", gate); continue }
+                    out.why = "connection error: FLOW_CONTROL_ERROR"
+                    break
+                }
+                st.calls[s].room -= flow
+                st.calls[s].unacked += flow
+                if !end_stream && st.calls[s].unacked >= STREAM_ROOM / 4 {
+                    put_window(mut st.tx, stream, st.calls[s].unacked)
+                    st.calls[s].room += st.calls[s].unacked
+                    st.calls[s].unacked = 0
+                }
+                if grpc { grpc_on_data(mut st, s, rx[from..to], end_stream, gate) } else { http_on_data(mut st, s, rx[from..to], end_stream, gate) }
+            },
+            .Rst { stream, code } => {
+                if id_find(st.ids, stream) is .Some(s) {
+                    if grpc { grpc_on_reset(mut st, s, code, gate) } else { http_on_reset(mut st, s, code, gate) }
+                }
+            },
+            .Goaway { last, code, from, to } => {
+                link_goaway(mut st, last, code, rx[from..to], grpc, gate, mut out)
+            },
+            .Push { .. } => if !grpc { out.why = "connection error: PROTOCOL_ERROR"; break },
+            .StreamError { stream, code } => {
+                if id_find(st.ids, stream) is .Some(s) {
+                    if grpc { call_abort(mut st, s, H2_PROTOCOL, grpc_reset_code(code), if p.frames.why.is_empty() { "received invalid frame" } else { p.frames.why.clone() }, gate) } else {
+                        let why: str = if p.frames.why.is_empty() { "" } else { "; ${p.frames.why}" }
+                        call_abort(mut st, s, code, 0, "stream error: stream ID $stream; ${h2_code_name(code)}$why", gate)
+                    }
+                }
+            },
+            .Broken => { out.why = "unexpected EOF"; break },
+            .ConnError { code } => {
+                out.why = "connection error: ${h2_code_name(code)}"
+                if rx.len() - start >= 9 && std.bytes.load_u24_be(rx, start).to_u64() > FRAME_MAX {
+                    out.why = if std.bytes.eq(rx[start..start + 9], "HTTP/1.1 ") {
+                        "http2: failed reading the frame payload: http2: frame too large, note that the frame header looked like an HTTP/1.1 header"
+                    } else { "http2: frame too large" }
+                }
+                break
+            },
+        }
+        continue
+    }
+    if st.phase == .Draining && st.live == 0 && out.end.is_empty() && out.why.is_empty() { out.end = "no active streams left to process while draining" }
+    out.used = at
+}
+
+priv fn frame_type_text(kind: u8) -> str {
+    match kind {
+        0 => "*http2.DataFrame", 1 | 9 => "*http2.MetaHeadersFrame", 2 => "*http2.PriorityFrame", 3 => "*http2.RSTStreamFrame",
+        4 => "*http2.SettingsFrame", 5 => "*http2.PushPromiseFrame", 6 => "*http2.PingFrame", 7 => "*http2.GoAwayFrame",
+        8 => "*http2.WindowUpdateFrame", _ => "*http2.UnknownFrame",
+    }
+}
+
+/// Applies the peer's SETTINGS. False for a window that is too large.
+priv fn link_settings(mut st: LinkSt, b: [u8], first: bool, grpc: bool, gate: std.sync.Semaphore) -> bool {
+    let limited = false
+    let i: u64 = 0
+    while i + 6 <= b.len() {
+        let id = std.bytes.load_u16_be(b, i)
+        let v = std.bytes.load_u32_be(b, i + 2).to_u64()
+        i += 6
+        match id {
+            1 => hpack_limit(mut st.enc, v),
+            3 => { st.max_streams = v; limited = true },
+            4 => {
+                if v > 0x7fff_ffff { return false }
+                let delta = v.to_i64() - st.peer_window
+                st.peer_window = v.to_i64()
+                for s in 0..st.calls.len() { if st.calls[s].used && !st.calls[s].done { st.calls[s].window += delta } }
+                if delta > 0 { ring_hungry(mut st) }
+            },
+            5 => if v >= 16_384 && v <= 0xff_ffff { st.peer_frame = std.num.min<u64>(v, TX_STEP) },
+            6 => st.peer_list = v,
+            _ => {},
+        }
+    }
+    if first && !limited { st.max_streams = if grpc { 0xffff_ffff } else { 1000 } }
+    if st.waiting > 0 && call_fits(st) { gate.release(st.waiting); st.waiting = 0 }
+    true
+}
+
+priv fn link_goaway(mut st: LinkSt, last: u32, code: u32, debug: [u8], grpc: bool, gate: std.sync.Semaphore, mut out: FrameStop) {
+    let upper: u32 = 0xffff_ffff
+    if grpc {
+        // The reader only remembers these errors, and the next failed read replaces them.
+        if last % 2 == 0 && last > 0 { return }
+        if st.goaway {
+            if last > st.last_goaway { return }
+            if st.last_goaway != 0 { upper = st.last_goaway }
+        } else {
+            st.goaway_text = if debug.len() == 0 { "code: ${h2_code_name(code)}" } else { "code: ${h2_code_name(code)}, debug data: ${quote(debug)}" }
+        }
+    } else {
+        if st.goaway_debug.is_empty() { st.goaway_debug = owned(debug) }
+    }
+    let reason = if !grpc && st.goaway && st.goaway_code != 0 { st.goaway_code } else { code }
+    if !st.goaway { out.drain = true }
+    st.goaway = true
+    st.last_goaway = last
+    st.goaway_code = reason
+    st.phase = .Draining
+    if st.waiting > 0 { gate.release(st.waiting); st.waiting = 0 }
+
+    for s in 0..st.calls.len() {
+        if !st.calls[s].used || st.calls[s].done || st.calls[s].id <= last || st.calls[s].id > upper { continue }
+        if grpc {
+            st.calls[s].unprocessed = true
+            call_fail(mut st, s, GRPC_UNAVAILABLE, "the connection is draining", gate)
+        } else if st.calls[s].id == 1 && reason != 0 {
+            call_fail(mut st, s, 0, "http2: Transport received GOAWAY from server ErrCode:${h2_code_name(reason)}", gate)
+        } else {
+            st.calls[s].unprocessed = true
+            call_fail(mut st, s, 0, "http2: Transport received Server's graceful shutdown GOAWAY", gate)
+        }
+    }
+}

@@ -1,0 +1,284 @@
+/// The collector's command line.
+namespace otelcol
+
+const VERSION: str = "0.167.0-dev"
+
+/// Writes to stdout; a reader that went away is not an error.
+fn emit(text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(text)
+}
+
+fn say(text: str) needs { std.sys.Stdio } {
+    emit(text)
+    emit("\n")
+}
+
+fn emit_err(text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_err_bytes(text)
+}
+
+fn help_of(v: otelcol.cli.Verb) -> str {
+    match v {
+        .Root => otelcol.cli.HELP_ROOT,
+        .Validate => otelcol.cli.HELP_VALIDATE,
+        .PrintConfig => otelcol.cli.HELP_PRINT_CONFIG,
+        .Components => otelcol.cli.HELP_COMPONENTS,
+        .FeatureGate => otelcol.cli.HELP_FEATUREGATE,
+        .Help => otelcol.cli.HELP_HELP,
+        .Completion => otelcol.cli.HELP_COMPLETION,
+        .Bash => otelcol.cli.HELP_BASH,
+        .Zsh => otelcol.cli.HELP_ZSH,
+        .Fish => otelcol.cli.HELP_FISH,
+        .PowerShell => otelcol.cli.HELP_POWERSHELL,
+    }
+}
+
+fn script_of(v: otelcol.cli.Verb, plain: bool) -> str {
+    match v {
+        .Bash => if plain { otelcol.cli.SCRIPT_BASH_PLAIN } else { otelcol.cli.SCRIPT_BASH },
+        .Zsh => if plain { otelcol.cli.SCRIPT_ZSH_PLAIN } else { otelcol.cli.SCRIPT_ZSH },
+        .Fish => if plain { otelcol.cli.SCRIPT_FISH_PLAIN } else { otelcol.cli.SCRIPT_FISH },
+        _ => if plain { otelcol.cli.SCRIPT_POWERSHELL_PLAIN } else { otelcol.cli.SCRIPT_POWERSHELL },
+    }
+}
+
+priv struct Failed { msg: str }
+
+fn sources_of(o: otelcol.cli.Options) -> Vec<str> fails { Failed } {
+    let uris: Vec<str> = o.configs.clone()
+    for s in o.sets { uris.push(s.clone()) }
+    if o.configs.len() + o.sets.len() == 0 { fail Failed { msg: "at least one config flag must be provided" } }
+    uris
+}
+
+/// Resolves and decodes the configuration the options point to.
+fn read_config(
+    mut r: otelcol.conf.Resolver, s: otelcol.conf.Schema,
+) -> otelcol.conf.Config needs { otelcol.conf.Sources } fails { Failed } {
+    let tree = try { r.resolve(s.gate("confmap.enableMergeAppendOption"))? } catch {
+        otelcol.conf.ConfErr { msg, .. } => fail Failed { msg: "failed to get config: cannot resolve the configuration: $msg" },
+    }
+    try { otelcol.conf.Config.unmarshal(s, tree)? } catch {
+        otelcol.conf.ConfErr { msg, .. } => fail Failed { msg: "failed to get config: cannot unmarshal the configuration: $msg" },
+    }
+}
+
+fn print_config(
+    o: otelcol.cli.Options, s: otelcol.conf.Schema,
+) needs { std.sys.Stdio, otelcol.conf.Sources } fails { Failed } {
+    let uris = sources_of(o)?
+    let mode = std.text.lower(o.mode)
+    if mode != "redacted" && mode != "unredacted" {
+        fail Failed { msg: "invalid mode ${otelcol.conf.quote(o.mode)}: modes are: redacted, unredacted" }
+    }
+    let r = try { otelcol.conf.Resolver.new(uris)? } catch {
+        otelcol.conf.ConfErr { msg, .. } => fail Failed { msg: "failed to create config provider: $msg" },
+    }
+    let c = read_config(mut r, s)?
+    if o.validate && c.problems(s) is .Some(msg) { fail Failed { msg: "invalid configuration: $msg" } }
+    let tree = c.encode(s, mode == "unredacted")
+    match std.text.lower(o.format) {
+        "" | "yaml" => {
+            emit(otelcol.conf.to_yaml(tree))
+            emit("\n")
+        },
+        "json" => {
+            let text = try { otelcol.conf.to_json(tree)? } catch {
+                otelcol.conf.ConfErr { msg, .. } => fail Failed { msg: move msg },
+            }
+            emit(text)
+        },
+        _ => fail Failed { msg: "unrecognized print format: ${o.format}" },
+    }
+}
+
+fn validate_config(o: otelcol.cli.Options, s: otelcol.conf.Schema) needs { otelcol.conf.Sources } fails { Failed } {
+    let uris = sources_of(o)?
+    let r = try { otelcol.conf.Resolver.new(uris)? } catch {
+        otelcol.conf.ConfErr { msg, .. } => fail Failed { msg: move msg },
+    }
+    let c = read_config(mut r, s)?
+    if c.problems(s) is .Some(msg) { fail Failed { msg: msg.clone() } }
+    try { let _ = otelcol.graph.Plan.new(c, s)? } catch {
+        otelcol.conf.ConfErr { msg, .. } => fail Failed { msg: move msg },
+    }
+}
+
+fn show_gates(o: otelcol.cli.Options, s: otelcol.conf.Schema) needs { std.sys.Stdio } fails { Failed } {
+    if o.rest.len() > 0 {
+        let id: view str = o.rest[0]
+        let at = s.gates.find_index({ g => g.id == id })
+        let .Some(i) = at else { fail Failed { msg: "feature ${otelcol.conf.quote(id)} not found" } }
+        let g: view otelcol.conf.Gate = s.gates[i]
+        say("Feature: ${g.id}\nEnabled: ${g.enabled}\nStage: ${g.stage}\nDescription: ${g.about}\nFrom Version: ${g.from}")
+        if g.to != "" { say("To Version: ${g.to}") }
+        return
+    }
+    let rows: Vec<Vec<str>> = [["ID", "Enabled", "Stage", "Description"]]
+    for g in s.gates { rows.push([g.id.clone(), "${g.enabled}", g.stage.clone(), g.about.clone()]) }
+    let out = ""
+    for row in rows {
+        for col in 0..3 {
+            let width: u64 = 0
+            for r in rows { width = std.num.max(width, r[col].len()) }
+            out.push(row[col])
+            for _ in row[col].len()..width + 2 { out.push(" ") }
+        }
+        out.push(row[3])
+        out.push("\n")
+    }
+    emit(out)
+}
+
+const SIGNALS: [str; 3] = ["logs", "metrics", "traces"]
+
+fn show_components(s: otelcol.conf.Schema) needs { std.sys.Stdio } {
+    let out = "buildinfo:\n    command: otelcorecol\n    description: Local OpenTelemetry Collector binary, testing only.\n    version: $VERSION\n"
+    for class in ["receivers", "processors", "exporters", "connectors", "extensions"] {
+        out.push("$class:\n")
+        for c in s.components {
+            if c.class != class || c.name != c.canonical { continue }
+            out.push("    - name: ${c.name}\n      module: ${c.module}\n      stability:\n")
+            for i in 0..c.stability.len() {
+                let what = match class {
+                    "extensions" => "extension",
+                    "connectors" => "${SIGNALS[i / 3]}-to-${SIGNALS[i % 3]}",
+                    _ => SIGNALS[i].clone(),
+                }
+                out.push("        $what: ${c.stability[i]}\n")
+            }
+        }
+    }
+    out.push("providers:\n")
+    for scheme in ["env", "file", "http", "https", "yaml"] {
+        out.push("    - scheme: $scheme\n      module: go.opentelemetry.io/collector/confmap/provider/${scheme}provider v1.73.0\n")
+    }
+    emit(out)
+}
+
+fn show_help(o: otelcol.cli.Options) needs { std.sys.Stdio } {
+    let v = try { otelcol.cli.verb_of(o.rest)? } catch {
+        otelcol.cli.Usage { .. } => {
+            let topics = [if t.contains("`") { otelcol.conf.quote(t) } else { "`$t`" } for t in o.rest]
+            // Cobra has not added its own flags to the root command at this point.
+            let lines: Vec<str> = [l.clone() for l in std.text.split(otelcol.cli.HELP_ROOT, "\n") if !l.starts_with("  -h, --help ") && !l.starts_with("  -v, --version ")]
+            emit_err("Unknown help topic [${std.text.join(topics, " ")}]\n${std.text.join(lines, "\n")}")
+            return
+        }
+    }
+    emit(help_of(v))
+}
+
+fn execute(
+    move args: Vec<str>,
+) needs { std.sys.Stdio, otelcol.conf.Sources, otelcol.run.Sys, std.sys.Signals } fails { Failed, otelcol.cli.Usage } {
+    let s = otelcol.conf.Schema.load()
+    let notices: Vec<str> = []
+    let parsed = try otelcol.cli.Options.parse(move args, mut s, mut notices)
+    for line in notices { say(line) }
+    let o = parsed?
+    if o.help || o.verb is .Completion {
+        emit(help_of(o.verb))
+        return
+    }
+    if o.version {
+        say("otelcorecol version $VERSION")
+        return
+    }
+    o.check_words()?
+    match o.verb {
+        .Validate => validate_config(o, s)?,
+        .PrintConfig => print_config(o, s)?,
+        .Components => show_components(s),
+        .FeatureGate => show_gates(o, s)?,
+        .Help => show_help(o),
+        .Bash | .Zsh | .Fish | .PowerShell => emit(script_of(o.verb, o.no_descriptions)),
+        _ => run_service(o, s)?,
+    }
+}
+
+/// Reads the configuration again and starts a service from it.
+fn set_up(
+    uris: Vec<str>, s: otelcol.conf.Schema,
+) -> otelcol.run.Service needs { otelcol.conf.Sources, otelcol.run.Sys } fails { Failed } {
+    let r = try { otelcol.conf.Resolver.new(uris)? } catch {
+        otelcol.conf.ConfErr { msg, .. } => fail Failed { msg: move msg },
+    }
+    let failed: Option<str> = .None
+    let c: Option<otelcol.conf.Config> = .None
+    try { c = .Some(read_config(mut r, s)?) } catch { Failed { msg } => { failed = .Some(msg) } }
+    if c is .Some(x) {
+        if x.problems(s) is .Some(msg) { failed = .Some("invalid configuration: $msg") }
+        if failed.is_none() {
+            return try { otelcol.run.Service.start(s, x, r.notes)? } catch {
+                otelcol.run.Failure { text } => fail Failed { msg: move text },
+            }
+        }
+    }
+    // Without a service the default log takes what the sources had to say.
+    otelcol.run.replay_plainly(r.notes)
+    fail Failed { msg: failed ?? "" }
+}
+
+const COLLECTOR_GO: str = "otelcol@v0.167.0/collector.go"
+
+/// Runs until a signal says to stop. SIGHUP reads the configuration again and restarts the service.
+fn run_service(o: otelcol.cli.Options, s: otelcol.conf.Schema) needs { otelcol.conf.Sources, otelcol.run.Sys, std.sys.Signals } fails { Failed } {
+    let uris = sources_of(o)?
+    let service = set_up(uris, s)?
+    let watch = try { std.sys.Signals.open([.Int, .Term, .Hup])? } catch {
+        std.sys.IoError { kind, .. } => {
+            let _ = otelcol.run.Service.stop(move service)
+            fail Failed { msg: "cannot watch for signals: ${errno_text(kind)}" }
+        }
+    }
+    loop {
+        if service.fault() is .Some(why) {
+            service.say(otelcol.run.ERROR, "$COLLECTOR_GO:487", "Asynchronous error received, terminating process", service.field("error", why))
+            break
+        }
+        let got: Option<std.sys.Signal> = try { std.sys.Signals.wait(watch, .None)? } catch { std.sys.IoError { .. } => .None }
+        let .Some(signal) = got else { continue }
+        let name = match signal { .Int => "interrupt", .Hup => "hangup", _ => "terminated" }
+        service.say(otelcol.run.INFO, "$COLLECTOR_GO:490", "Received signal from OS", service.field("signal", name))
+        if signal != .Hup { break }
+        service.say(otelcol.run.WARN, "$COLLECTOR_GO:310", "Config updated, restart service", "")
+        let problems = otelcol.run.Service.stop(move service)
+        if problems != "" {
+            let _ = try std.sys.Signals.close(move watch)
+            fail Failed { msg: "failed to shutdown the retiring config: $problems" }
+        }
+        match try set_up(uris, s) {
+            .Ok(next) => { service = move next },
+            .Err(e) => {
+                let _ = try std.sys.Signals.close(move watch)
+                fail Failed { msg: "failed to setup configuration components: ${e.msg}" }
+            },
+        }
+    }
+    let _ = try std.sys.Signals.close(move watch)
+    let problems = otelcol.run.Service.stop(move service)
+    if problems != "" { fail Failed { msg: "failed to shutdown service after error: $problems" } }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Threads, std.sys.Signals, std.os.Libc } {
+    let args = std.os.args()
+    provide { otelcol.conf.Sources.Live, wire.Native, otelcol.run.Host } {
+        try {
+            execute(move args)?
+            0
+        } catch {
+            Failed { msg } => {
+                std.sys.Stdio.eprintln("Error: $msg")
+                1
+            }
+            otelcol.cli.Usage { msg } => {
+                std.sys.Stdio.eprintln("Error: $msg")
+                if msg.starts_with("unknown command") && !msg.contains("completion") {
+                    std.sys.Stdio.eprintln("Run 'otelcorecol --help' for usage.")
+                }
+                1
+            }
+        }
+    }
+}

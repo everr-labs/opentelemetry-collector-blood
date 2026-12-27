@@ -1,0 +1,21 @@
+/// Loading: bytes to a [[yamlv4.Value]], as `yaml.Unmarshal(src, &v)` with `var v any`.
+namespace yamlv4
+
+/// Why a document did not load.
+pub struct LoadError {
+    /// Exactly what Go's `err.Error()` returns.
+    pub msg: str
+}
+
+/// Decodes the first document of `src`. A stream without documents is `.Null`.
+pub fn load(src: [u8]) -> Value fails { LoadError } {
+    try {
+        let .Some(doc) = compose(src)? else { return .Null }
+        build(move doc)?
+    } catch {
+        Fault { line, msg } => {
+            fail LoadError { msg: if line == 0 { "yaml: $msg" } else { "yaml: line $line: $msg" } }
+        }
+        _ => ?
+    }
+}

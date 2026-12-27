@@ -1,0 +1,537 @@
+/// The collector's traces of its own work, as the OpenTelemetry Go SDK and the instrumentation
+/// libraries the collector uses record them.
+namespace otelcol.run
+
+/// Where a span is in a trace. Without a trace there is no span.
+pub struct Place {
+    pub hi: u64 = 0
+    pub lo: u64 = 0
+    pub span: u64 = 0
+    pub flags: u64 = 0
+    /// Whether it came in with a request.
+    pub remote: bool = false
+    pub state: str = ""
+    /// What a B3 header said besides: 1 to debug, 2 that nobody decided about sampling.
+    pub mark: u64 = 0
+}
+
+pub fn Place.is_set(p: Place) -> bool { (p.hi != 0 || p.lo != 0) && p.span != 0 }
+
+fn Place.sampled(p: Place) -> bool { p.flags & 1 != 0 }
+
+fn Place.trace_hex(p: Place) -> str {
+    let out = ""
+    out.push_hex_u64(p.hi, 16)
+    out.push_hex_u64(p.lo, 16)
+    out
+}
+
+fn hex_of(n: u64, width: u64) -> str {
+    let out = ""
+    out.push_hex_u64(n, width)
+    out
+}
+
+/// Something that happened during a span. Values of attributes are JSON.
+priv struct Moment { at: i64, name: str, attrs: Vec<(str, str)> }
+
+/// The library a span is from; `own` has the fields of its component.
+pub struct Origin { pub name: str, pub version: str = "", pub own: str = "" }
+
+pub struct Span {
+    priv at: Place
+    priv parent: Place
+    priv name: str
+    /// The name it gets at its end, when that is another one.
+    priv later: str
+    /// OTLP's number: 1 internal, 2 server, 3 client.
+    priv kind: u64
+    priv begin: i64
+    priv end: i64
+    priv attrs: Vec<(str, str)>
+    priv moments: Vec<Moment>
+    priv links: Vec<Place>
+    priv error: Option<str>
+    priv children: u64
+    priv origin: Origin
+    /// Moments and links left out for the limit.
+    priv lost: (u64, u64)
+}
+
+/// The most moments and links a span keeps. The newest stay.
+const MOST: u64 = 128
+
+/// How a trace is chosen. Rules refer to each other by position.
+@derive(Copy, Eq)
+pub enum Rule {
+    On,
+    Off,
+    /// Sampled when the trace id is below this.
+    Below(u64),
+    Parent { root: u64, remote_on: u64, remote_off: u64, local_on: u64, local_off: u64 },
+}
+
+pub struct Tracing {
+    pub rules: Vec<Rule>
+    pub first: u64
+    pub w3c: bool
+    pub b3: bool
+    /// Spans that have not ended, by id.
+    pub live: std.sync.Mutex<Map<u64, Span>>
+    /// One lane for every processor.
+    pub taps: Vec<std.sync.Channel<Span>>
+    pub dice: std.sync.Atomic<u64>
+    /// What the zPages show, once there are any: spans that ended, by name.
+    pub watched: std.sync.Atomic<bool>
+    pub board: std.sync.Mutex<Map<str, Samples>>
+}
+
+pub fn Tracing.close(move t: Tracing) {
+    let Tracing { live, taps, board, .. } = move t
+    let _ = std.sync.Mutex.into_inner(move live)
+    let _ = std.sync.Mutex.into_inner(move board)
+    Vec.drain_with(move taps) { move x => std.sync.Channel.release(move x) }
+}
+
+/// Tells the span processors that nothing more comes.
+fn World.close_spans(w: World) {
+    if !w.traced() { return }
+    let t: view Tracing = w.tracing[0]
+    for i in 0..t.taps.len() { std.sync.Channel.close(t.taps[i]) }
+}
+
+/// Keeps samples of spans for the zPages from now on.
+fn World.watch_spans(w: World) { w.tracing[0].watch() }
+
+fn Tracing.watch(t: Tracing) { t.watched.store(true, .Relaxed) }
+
+fn Tracing.is_watched(t: Tracing) -> bool { t.watched.load(.Relaxed) }
+
+/// Whether spans are recorded at all.
+pub fn World.traced(w: World) -> bool { w.tracing.len() > 0 }
+
+/// The next of a sequence that starts at a random number.
+fn Tracing.roll(t: Tracing) -> u64 {
+    let z = t.dice.fetch_add(0x9E37_79B9_7F4A_7C15, .Relaxed)
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB)
+    let n = z ^ (z >> 31)
+    if n == 0 { 1 } else { n }
+}
+
+fn Tracing.samples(t: Tracing, rule: u64, lo: u64, parent: Place) -> bool {
+    match t.rules[rule] {
+        .On => true,
+        .Off => false,
+        .Below(bound) => lo >> 1 < bound,
+        .Parent { root, remote_on, remote_off, local_on, local_off } => {
+            let next = if !parent.is_set() { root } else if parent.remote {
+                if parent.sampled() { remote_on } else { remote_off }
+            } else if parent.sampled() { local_on } else { local_off }
+            t.samples(next, lo, parent)
+        },
+    }
+}
+
+/// Starts a span under `parent` and gives back its place, which is empty when nothing is traced.
+fn World.span(w: World, parent: Place, name: str, kind: u64, move origin: Origin, move attrs: Vec<(str, str)>, move links: Vec<Place>) -> Place needs { Host } {
+    if !w.traced() { return Place {} }
+    let t: view Tracing = w.tracing[0]
+    let at = Place { hi: parent.hi, lo: parent.lo, span: t.roll(), state: parent.state.clone(), mark: parent.mark }
+    if !parent.is_set() {
+        at.hi = t.roll()
+        at.lo = t.roll()
+    }
+    if !t.samples(t.first, at.lo, parent) {
+        at.flags = parent.flags & 2
+        return at
+    }
+    at.flags = parent.flags & 2 | 1
+    let s = Span {
+        at: at.clone(), parent: parent.clone(), name: name.clone(), later: "", kind, begin: wall_ns(), end: 0, attrs, moments: [], links: [],
+        error: .None, children: 0, origin, lost: (0, 0),
+    }
+    if links.len() > MOST { s.lost.1 = links.len() - MOST }
+    for i in s.lost.1..links.len() { s.links.push(links[i].clone()) }
+    t.live.with { mut all =>
+        if !parent.remote { let _ = all.modify(parent.span) { mut p => p.children += 1 } }
+        all.insert(at.span, move s)
+    }
+    at
+}
+
+fn put_pair(mut list: Vec<(str, str)>, name: str, move json: str) {
+    let at = list.find_index({ x => x.0 == name })
+    if at is .Some(i) { list[i].1 = move json } else { list.push((name.clone(), move json)) }
+}
+
+fn World.tag(w: World, at: Place, name: str, move json: str) {
+    if !w.traced() || !at.sampled() { return }
+    w.tracing[0].live.with { mut all => let _ = all.modify(at.span) { mut s => put_pair(mut s.attrs, name, json.clone()) } }
+}
+
+/// Gives a span another name, which it takes when it ends.
+fn World.rename_span(w: World, at: Place, name: str) {
+    if !w.traced() || !at.sampled() { return }
+    w.tracing[0].live.with { mut all => let _ = all.modify(at.span) { mut s => s.later = name.clone() } }
+}
+
+/// Notes that a processor began or ended its work.
+fn World.mark(w: World, at: Place, name: str, processor: str) needs { Host } {
+    if at.is_set() { w.note(at, name, [("processor", quoted_json(processor))]) }
+}
+
+fn World.mark_bare(w: World, at: Place, name: str) needs { Host } { w.note(at, name, []) }
+
+/// Notes something that happened while the span at `at` was open.
+fn World.note(w: World, at: Place, name: str, move attrs: Vec<(str, str)>) needs { Host } {
+    if !w.traced() || !at.sampled() { return }
+    let now = wall_ns()
+    w.tracing[0].live.with { mut all =>
+        let _ = all.modify(at.span) { mut s =>
+            if s.moments.len() == MOST {
+                let _ = try s.moments.remove(0)
+                s.lost.0 += 1
+            }
+            s.moments.push(Moment { at: now, name: name.clone(), attrs: attrs.clone() })
+        }
+    }
+}
+
+/// Ends a span and hands it to the processors. `error` is what went wrong, if anything did.
+fn World.end_span(w: World, at: Place, move error: Option<str>) needs { Host } {
+    if !w.traced() || !at.sampled() { return }
+    let t: view Tracing = w.tracing[0]
+    let done = t.live.with { mut all => all.remove(at.span) }
+    let .Some(s) = move done else { return }
+    s.end = wall_ns()
+    s.error = move error
+    if s.later != "" { s.name = s.later.clone() }
+    if t.is_watched() { t.keep_sample(s) }
+    for i in 0..t.taps.len() {
+        let one = s.clone()
+        if w.span_pushes[i].simple { let _ = t.taps[i].send(move one) } else { let _ = t.taps[i].try_send(move one) }
+    }
+}
+
+/// Forgets a span that was started for nothing.
+fn World.drop_span(w: World, at: Place) {
+    if !w.traced() || !at.sampled() { return }
+    w.tracing[0].live.with { mut all => let _ = all.remove(at.span) }
+}
+
+// ---- Propagation ----
+
+/// Reads `width` hex digits of `s` from `at`; upper case is not allowed.
+fn hex_at(s: str, at: u64, width: u64) -> Option<u64> {
+    if at + width > s.len() { return .None }
+    let n: u64 = 0
+    for i in at..at + width {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'F' { return .None }
+        n = n << 4 | (hex_digit(c)?).to_u64()
+    }
+    .Some(n)
+}
+
+/// The place a `traceparent` header names.
+fn read_traceparent(h: str) -> Option<Place> {
+    let parts: Vec<str> = [p.clone() for p in std.text.split(h, "-")]
+    if parts.len() < 4 || parts[0].len() != 2 || parts[1].len() != 32 || parts[2].len() != 16 || parts[3].len() != 2 { return .None }
+    let version = hex_at(parts[0], 0, 2)?
+    let flags = hex_at(parts[3], 0, 2)?
+    if version > 254 || version == 0 && (h.len() > 55 && !(parts.len() == 5 && parts[4] == "") || flags > 3) { return .None }
+    let at = Place { hi: hex_at(parts[1], 0, 16)?, lo: hex_at(parts[1], 16, 16)?, span: hex_at(parts[2], 0, 16)?, flags: flags & 3, remote: true }
+    if at.is_set() { .Some(at) } else { .None }
+}
+
+/// The place that B3's trace and span ids name; a short trace id is one with leading zeros.
+fn b3_place(trace: str, span: str, flags: u64, mark: u64) -> Option<Place> {
+    let id = if trace.len() == 16 { "0000000000000000$trace" } else { trace.clone() }
+    if id.len() != 32 || span.len() != 16 { return .None }
+    let at = Place { hi: hex_at(id, 0, 16)?, lo: hex_at(id, 16, 16)?, span: hex_at(span, 0, 16)?, flags, remote: true, mark }
+    if at.is_set() { .Some(at) } else { .None }
+}
+
+/// Reads the `b3` header: trace, span, and then maybe a decision and a parent.
+fn read_b3(h: str) -> Option<Place> {
+    let parts: Vec<str> = [p.clone() for p in std.text.split(h, "-")]
+    if parts.len() < 2 || parts.len() > 4 { return .None }
+    if parts.len() == 4 {
+        let _ = b3_place("00000000000000000000000000000001", parts[3], 0, 0)?
+    }
+    match if parts.len() == 2 { "none" } else { parts[2].clone() } {
+        "none" => b3_place(parts[0], parts[1], 0, 2),
+        "d" => b3_place(parts[0], parts[1], 1, 1),
+        "1" => b3_place(parts[0], parts[1], 1, 0),
+        "0" => b3_place(parts[0], parts[1], 0, 0),
+        _ => .None,
+    }
+}
+
+/// Reads the `X-B3-*` headers.
+fn read_b3_list(trace: str, span: str, parent: str, sampled: str, debug: bool) -> Option<Place> {
+    let (flags, mark) = match std.text.lower(sampled) { "1" | "true" => (1u64, 0u64), "0" | "false" => (0u64, 0u64), "" => (0u64, 2u64), _ => return .None }
+    if parent != "" {
+        let _ = b3_place("00000000000000000000000000000001", parent, 0, 0)?
+    }
+    if debug { b3_place(trace, span, 1, 1) } else { b3_place(trace, span, flags, mark) }
+}
+
+/// Where the sender of a request says it is.
+fn World.origin_of(w: World, req: wire.Request) -> Place {
+    if !w.traced() { return Place {} }
+    let t: view Tracing = w.tracing[0]
+    let out = Place {}
+    if t.w3c {
+        if read_traceparent((req.header("traceparent") ?? "").to_owned()) is .Some(p) {
+            out = p.clone()
+            out.state = (req.header("tracestate") ?? "").to_owned()
+        }
+    }
+    if t.b3 {
+        let one = (req.header("b3") ?? "").to_owned()
+        let debug = (req.header("x-b3-flags") ?? "") == "1"
+        let found = read_b3(one)
+        if found is .None {
+            found = read_b3_list(
+                (req.header("x-b3-traceid") ?? "").to_owned(), (req.header("x-b3-spanid") ?? "").to_owned(), (req.header("x-b3-parentspanid") ?? "").to_owned(),
+                (req.header("x-b3-sampled") ?? "").to_owned(), debug,
+            )
+        }
+        if found is .Some(p) { out = p.clone() } else if debug || one == "d" { out.mark = 1 }
+    }
+    out
+}
+
+/// The headers that tell a receiver where a request comes from.
+fn World.passports(w: World, at: Place) -> Vec<wire.Header> {
+    let out: Vec<wire.Header> = []
+    if !w.traced() || !at.is_set() { return out }
+    let t: view Tracing = w.tracing[0]
+    if t.w3c {
+        if at.state != "" { out.push(wire.Header { name: "tracestate", value: at.state.clone() }) }
+        out.push(wire.Header { name: "traceparent", value: "00-${at.trace_hex()}-${hex_of(at.span, 16)}-${hex_of(at.flags, 2)}" })
+    }
+    if t.b3 {
+        let said = match at.mark { 1 => "-d", 2 => "", _ => "-${at.flags & 1}" }
+        out.push(wire.Header { name: "b3", value: "${at.trace_hex()}-${hex_of(at.span, 16)}$said" })
+    }
+    out
+}
+
+// ---- Out ----
+
+fn put_place(mut out: Vec<u8>, p: Place) {
+    let trace: Vec<u8> = []
+    for n in [p.hi, p.lo] { for i in 0..8 { trace.push((n >> (56 - 8 * i) & 255).to_u8()) } }
+    put_part(mut out, 1, trace)
+    put_part(mut out, 2, span_id(p.span))
+    if p.state != "" { put_part(mut out, 3, p.state) }
+}
+
+fn span_id(n: u64) -> Vec<u8> { [(n >> (56 - 8 * i) & 255).to_u8() for i in 0..8] }
+
+fn put_fixed32(mut out: Vec<u8>, field: u64, v: u64) {
+    put_varint(mut out, field << 3 | 5)
+    for i in 0..4 { out.push((v >> (8 * i) & 255).to_u8()) }
+}
+
+/// Trace flags with OTLP's bits for a parent that is known to be remote or not.
+fn link_flags(own: Place, about: Place) -> u64 { own.flags | 256 | (if about.remote { 512 } else { 0 }) }
+
+fn span_bytes(s: Span) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_place(mut out, s.at)
+    if s.parent.span != 0 { put_part(mut out, 4, span_id(s.parent.span)) }
+    put_part(mut out, 5, s.name)
+    put_number(mut out, 6, s.kind)
+    put_fixed(mut out, 7, s.begin.to_u64())
+    put_fixed(mut out, 8, s.end.to_u64())
+    for a in s.attrs { put_attribute_to(mut out, 9, a.0, any_value(a.1)) }
+    for m in s.moments {
+        let one: Vec<u8> = []
+        put_fixed(mut one, 1, m.at.to_u64())
+        put_part(mut one, 2, m.name)
+        for a in m.attrs { put_attribute_to(mut one, 3, a.0, any_value(a.1)) }
+        put_part(mut out, 11, one)
+    }
+    if s.lost.0 > 0 { put_number(mut out, 12, s.lost.0) }
+    for l in s.links {
+        let one: Vec<u8> = []
+        put_place(mut one, l)
+        put_fixed32(mut one, 6, link_flags(l, l))
+        put_part(mut out, 13, one)
+    }
+    if s.lost.1 > 0 { put_number(mut out, 14, s.lost.1) }
+    let status: Vec<u8> = []
+    if s.error is .Some(text) {
+        if text != "" { put_part(mut status, 2, text) }
+        put_number(mut status, 3, 2)
+    }
+    put_part(mut out, 15, status)
+    put_fixed32(mut out, 16, link_flags(s.at, s.parent))
+    out
+}
+
+fn Origin.same(a: Origin, b: Origin) -> bool { a.name == b.name && a.own == b.own }
+
+fn World.trace_request(w: World, spans: [Span]) -> Vec<u8> {
+    let group: Vec<u8> = []
+    put_part(mut group, 1, resource_bytes(w.facts))
+    for i in 0..spans.len() {
+        let o: view Origin = spans[i].origin
+        let seen = false
+        for k in 0..i { if spans[k].origin.same(o) { seen = true } }
+        if seen { continue }
+        let part: Vec<u8> = []
+        let head: Vec<u8> = []
+        put_part(mut head, 1, o.name)
+        if o.version != "" { put_part(mut head, 2, o.version) }
+        for m in members(o.own) { put_attribute_to(mut head, 3, m.0, any_value(m.1)) }
+        put_part(mut part, 1, head)
+        for s in spans { if s.origin.same(o) { put_part(mut part, 2, span_bytes(s)) } }
+        put_part(mut group, 2, part)
+    }
+    if w.schema_url != "" { put_part(mut group, 3, w.schema_url) }
+    let out: Vec<u8> = []
+    put_part(mut out, 1, group)
+    out
+}
+
+fn pairs_json(list: [(str, str)]) -> str {
+    if list.len() == 0 { "null" } else { "[${std.text.join([("{${quoted_json(a.0)}:${a.1}}") for a in list], ",")}]" }
+}
+
+fn place_json(p: Place) -> str {
+    "{\"TraceID\":\"${p.trace_hex()}\",\"SpanID\":\"${hex_of(p.span, 16)}\",\"TraceFlags\":\"${hex_of(p.flags, 2)}\",\"TraceState\":${quoted_json(p.state)},\"Remote\":${p.remote}}"
+}
+
+/// One span as `stdouttrace` prints it.
+fn World.span_json(w: World, s: Span) -> str needs { Host } {
+    let moments: Vec<str> = []
+    for m in s.moments { moments.push("{\"Name\":${quoted_json(m.name)},\"DroppedAttributeCount\":0,\"Time\":\"${go_time(m.at)}\",\"Attributes\":${pairs_json(m.attrs)}}") }
+    let links: Vec<str> = [("{\"SpanContext\":${place_json(l)},\"DroppedAttributeCount\":0,\"Attributes\":null}") for l in s.links]
+    let (code, about) = match s.error { .Some(text) => ("Error", text.clone()), .None => ("Unset", "") }
+    let scope = "{\"Name\":${quoted_json(s.origin.name)},\"Version\":${quoted_json(s.origin.version)},\"SchemaURL\":\"\",\"Attributes\":{${s.origin.own}}}"
+    let resource = std.text.join([("${quoted_json(a.0)}:${round_json(a.1)}") for a in w.facts], ",")
+    let head = "{\"Name\":${quoted_json(s.name)},\"SpanContext\":${place_json(s.at)},\"Parent\":${place_json(s.parent)},\"SpanKind\":${s.kind},\"StartTime\":\"${go_time(s.begin)}\",\"EndTime\":\"${go_time(s.end)}\""
+    let status = "\"Status\":{\"Code\":\"$code\",\"Description\":${quoted_json(about)}},\"DroppedAttributes\":0,\"DroppedEvents\":${s.lost.0},\"DroppedLinks\":${s.lost.1},\"ChildSpanCount\":${s.children}"
+    let body = "\"Attributes\":${pairs_json(s.attrs)},\"Events\":${list_json(moments)},\"Links\":${list_json(links)}"
+    "$head,$status,$body,\"Resource\":{$resource},\"InstrumentationScope\":$scope,\"InstrumentationLibrary\":$scope}"
+}
+
+fn list_json(items: [str]) -> str { if items.len() == 0 { "null" } else { "[${std.text.join([x.clone() for x in items], ",")}]" } }
+
+fn World.push_spans(w: World, p: LogPush, spans: [Span]) needs { Sys } {
+    if spans.len() == 0 { return }
+    if p.outlet == .Console {
+        for s in spans { write_fd(1, indent_json(w.span_json(s), "\t")) }
+        return
+    }
+    let error = w.ship(p.outlet, .Traces, w.trace_request(spans), p.timeout, std.sync.WaitFlag.new())
+    w.report(if error is .Some(text) { .Some("traces export: $text") } else { .None }, false, "tracer provider")
+}
+
+/// The thread of a span processor. It ends when its lane closes, after a last push.
+pub fn World.span_push_loop(w: World, i: u64) needs { Sys } {
+    let p: view LogPush = w.span_pushes[i]
+    let held: Vec<Span> = []
+    let due = std.perf.now_ns() + p.every.to_u64()
+    let open = true
+    while open {
+        let now = std.perf.now_ns()
+        let got = w.tracing[0].taps[i].recv_timeout(if p.simple { 3_600_000_000_000 } else if due > now { due - now } else { 1 })
+        if got is .Err(.Closed) { open = false }
+        let next: Option<Span> = got.ok()
+        if move next is .Some(s) {
+            held.push(move s)
+            if !p.simple && held.len() < p.size { continue }
+        }
+        w.push_spans(p, held)
+        held = []
+        due = std.perf.now_ns() + p.every.to_u64()
+    }
+}
+
+// ---- Settings ----
+
+/// Adds the rule of a sampler setting and gives back its position.
+fn rule_of(s: otelcol.conf.Schema, c: otelcol.conf.Cfg, mut rules: Vec<Rule>, mut bad: Vec<str>) -> u64 {
+    let rule: Rule = .On
+    if s.has(c, "ParentBased") {
+        let p = s.at(c, "ParentBased")
+        let at: Vec<u64> = []
+        for x in [("Root", true), ("RemoteParentSampled", true), ("RemoteParentNotSampled", false), ("LocalParentSampled", true), ("LocalParentNotSampled", false)] {
+            if s.has(p, x.0) { at.push(rule_of(s, s.at(p, x.0), mut rules, mut bad)) } else {
+                rules.push(if x.1 { .On } else { .Off })
+                at.push(rules.len() - 1)
+            }
+        }
+        rule = .Parent { root: at[0], remote_on: at[1], remote_off: at[2], local_on: at[3], local_off: at[4] }
+    } else if s.has(c, "AlwaysOff") {
+        rule = .Off
+    } else if s.has(c, "AlwaysOn") {
+        rule = .On
+    } else if s.has(c, "TraceIDRatioBased") {
+        let part = if s.has(c, "TraceIDRatioBased.Ratio") {
+            let v = s.leaf(c, "TraceIDRatioBased.Ratio")
+            v.float
+        } else { 1.0 }
+        if part < 1.0 { rule = .Below(if part <= 0.0 { 0 } else { (part * 9_223_372_036_854_775_808.0).to_u64() }) }
+    } else {
+        bad.push("invalid sampler configuration")
+    }
+    rules.push(rule)
+    rules.len() - 1
+}
+
+/// Opens what `service::telemetry::traces` asks for.
+fn World.open_tracing(mut w: World, s: otelcol.conf.Schema, t: otelcol.conf.Cfg) needs { Sys } fails { Failure } {
+    let c = s.at(t, "Traces")
+    let list = s.at(c, "TracerProvider.Processors").kids
+    if s.int(c, "Level") < 0 || list.len() == 0 { return }
+    let x = Tracing { rules: [], first: 0, w3c: false, b3: false, live: std.sync.Mutex.new(Map.new()), taps: Vec.new_linear(), dice: std.sync.Atomic.new(random64()), watched: std.sync.Atomic.new(false), board: std.sync.Mutex.new(Map.new()) }
+    let odd = false
+    for p in s.at(c, "Propagators").kids { match p.text { "tracecontext" => x.w3c = true, "b3" => x.b3 = true, _ => odd = true } }
+    let bad: Vec<str> = []
+    if !odd {
+        for p in list {
+            try {
+                let push = w.open_push(s, p, "traces")?
+                x.taps.push(std.sync.Channel.new(if push.simple { 1 } else { std.num.max(push.room, 1) }))
+                w.span_pushes.push(move push)
+            } catch { Failure { text } => bad.push(text) }
+        }
+        if s.has(c, "TracerProvider.Sampler") { x.first = rule_of(s, s.at(c, "TracerProvider.Sampler"), mut x.rules, mut bad) } else {
+            x.rules = [.On, .Off, .Parent { root: 0, remote_on: 0, remote_off: 1, local_on: 0, local_off: 1 }]
+            x.first = 2
+        }
+    }
+    w.tracing.push(move x)
+    if odd { fail Failure { text: "failed to create tracer provider: error creating propagator: unsupported trace propagator" } }
+    if bad.len() > 0 { fail Failure { text: "failed to create tracer provider: ${std.text.join(bad, "\n")}" } }
+}
+
+fn random64() -> u64 needs { Host } {
+    let b: Vec<u8> = Vec.filled(8, 0u8)
+    let _ = Host.getentropy(mut b)
+    let n: u64 = 0
+    for x in b { n = n << 8 | x.to_u64() }
+    n
+}
+
+test "trace context is read as Go reads it" {
+    let p = read_traceparent("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01") ?? Place {}
+    assert p.trace_hex() == "0af7651916cd43dd8448eb211c80319c" && hex_of(p.span, 16) == "b7ad6b7169203331" && p.sampled() && p.remote
+    for bad in [
+        "", "00", "00-0AF7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01", "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-04",
+        "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-x", "ff-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+        "00-00000000000000000000000000000000-b7ad6b7169203331-01",
+    ] { assert read_traceparent(bad) is .None }
+    assert read_traceparent("01-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-09-x") is .Some(_)
+    assert (read_b3("a3ce929d0e0e4736-00f067aa0ba902b7") ?? Place {}).mark == 2
+    assert (read_b3("a3ce929d0e0e4736-00f067aa0ba902b7-d-00f067aa0ba902b7") ?? Place {}).mark == 1
+    for bad in ["d", "a3ce929d0e0e4736-00f067aa0ba902b7-", "a3ce929d0e0e4736-00f067aa0ba902b7-x", "a3ce929d0e0e4736-00f067aa0ba902b7-1-0"] { assert read_b3(bad) is .None }
+    assert read_b3_list("a3ce929d0e0e4736", "00f067aa0ba902b7", "", "x", false) is .None
+}

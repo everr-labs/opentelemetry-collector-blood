@@ -1,0 +1,186 @@
+/// The config types that read themselves from a whole section.
+namespace otelcol.conf
+
+/// The value at a dotted path of Go names, writable in place; empty when a nil pointer or an unset
+/// optional is in the way.
+pub fn Schema.at_mut(s: Schema, mut c: Cfg, path: str) -> [Cfg] from { c } {
+    match s.types[c.ty].kind {
+        .Ptr | .Iface | .Optional => {
+            let n: u64 = if c.kids.len() > 0 && !c.nil { 1 } else { 0 }
+            let one = c.kids.slice_mut(0, n)
+            if n == 0 || path == "" { return one }
+            return s.at_mut(mut one[0], path)
+        },
+        _ => (),
+    }
+    let dot = path.find(".") ?? path.len()
+    let i = s.field_index(c.ty, cut(path, 0, dot))
+    let one = c.kids.slice_mut(i, i + 1)
+    if dot == path.len() { one } else { s.at_mut(mut one[0], cut(path, dot + 1, path.len())) }
+}
+
+fn unmarshal_custom(s: Schema, conf: Conf, ty: u64, mut out: Cfg) fails { ConfErr } {
+    match s.types[ty].name {
+        "configopaque.MapList" => unmarshal_headers(s, conf, ty, mut out)?,
+        "queuebatch.Config" => unmarshal_queue(s, conf, ty, mut out)?,
+        "migration.TracesConfigV030" => unmarshal_telemetry(s, conf, ty, "telemetry/traces_v02", mut out)?,
+        "migration.MetricsConfigV030" => unmarshal_telemetry(s, conf, ty, "telemetry/metrics_v02", mut out)?,
+        "migration.LogsConfigV030" => unmarshal_telemetry(s, conf, ty, "telemetry/logs_v02", mut out)?,
+        name => fail bad("no custom form for $name"),
+    }
+}
+
+/// A `name: value` map read as the list form, sorted by name.
+fn unmarshal_headers(s: Schema, conf: Conf, ty: u64, mut out: Cfg) fails { ConfErr } {
+    let .Some(pairs) = s.default_at("opaque_map") else { return }
+    s.decode(conf.to_any(), pairs.ty, mut pairs, true)?
+    let pair = s.types[ty].elem
+    out.nil = false
+    out.kids = []
+    for i in 0..pairs.keys.len() {
+        let p = s.zero(pair)
+        p.kids[0].text = pairs.keys[i].clone()
+        p.kids[1].text = pairs.kids[i].text.clone()
+        out.kids.push(move p)
+    }
+}
+
+/// The queue's sizer also applies to its batch, unless the batch names its own.
+fn unmarshal_queue(s: Schema, conf: Conf, ty: u64, mut out: Cfg) fails { ConfErr } {
+    s.decode(conf.to_any(), ty, mut out, true)?
+    if !conf.is_set("sizer") || conf.is_set("batch::sizer") || !conf.is_set("batch") { return }
+    let batch = match conf.get("batch") {
+        .Some(v) => sanitize(v),
+        .None => Any.Nil,
+    }
+    if batch is .Nil || !s.has(out, "Batch") { return }
+    let sizer = s.text(out, "Sizer").to_owned()
+    let place = s.at_mut(mut out, "Batch.Sizer")
+    place[0].text = move sizer
+}
+
+/// Where the Go decoder panics; nothing is retried after it.
+const PANIC_TEXT: str = "reflect: Key of non-map type interface {}"
+
+fn unmarshal_telemetry(s: Schema, conf: Conf, ty: u64, old_layout: str, mut out: Cfg) fails { ConfErr } {
+    let before_ = out.clone()
+    match (try s.decode(conf.to_any(), ty, mut out, true)) {
+        .Ok(_) => fill_telemetry(s, mut out)?,
+        .Err(e) => {
+            if e.msg.contains(PANIC_TEXT) { fail ConfErr { ..e } }
+            // The section may still be written in the layout of the previous telemetry schema.
+            let .Some(old) = s.default_at(old_layout) else { return }
+            for i in 0..s.types[old.ty].fields.len() {
+                let f: view Field = s.types[old.ty].fields[i]
+                let known = s.types[ty].fields.find_index({ g => g.name == f.name })
+                if known is .Some(k) && f.name != "Processors" { old.kids[i] = before_.kids[k].clone() }
+            }
+            let held = old.ty
+            if (try s.decode(conf.to_any(), held, mut old, true)).is_err() { fail ConfErr { ..e } }
+            upgrade(s, old, mut out)
+            let migrated = s.at_mut(mut out, "MigratedFromV02")
+            migrated[0].num = 1
+        },
+    }
+}
+
+/// Copies every field `from` shares with `to`, by Go name, looking into squashed structs.
+fn upgrade(s: Schema, from: Cfg, mut to: Cfg) {
+    let holder: view Type = s.types[to.ty]
+    for i in 0..holder.fields.len() {
+        let f: view Field = holder.fields[i]
+        if f.squash {
+            upgrade(s, from, mut to.kids[i])
+            continue
+        }
+        // The previous layout's temporality choice is not carried over.
+        if f.name == "TemporalityPreference" { continue }
+        let at = s.types[from.ty].fields.find_index({ g => g.name == f.name })
+        if at is .Some(k) { to.kids[i] = upgraded(s, from.kids[k], f.ty) }
+    }
+    if holder.name == "otelconf.OTLP" || holder.name == "otelconf.OTLPMetric" { normalize_endpoint(s, mut to) }
+}
+
+fn upgraded(s: Schema, from: Cfg, ty: u64) -> Cfg {
+    if from.ty == ty { return from.clone() }
+    let to = s.zero(ty)
+    let source = s.types[from.ty].kind
+    match s.types[ty].kind {
+        .Struct => upgrade(s, from, mut to),
+        .Ptr => {
+            if source is .Ptr && from.nil { return to }
+            let held: view Cfg = if source is .Ptr { from.kids[0] } else { from }
+            to.nil = false
+            to.kids = [upgraded(s, held, s.types[ty].elem)]
+        },
+        .Slice => {
+            to.nil = false
+            let elem = s.types[ty].elem
+            if source is .Map {
+                for i in 0..from.keys.len() {
+                    let pair = s.zero(elem)
+                    pair.kids[0].text = from.keys[i].clone()
+                    pair.kids[1].nil = false
+                    pair.kids[1].kids = [from.kids[i].clone()]
+                    to.kids.push(move pair)
+                }
+            } else {
+                for v in from.kids { to.kids.push(upgraded(s, v, elem)) }
+            }
+        },
+        // The previous layout's histogram choice is not carried over.
+        .Text => (),
+        _ => {
+            to = from.clone()
+            to.ty = ty
+        },
+    }
+    to
+}
+
+/// Gives an OTLP endpoint a scheme when it has none.
+fn normalize_endpoint(s: Schema, mut otlp: Cfg) {
+    let insecure = s.has(otlp, "Insecure") && s.flag(otlp, "Insecure")
+    let place = s.at_mut(mut otlp, "Endpoint")
+    if place[0].nil { return }
+    let url: view str = place[0].kids[0].text
+    if url.starts_with("https://") || url.starts_with("http://") { return }
+    let full = if insecure { "http://$url" } else { "https://$url" }
+    place[0].kids[0].text = move full
+}
+
+fn normalize_exporter(s: Schema, mut processor: Cfg, path: str, required: bool) fails { ConfErr } {
+    let otlp = s.at_mut(mut processor, path)
+    if otlp.len() == 0 || otlp[0].nil { return }
+    let target = s.at_mut(mut otlp[0], "")
+    if required && s.at(target[0], "Endpoint").nil {
+        fail bad("runtime error: invalid memory address or nil pointer dereference")
+    }
+    normalize_endpoint(s, mut target[0])
+}
+
+/// What the current layout fills in after decoding: endpoint schemes and Prometheus switches.
+fn fill_telemetry(s: Schema, mut out: Cfg) fails { ConfErr } {
+    let metrics = s.types[out.ty].name == "migration.MetricsConfigV030"
+    let list = s.at_mut(mut out, match s.types[out.ty].name {
+        "migration.TracesConfigV030" => "TracerProvider.Processors",
+        "migration.MetricsConfigV030" => "MeterProvider.Readers",
+        _ => "Processors",
+    })
+    for i in 0..list[0].kids.len() {
+        if !metrics {
+            normalize_exporter(s, mut list[0].kids[i], "Batch.Exporter.OTLP", true)?
+            normalize_exporter(s, mut list[0].kids[i], "Simple.Exporter.OTLP", false)?
+            continue
+        }
+        normalize_exporter(s, mut list[0].kids[i], "Periodic.Exporter.OTLP", false)?
+        for field in ["WithoutScopeInfo", "WithoutUnits", "WithoutTypeSuffix"] {
+            let place = s.at_mut(mut list[0].kids[i], "Pull.Exporter.Prometheus.$field")
+            if place.len() == 1 && place[0].nil {
+                let truth = s.types[place[0].ty].elem
+                place[0].nil = false
+                place[0].kids = [Cfg { ty: truth, num: 1 }]
+            }
+        }
+    }
+}

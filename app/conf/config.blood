@@ -1,0 +1,145 @@
+/// The whole collector configuration.
+namespace otelcol.conf
+
+pub struct Named { pub id: str, pub cfg: Cfg }
+
+pub struct Config {
+    pub receivers: Vec<Named> = []
+    pub processors: Vec<Named> = []
+    pub exporters: Vec<Named> = []
+    pub connectors: Vec<Named> = []
+    pub extensions: Vec<Named> = []
+    pub service: Cfg
+    /// The component sections the config has, even when empty.
+    pub given: Vec<str> = []
+}
+
+pub const QUEUE_BATCH_GATE: str = "pkg.exporterhelper.queueBatchEnabled"
+
+fn component_error(id: str, move e: ConfErr) -> ConfErr {
+    ConfErr { msg: "error reading configuration for ${quote(id)}: ${e.msg}", joined: e.joined }
+}
+
+/// The default config of `class/name` under the active gates.
+pub fn Schema.component_default(s: Schema, class: str, name: str) -> Option<Cfg> {
+    if s.gate(QUEUE_BATCH_GATE) {
+        let special = s.default_at("$class/$name@$QUEUE_BATCH_GATE")
+        if special.is_some() { return special }
+    }
+    s.default_at("$class/$name")
+}
+
+pub fn Schema.gate(s: Schema, id: str) -> bool {
+    let at = s.gates.find_index({ g => g.id == id })
+    if at is .Some(i) { s.gates[i].enabled } else { false }
+}
+
+/// Reads one `receivers:`-like section: every id gets its component's defaults and then its settings.
+fn unmarshal_class(s: Schema, class: str, conf: Conf) -> Vec<Named> fails { ConfErr } {
+    let raw = s.default_at("raw_configs") ?? Cfg { ty: 0 }
+    s.decode(conf.to_any(), raw.ty, mut raw, false)?
+    let out: Vec<Named> = []
+    for id in raw.keys {
+        let kind = id_type(id)
+        let .Some(start) = s.component_default(class, kind) else {
+            if kind == "logging" { fail bad("the logging exporter has been deprecated, use the debug exporter instead") }
+            let known = [c.name.clone() for c in s.components if c.class == class]
+            fail bad("unknown type: ${quote(kind)} for id: ${quote(id)} (valid values: [${std.text.join(known, " ")}])")
+        }
+        let section = try { conf.sub(id)? } catch { e => fail component_error(id, move e) }
+        let held = start.ty
+        // A component's config is held by an interface, so a section without a value keeps the defaults.
+        if !section.nil {
+            try { s.unmarshal(section, held, mut start)? } catch { e => fail component_error(id, move e) }
+        }
+        out.push(Named { id: id.clone(), cfg: move start })
+    }
+    out
+}
+
+fn unmarshal_section(s: Schema, class: str, val: Any) -> Vec<Named> fails { ConfErr } {
+    let given: view Any = if val is .Expanded { value, .. } { value.view() } else { val }
+    match given {
+        .Nil | .Time(_) => [],
+        .Map { .. } => {
+            try { unmarshal_class(s, class, Conf.from_map(given))? } catch { e => fail named(class, move e) }
+        },
+        _ => {
+            let kind = if given is .Str(_) { "string" } else { given.kind_name() }
+            fail bad("'$class' expected a map or struct, got \"$kind\"")
+        },
+    }
+}
+
+/// `otelcol.unmarshal`: the typed config of a resolved tree.
+pub fn Config.unmarshal(s: Schema, conf: Conf) -> Config fails { ConfErr } {
+    let out = Config { service: s.default_at("service") ?? Cfg { ty: 0 } }
+    let errors: Vec<str> = []
+    for class in CLASSES {
+        let .Some(val) = conf.get(class) else { continue }
+        if !(val is .Expanded { value, .. } && value.view() is .Nil) { out.given.push(class.clone()) }
+        match move (try unmarshal_section(s, class, val)) {
+            .Ok(list) => match class {
+                "receivers" => out.receivers = move list,
+                "processors" => out.processors = move list,
+                "exporters" => out.exporters = move list,
+                "connectors" => out.connectors = move list,
+                _ => out.extensions = move list,
+            },
+            .Err(e) => errors.push(e.msg.clone()),
+        }
+    }
+    if conf.get("service") is .Some(val) {
+        let held = out.service.ty
+        match (try decode_value(s, "service", val, held, mut out.service, false)) {
+            .Ok(_) => (),
+            .Err(e) => errors.push(e.msg.clone()),
+        }
+    }
+    let unused: Vec<str> = []
+    for e in conf.root {
+        match e.key {
+            "receivers" | "processors" | "exporters" | "connectors" | "extensions" | "service" => (),
+            key => unused.push(key.clone()),
+        }
+    }
+    if unused.len() > 0 { errors.push("'otelcol.configSettings' has invalid keys: ${std.text.join(unused, ", ")}") }
+    if errors.len() > 0 {
+        fail ConfErr { msg: "$JOINED_PREFIX${std.text.join(errors, "\n")}", joined: true }
+    }
+    out
+}
+
+pub fn Named.find(list: [Named], id: str) -> Option<view Cfg> {
+    for n in list { if n.id == id { return .Some(n.cfg) } }
+    .None
+}
+
+fn encode_class(s: Schema, given: bool, list: [Named], reveal: bool) -> Any {
+    let items: Vec<Entry> = []
+    for n in list { Entry.put(mut items, n.id.clone(), s.encode(n.cfg, reveal)) }
+    .Map { nil: !given, items: move items }
+}
+
+/// The components configured under `class`.
+pub fn Config.class(c: Config, class: str) -> [Named] from { c } {
+    match class {
+        "receivers" => c.receivers.view_of(),
+        "processors" => c.processors.view_of(),
+        "exporters" => c.exporters.view_of(),
+        "connectors" => c.connectors.view_of(),
+        _ => c.extensions.view_of(),
+    }
+}
+
+const CLASSES: [str; 5] = ["receivers", "processors", "exporters", "connectors", "extensions"]
+
+/// The printable form of the whole config.
+pub fn Config.encode(c: Config, s: Schema, reveal: bool) -> Any {
+    let items: Vec<Entry> = []
+    for class in CLASSES {
+        Entry.put(mut items, class.clone(), encode_class(s, c.given.contains(class), c.class(class), reveal))
+    }
+    Entry.put(mut items, "service", s.encode(c.service, reveal))
+    tidy(.Map { nil: false, items: move items })
+}

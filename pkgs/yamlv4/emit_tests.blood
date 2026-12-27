@@ -1,0 +1,78 @@
+/// Tests for marshalling; the expected text is what Go writes.
+namespace yamlv4
+
+test "strings are quoted as Go quotes them" {
+    let cases: [(str, str); 16] = [
+        ("", "\"\"\n"),
+        ("a: b", "'a: b'\n"),
+        ("yes", "\"yes\"\n"),
+        ("1:20", "\"1:20\"\n"),
+        ("12", "\"12\"\n"),
+        ("<<", "\"<<\"\n"),
+        ("a\nb", "|-\n    a\n    b\n"),
+        ("a\n", "|\n    a\n"),
+        ("\n", "\"\\n\"\n"),
+        (" a\nb\n\n", "|4+\n     a\n    b\n\n"),
+        ("a\tb", "\"a\\tb\"\n"),
+        ("it's", "it's\n"),
+        ("'", "''''\n"),
+        ("\u{2028}x", "'\u{2028}    x'\n"),
+        ("\u{1f600}", "\"\\U0001F600\"\n"),
+        ("plain text", "plain text\n"),
+    ]
+    for i in 0..cases.len() { assert marshal(.Str(cases[i].0.clone())) == cases[i].1 }
+}
+
+test "bytes that are not text become base64" {
+    assert marshal(.RawStr([0xFF])) == "!!binary /w==\n"
+    let long: Vec<u8> = []
+    for _ in 0..60 { long.push(0xFF) }
+    let line = std.text.repeat("/", 70)
+    assert marshal(.RawStr(move long)) == "!!binary |\n    $line\n    //////////\n"
+}
+
+test "numbers, times and nothing" {
+    assert marshal(.Null) == "null\n"
+    assert marshal(.Float(1.0)) == "1\n"
+    assert marshal(.Float(1e21)) == "1e+21\n"
+    assert marshal(.Float(-std.f64.INFINITY)) == "-.inf\n"
+    assert marshal(.Uint64(1 << 63)) == "9223372036854775808\n"
+    assert marshal(.Duration(90_000_000_000)) == "1m30s\n"
+    assert marshal(.Time(Timestamp { sec: 0, nsec: 500_000_000 })) == "1970-01-01T00:00:00.5Z\n"
+    assert marshal(.Time(Timestamp { sec: 253402300800 })) == "!!timestamp 10000-01-01T00:00:00Z\n"
+}
+
+test "nil collections print like empty ones" {
+    assert marshal(.NilList) == "[]\n" && marshal(.List([])) == "[]\n"
+    assert marshal(.Map(Mapping.new_nil(false))) == "{}\n" && marshal(.Map(Mapping.new())) == "{}\n"
+}
+
+test "keys sort naturally" {
+    let v = load_ok("a10: 1\na9: 2\nA: 3\n_: 4\n'1': 5\n")
+    assert marshal(v) == "_: 4\n\"1\": 5\nA: 3\na9: 2\na10: 1\n"
+    let mixed = Mapping.new_general()
+    mixed.insert_key(.Str("1"), .Str("s"))
+    mixed.insert_key(.Float(1.5), .Str("f"))
+    mixed.insert_key(.Null, .Str("n"))
+    mixed.insert_key(.Int(1), .Str("i"))
+    mixed.insert_key(.Bool(true), .Str("t"))
+    assert marshal(.Map(move mixed)) == "true: t\n1: i\n1.5: f\nnull: \"n\"\n\"1\": s\n"
+}
+
+test "nesting and keys that need a question mark" {
+    let v = load_ok("[[1, 2], {b: 1, a: [x]}]")
+    assert marshal(v) == "- - 1\n  - 2\n- a:\n    - x\n  b: 1\n"
+    let m = Mapping.new()
+    let inner = Mapping.new()
+    inner.insert("x", .Int(1))
+    m.insert("k\nl", .Map(move inner))
+    m.insert(std.text.repeat("k", 129), .Null)
+    let long = std.text.repeat("k", 129)
+    assert marshal(.Map(move m)) == "? |-\n    k\n    l\n:   x: 1\n? $long\n: null\n"
+}
+
+test "marshalled text loads back to the same value" {
+    let v = load_ok("a: [1, 2.5, 'x', \"1\", null, true, 2001-01-01, {b: \"t\\n\"}, []]\nb: {c: {}}\n")
+    let again = load_ok(marshal(v))
+    assert go_sprint(again) == go_sprint(v)
+}

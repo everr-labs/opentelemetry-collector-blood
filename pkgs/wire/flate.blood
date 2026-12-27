@@ -1,0 +1,206 @@
+/// Finds where Go's `compress/flate` gives up on a corrupt stream, for its error text. Only runs
+/// after the real decoder has refused the input.
+namespace wire
+
+priv struct FlateTree { min: u64, count: [u32; 16], symbols: [u16; 320] }
+
+priv fn tree_new() -> FlateTree { FlateTree { min: 0, count: [0; 16], symbols: [0; 320] } }
+
+/// `huffmanDecoder.init`: false for a set of code lengths that is not complete.
+priv fn tree_fill(mut t: FlateTree, lengths: [u8]) -> bool {
+    t.min = 0
+    t.count = [0; 16]
+    let max: u64 = 0
+    for n in lengths {
+        if n == 0 { continue }
+        let v = n.to_u64()
+        if t.min == 0 || v < t.min { t.min = v }
+        max = std.num.max(max, v)
+        t.count[v] += 1
+    }
+    if max == 0 { return true }
+    let code: u64 = 0
+    let from: [u64; 17] = [0; 17]
+    for i: u64 in 1..16 {
+        from[i + 1] = from[i] + t.count[i].to_u64()
+        if i >= t.min && i <= max { code = (code << 1) + t.count[i].to_u64() }
+    }
+    if code != 1u64 << max && !(code == 1 && max == 1) { t.min = 0; return false }
+    for i in 0..lengths.len() {
+        let v = lengths[i].to_u64()
+        if v == 0 { continue }
+        t.symbols[from[v]] = i.to_u16()
+        from[v] += 1
+    }
+    true
+}
+
+/// The symbol that `bits` start with and its length, 0 when there is none.
+priv fn tree_find(t: FlateTree, bits: u64) -> (u64, u64) {
+    let code: u64 = 0
+    let first: u64 = 0
+    let index: u64 = 0
+    for len: u64 in 1..16 {
+        code = (code << 1) | ((bits >> (len - 1)) & 1)
+        first = first << 1
+        let n = t.count[len].to_u64()
+        if code >= first && code - first < n { return (t.symbols[index + code - first].to_u64(), len) }
+        first += n
+        index += n
+    }
+    (0, 0)
+}
+
+priv struct FlateIn { bits: u64, have: u64, at: u64 }
+
+/// How reading went on: a value, corrupt input, or the end of it.
+@derive(Copy)
+priv enum FlateGot { Value { v: u64 }, Corrupt, Short }
+
+priv fn flate_load(mut s: FlateIn, src: [u8], want: u64) -> bool {
+    while s.have < want {
+        if s.at == src.len() { return false }
+        s.bits |= src[s.at].to_u64() << s.have
+        s.at += 1
+        s.have += 8
+    }
+    true
+}
+
+priv fn flate_bits(mut s: FlateIn, src: [u8], n: u64) -> FlateGot {
+    if !flate_load(mut s, src, n) { return .Short }
+    let v = s.bits & ((1u64 << n) - 1)
+    s.bits = s.bits >> n
+    s.have -= n
+    .Value { v }
+}
+
+/// `decompressor.huffSym`, which takes bytes one by one as the codes it meets need them.
+priv fn flate_symbol(mut s: FlateIn, src: [u8], t: FlateTree) -> FlateGot {
+    let n = t.min
+    loop {
+        if !flate_load(mut s, src, n) { return .Short }
+        let (v, len) = tree_find(t, s.bits)
+        n = len
+        if n > s.have { continue }
+        if n == 0 { return .Corrupt }
+        s.bits = s.bits >> n
+        s.have -= n
+        return .Value { v }
+    }
+}
+
+/// `decompressor.readHuffman`.
+priv fn flate_trees(mut s: FlateIn, src: [u8], mut lit: FlateTree, mut dist: FlateTree) -> FlateGot {
+    if !flate_load(mut s, src, 14) { return .Short }
+    let nlit = (s.bits & 31) + 257
+    let ndist = ((s.bits >> 5) & 31) + 1
+    let nclen = ((s.bits >> 10) & 15) + 4
+    if nlit > 286 || ndist > 30 { return .Corrupt }
+    s.bits = s.bits >> 14
+    s.have -= 14
+    let order: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    let short: [u8; 19] = [0; 19]
+    for i in 0..nclen {
+        let .Value { v } = flate_bits(mut s, src, 3) else { return .Short }
+        short[order[i].to_u64()] = v.to_u8()
+    }
+    if !tree_fill(mut lit, short) { return .Corrupt }
+    let lengths: [u8; 320] = [0; 320]
+    let total = nlit + ndist
+    let i: u64 = 0
+    while i < total {
+        let got = flate_symbol(mut s, src, lit)
+        let .Value { v: x } = got else { return got }
+        if x < 16 { lengths[i] = x.to_u8(); i += 1; continue }
+        if x == 16 && i == 0 { return .Corrupt }
+        let (base, extra, fill): (u64, u64, u8) = match x { 16 => (3, 2, lengths[i - 1]), 17 => (3, 3, 0), _ => (11, 7, 0) }
+        let .Value { v: more } = flate_bits(mut s, src, extra) else { return .Short }
+        let rep = base + more
+        if i + rep > total { return .Corrupt }
+        for _ in 0..rep { lengths[i] = fill; i += 1 }
+    }
+    if !tree_fill(mut lit, lengths[0..nlit]) || !tree_fill(mut dist, lengths[nlit..total]) { return .Corrupt }
+    lit.min = std.num.max(lit.min, lengths[256].to_u64())
+    .Value { v: 0 }
+}
+
+/// The codes of one block. `fixed`: distances are plain five-bit numbers. `made` counts the output so far.
+priv fn flate_codes(mut s: FlateIn, src: [u8], lit: FlateTree, dist: FlateTree, fixed: bool, mut made: u64) -> FlateGot {
+    loop {
+        let got = flate_symbol(mut s, src, lit)
+        let .Value { v } = got else { return got }
+        if v < 256 { made += 1; continue }
+        if v == 256 { return .Value { v: 0 } }
+        if v > 285 { return .Corrupt }
+        let length: u64 = if v == 285 { 258 } else if v < 265 { v - 254 } else {
+            let extra = (v - 261) / 4
+            let .Value { v: more } = flate_bits(mut s, src, extra) else { return .Short }
+            (((v - 265) % 4 + 4) << extra) + 3 + more
+        }
+        let d: u64 = 0
+        if fixed {
+            let .Value { v: x } = flate_bits(mut s, src, 5) else { return .Short }
+            for k: u64 in 0..5 { d = (d << 1) | ((x >> k) & 1) }
+        } else {
+            let far = flate_symbol(mut s, src, dist)
+            let .Value { v: x } = far else { return far }
+            d = x
+        }
+        if d > 29 { return .Corrupt }
+        if d < 4 { d += 1 } else {
+            let extra = (d - 2) >> 1
+            let .Value { v: more } = flate_bits(mut s, src, extra) else { return .Short }
+            d = (1u64 << (extra + 1)) + 1 + (((d & 1) << extra) | more)
+        }
+        if d > std.num.min<u64>(made, 32_768) { return .Corrupt }
+        made += length
+    }
+}
+
+/// The offset in Go's `CorruptInputError` for a raw DEFLATE stream; `.None` when it only ends early.
+priv fn flate_fault(src: [u8]) -> Option<u64> {
+    let s = FlateIn { bits: 0, have: 0, at: 0 }
+    let made: u64 = 0
+    let lit = tree_new()
+    let dist = tree_new()
+    loop {
+        let .Value { v: head } = flate_bits(mut s, src, 3) else { return .None }
+        let got: FlateGot = .Corrupt
+        match head >> 1 {
+            0 => {
+                s.bits = 0
+                s.have = 0
+                if src.len() - s.at < 4 { return .None }
+                let n = std.bytes.load_u16_le(src, s.at)
+                let inverse = std.bytes.load_u16_le(src, s.at + 2)
+                s.at += 4
+                if n ^ inverse == 0xffff {
+                    if src.len() - s.at < n.to_u64() { return .None }
+                    s.at += n.to_u64()
+                    made += n.to_u64()
+                    got = .Value { v: 0 }
+                }
+            },
+            1 => {
+                let lengths: [u8; 288] = [8; 288]
+                for i: u64 in 144..256 { lengths[i] = 9 }
+                for i: u64 in 256..280 { lengths[i] = 7 }
+                let _ = tree_fill(mut lit, lengths)
+                got = flate_codes(mut s, src, lit, dist, true, mut made)
+            },
+            2 => {
+                got = flate_trees(mut s, src, mut lit, mut dist)
+                if got is .Value { .. } { got = flate_codes(mut s, src, lit, dist, false, mut made) }
+            },
+            _ => {},
+        }
+        match got { .Corrupt => return .Some(s.at), .Short => return .None, .Value { .. } => {} }
+        if head & 1 == 1 { return .None }
+    }
+}
+
+/// The text of a failed inflate.
+priv fn flate_text(src: [u8]) -> str {
+    match flate_fault(src) { .Some(at) => "flate: corrupt input before offset $at", .None => "unexpected EOF" }
+}

@@ -1,0 +1,250 @@
+/// The `zpages` extension: the running service as web pages.
+namespace otelcol.run
+
+/// A pipeline as the pages show it.
+pub struct PipeRow {
+    pub id: str
+    pub signal: str
+    pub mutates: bool
+    pub receivers: Vec<str>
+    pub processors: Vec<str>
+    pub exporters: Vec<str>
+}
+
+pub struct GateRow { pub cells: Vec<str> }
+
+/// What the pages show.
+pub struct Pages {
+    pub began: str = ""
+    pub pipes: Vec<PipeRow> = []
+    pub extensions: Vec<str> = []
+    pub gates: Vec<GateRow> = []
+    pub expvar: bool = false
+}
+
+const GAP: str = "<td>&nbsp;&nbsp;|&nbsp;&nbsp;</td>"
+
+fn page_head(mut out: std.bytes.Bytes, title: str) {
+    out.push_str("<!DOCTYPE html>\n<html lang=\"en\"><head>\n    <meta charset=\"utf-8\">\n    <title>")
+    out.push_str(title)
+    out.push_str("</title>\n    <link rel=\"shortcut icon\" href=\"https://opentelemetry.io/favicons/favicon.ico\"/>\n    <link rel=\"stylesheet\" href=\"https://fonts.googleapis.com/icon?family=Material+Icons\">\n    <link rel=\"stylesheet\" href=\"https://code.getmdl.io/1.3.0/material.indigo-pink.min.css\">\n    <script defer src=\"https://code.getmdl.io/1.3.0/material.min.js\"></script>\n</head>\n<body>\n<h2>")
+    out.push_str(title)
+    out.push_str("</h2>")
+}
+
+fn page_foot(mut out: std.bytes.Bytes) { out.push_str("</body>\n</html>") }
+
+fn row_start(i: u64) -> view str { if i % 2 == 0 { "<tr style=\"background: #eee\">" } else { "<tr>" } }
+
+fn head_row(mut out: std.bytes.Bytes, names: [str]) {
+    out.push_str("<table style=\"border-spacing: 0\">\n    <tr>\n")
+    for i in 0..names.len() {
+        if i > 0 { out.push_str("        $GAP\n") }
+        out.push_str("        <td colspan=1 style=\"text-align: ${if i == 0 { "left" } else { "center" }}\"><b>${names[i]}</b></td>\n")
+    }
+    out.push_str("    </tr>\n")
+}
+
+fn properties(mut out: std.bytes.Bytes, name: str, pairs: [(str, str)]) {
+    out.push_str("<b>$name:</b>\n<table style=\"border-spacing: 0\">\n")
+    for i in 0..pairs.len() {
+        out.push_str("    ${row_start(i)}\n        <td style=\"text-align: center\"><b>${pairs[i].0}</b></td>\n        $GAP\n")
+        out.push_str("        <td style=\"text-align: center\">${escape_page(pairs[i].1)}</td>\n        </tr>\n")
+    }
+    out.push_str("</table>")
+}
+
+/// `html/template` also escapes the plus sign.
+fn escape_page(s: str) -> str { std.text.replace(escape_html(s), "+", "&#43;") }
+
+/// A value inside a link's query.
+fn escape_query(s: str) -> str {
+    let out = ""
+    let raw: [u8] = s
+    for b in raw {
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~' {
+            out.push_byte(b)
+        } else {
+            out.push("%")
+            out.push_hex_u64(b.to_u64(), 2)
+        }
+    }
+    out
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    let low = b | 32
+    if low >= 'a' && low <= 'f' { .Some(low - 'a' + 10) } else { .None }
+}
+
+/// Undoes a query's escapes. An escape that is not one stays as it is.
+fn unescape_query(s: str) -> str { unescape_percent(std.text.replace(s, "+", " ")) }
+
+fn unescape_percent(raw: str) -> str {
+    let b: [u8] = raw
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '%' && i + 2 < b.len() {
+            let hi = hex_digit(b[i + 1])
+            let lo = hex_digit(b[i + 2])
+            if hi is .Some(h) {
+                if lo is .Some(l) {
+                    out.push_byte(h * 16 + l)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// The value of `name` in a raw query.
+fn query_value(query: str, name: str) -> str {
+    for pair in std.text.split(query, "&") {
+        let eq = pair.find("=") ?? pair.len()
+        if eq == pair.len() || unescape_query(otelcol.conf.cut(pair, 0, eq)) != name { continue }
+        return unescape_query(otelcol.conf.cut(pair, eq + 1, pair.len()))
+    }
+    ""
+}
+
+fn links(mut out: std.bytes.Bytes, pipe: str, names: [str], kind: str, after: str) {
+    for n in names {
+        out.push_str("            <a href=\"?zpipelinename=${escape_query(pipe)}&zcomponentname=${escape_query(n)}&zcomponentkind=$kind\">${escape_page(n)}</a>\n            $after\n")
+    }
+}
+
+fn pipelines_page(p: Pages, query: str, mut out: std.bytes.Bytes) {
+    page_head(mut out, "builtPipelines")
+    head_row(mut out, ["FullName", "InputType", "MutatesData", "Receivers", "Processors", "Exporters"])
+    for i in 0..p.pipes.len() {
+        let r: view PipeRow = p.pipes[i]
+        out.push_str("    ${row_start(i)}\n        <td>${r.id}</td>$GAP\n        <td>${r.signal}</td>$GAP\n        <td>${r.mutates}</td>$GAP\n")
+        out.push_str("        <td style=\"text-align: center\">\n")
+        links(mut out, r.id, r.receivers, "receiver", "<br>")
+        out.push_str("        </td>$GAP\n        <td style=\"text-align: center\">\n            &rarr;\n")
+        links(mut out, r.id, r.processors, "processor", "&rarr;")
+        out.push_str("        </td>$GAP\n        <td style=\"text-align: center\">\n")
+        links(mut out, r.id, r.exporters, "exporter", "<br>")
+        out.push_str("        </td>\n        </tr>\n")
+    }
+    out.push_str("</table>")
+    let pipe = query_value(query, "pipelinenamez")
+    let name = query_value(query, "componentnamez")
+    let kind = query_value(query, "componentkindz")
+    if pipe != "" && name != "" && kind != "" {
+        let full = if kind == "processor" { "$pipe/$name" } else { move name }
+        out.push_str("<h6>${escape_page("$kind: $full")}</h6>")
+    }
+    page_foot(mut out)
+}
+
+fn extensions_page(p: Pages, query: str, mut out: std.bytes.Bytes) {
+    page_head(mut out, "Extensions")
+    out.push_str("<table style=\"border-spacing: 0\">\n")
+    for i in 0..p.extensions.len() {
+        let id: view str = p.extensions[i]
+        out.push_str("    ${row_start(i)}\n        <td style=\"text-align: center\"><a href=\"?zextensionname=${escape_query(id)}\">${escape_page(id)}</a></td>\n        </tr>\n")
+    }
+    out.push_str("</table>")
+    let name = query_value(query, "zextensionname")
+    if name != "" { out.push_str("<h6>${escape_page(name)}</h6>") }
+    page_foot(mut out)
+}
+
+fn features_page(p: Pages, mut out: std.bytes.Bytes) {
+    page_head(mut out, "Feature Gates")
+    head_row(mut out, ["ID", "Enabled", "Description", "Stage", "From Version", "To Version", "Reference URL"])
+    for i in 0..p.gates.len() {
+        out.push_str("    ${row_start(i)}\n")
+        for c in p.gates[i].cells { out.push_str("        <td>${escape_page(c)}</td>$GAP\n") }
+        out.push_str("        </tr>\n")
+    }
+    out.push_str("</table>\n")
+    page_foot(mut out)
+}
+
+fn service_page(p: Pages, mut out: std.bytes.Bytes) {
+    page_head(mut out, "Service otelcorecol")
+    properties(mut out, "Build Info", [
+        ("Command", "otelcorecol"), ("Description", "Local OpenTelemetry Collector binary, testing only."), ("Version", VERSION),
+    ])
+    properties(mut out, "Runtime Info", [
+        ("StartTimestamp", p.began.clone()), ("Blood", "0.0.25"), ("OS", if MACOS { "darwin" } else { "linux" }),
+        ("Arch", if std.os.host_cpu() is .Aarch64 { "arm64" } else { "amd64" }),
+    ])
+    for x in [("pipelinez", "Pipelines"), ("extensionz", "Extensions"), ("featurez", "Features")] {
+        out.push_str("<h6><a href=\"${x.0}\">${x.1}</a></h6>")
+    }
+    page_foot(mut out)
+}
+
+const PAGES: [str; 7] = ["/debug/v1/supportbundle", "/debug/servicez", "/debug/pipelinez", "/debug/extensionz", "/debug/featurez", "/debug/expvarz", "/debug/tracez"]
+
+/// Answers for the pages below `/debug`.
+pub fn World.serve_pages(w: World, i: u64, req: wire.Request, mut reply: wire.Reply) -> wire.Verdict needs { Sys } {
+    if !w.watched() { return w.show_page(i, req, mut reply, Place {}) }
+    let start = std.perf.now_ns()
+    let (own, endpoint) = w.page_owners[i].clone()
+    let at = if w.traced() { w.open_visit(own, endpoint, req) } else { Place {} }
+    let verdict = w.show_page(i, req, mut reply, at)
+    w.close_visit(at, req, reply)
+    w.count_visit(endpoint, if PAGES.any({ x => x == req.path }) { req.path.to_owned() } else { "" }, req, reply, start)
+    verdict
+}
+
+fn World.show_page(w: World, i: u64, req: wire.Request, mut reply: wire.Reply, at: Place) -> wire.Verdict needs { Sys } {
+    if req.fault is .Some(f) {
+        reply.http_error(f.status, f.text)
+        return .Done
+    }
+    let p: view Pages = w.pages
+    if at.is_set() && PAGES.any({ x => x == req.path }) { w.rename_span(at, "${method_word(req.method.to_owned(), "HTTP")} ${req.path}") }
+    match req.path {
+        "/debug/v1/supportbundle" => {
+            let .Some(rules) = w.bundles[i] else {
+                unrouted(req, mut reply)
+                return .Done
+            }
+            w.serve_bundle(w.page_owners[i].0, rules, req, mut reply)
+            return .Done
+        },
+        "/debug/tracez" => {
+            if !w.traced() {
+                unrouted(req, mut reply)
+                return .Done
+            }
+            w.tracez_page(req.query, mut reply.body)
+        },
+        "/debug/servicez" => service_page(p, mut reply.body),
+        "/debug/pipelinez" => pipelines_page(p, req.query, mut reply.body),
+        "/debug/extensionz" => extensions_page(p, req.query, mut reply.body),
+        "/debug/featurez" => features_page(p, mut reply.body),
+        "/debug/expvarz" => {
+            if !p.expvar {
+                unrouted(req, mut reply)
+                return .Done
+            }
+            let (used, held) = heap()
+            reply.headers.set("Content-Type", "application/json; charset=utf-8")
+            reply.body.push_str("{\n\"cmdline\": [\"otelcorecol\"],\n\"memstats\": {\"HeapAlloc\":$used,\"Sys\":$held}\n}\n")
+            return .Done
+        },
+        _ => {
+            unrouted(req, mut reply)
+            return .Done
+        },
+    }
+    reply.headers.set("Content-Type", "text/html; charset=utf-8")
+    .Done
+}
+
+test "query values are found and decoded" {
+    assert query_value("a=1&pipelinenamez=traces%2f2+x", "pipelinenamez") == "traces/2 x"
+    assert query_value("a", "a") == ""
+}

@@ -1,0 +1,273 @@
+/// From decoded configuration to the settings the transport and the queues take.
+namespace otelcol.run
+
+/// Why something could not be set up, in Go's words.
+pub struct Failure { pub text: str }
+
+
+fn texts(list: otelcol.conf.Cfg) -> Vec<str> { [k.text.clone() for k in list.kids] }
+
+fn headers_of(s: otelcol.conf.Schema, list: otelcol.conf.Cfg) -> Vec<wire.Header> {
+    [wire.Header { name: s.text(h, "Name").to_owned(), value: s.text(h, "Value").to_owned() } for h in list.kids]
+}
+
+fn addr_of(s: otelcol.conf.Schema, c: otelcol.conf.Cfg) -> wire.AddrConfig {
+    wire.AddrConfig {
+        endpoint: s.text(c, "Endpoint").to_owned(), transport: s.text(c, "Transport").to_owned(),
+        dialer_timeout: s.int(c, "DialerConfig.Timeout"),
+    }
+}
+
+fn tls_of(s: otelcol.conf.Schema, c: otelcol.conf.Cfg) -> wire.TlsConfig {
+    wire.TlsConfig {
+        ca_file: s.text(c, "CAFile").to_owned(), ca_pem: s.text(c, "CAPem").to_owned(),
+        cert_file: s.text(c, "CertFile").to_owned(), cert_pem: s.text(c, "CertPem").to_owned(),
+        key_file: s.text(c, "KeyFile").to_owned(), key_pem: s.text(c, "KeyPem").to_owned(),
+        include_system_ca_certs_pool: s.flag(c, "IncludeSystemCACertsPool"),
+        min_version: s.text(c, "MinVersion").to_owned(), max_version: s.text(c, "MaxVersion").to_owned(),
+        cipher_suites: texts(s.at(c, "CipherSuites")),
+        include_insecure_cipher_suites: s.flag(c, "IncludeInsecureCipherSuites"),
+        curve_preferences: texts(s.at(c, "CurvePreferences")),
+        reload_interval: s.int(c, "ReloadInterval"), tpm: s.flag(c, "TPMConfig.Enabled"),
+    }
+}
+
+fn server_tls(s: otelcol.conf.Schema, c: otelcol.conf.Cfg) -> Option<wire.TlsServerConfig> {
+    if !s.has(c, "TLS") { return .None }
+    .Some(wire.TlsServerConfig {
+        common: tls_of(s, s.at(c, "TLS.Config")), client_ca_file: s.text(c, "TLS.ClientCAFile").to_owned(),
+        client_ca_file_reload: s.flag(c, "TLS.ReloadClientCAFile"),
+    })
+}
+
+fn client_tls(s: otelcol.conf.Schema, c: otelcol.conf.Cfg) -> wire.TlsClientConfig {
+    wire.TlsClientConfig {
+        common: tls_of(s, s.at(c, "TLS.Config")), insecure: s.flag(c, "TLS.Insecure"),
+        insecure_skip_verify: s.flag(c, "TLS.InsecureSkipVerify"), server_name_override: s.text(c, "TLS.ServerName").to_owned(),
+    }
+}
+
+/// The settings of `configgrpc.ServerConfig`.
+pub fn grpc_server_of(s: otelcol.conf.Schema, c: otelcol.conf.Cfg) -> wire.GrpcServerConfig {
+    let keepalive: Option<wire.KeepaliveServerConfig> = .None
+    if s.has(c, "Keepalive") {
+        let k = wire.KeepaliveServerConfig { server_parameters: .None, enforcement_policy: .None }
+        if s.has(c, "Keepalive.ServerParameters") {
+            let p = s.at(c, "Keepalive.ServerParameters")
+            k.server_parameters = .Some(wire.KeepaliveServerParameters {
+                max_connection_idle: s.int(p, "MaxConnectionIdle"), max_connection_age: s.int(p, "MaxConnectionAge"),
+                max_connection_age_grace: s.int(p, "MaxConnectionAgeGrace"), time: s.int(p, "Time"), timeout: s.int(p, "Timeout"),
+            })
+        }
+        if s.has(c, "Keepalive.EnforcementPolicy") {
+            let p = s.at(c, "Keepalive.EnforcementPolicy")
+            k.enforcement_policy = .Some(wire.KeepaliveEnforcementPolicy {
+                min_time: s.int(p, "MinTime"), permit_without_stream: s.flag(p, "PermitWithoutStream"),
+            })
+        }
+        keepalive = .Some(move k)
+    }
+    wire.GrpcServerConfig {
+        net: addr_of(s, s.at(c, "NetAddr")), tls: server_tls(s, c), max_recv_msg_size_mib: s.int(c, "MaxRecvMsgSizeMiB"),
+        max_concurrent_streams: s.uint(c, "MaxConcurrentStreams").to_u32(), read_buffer_size: s.int(c, "ReadBufferSize"),
+        write_buffer_size: s.int(c, "WriteBufferSize"), keepalive, include_metadata: s.flag(c, "IncludeMetadata"),
+    }
+}
+
+/// The settings of `confighttp.ServerConfig`.
+pub fn http_server_of(s: otelcol.conf.Schema, c: otelcol.conf.Cfg) -> wire.HttpServerConfig {
+    let cors: Option<wire.CorsConfig> = .None
+    if s.has(c, "CORS") {
+        cors = .Some(wire.CorsConfig {
+            allowed_origins: texts(s.at(c, "CORS.AllowedOrigins")), allowed_headers: texts(s.at(c, "CORS.AllowedHeaders")),
+            exposed_headers: texts(s.at(c, "CORS.ExposedHeaders")), max_age: s.int(c, "CORS.MaxAge"),
+        })
+    }
+    let keepalive: Option<wire.HttpKeepaliveServerConfig> = .None
+    if s.has(c, "Keepalive") { keepalive = .Some(wire.HttpKeepaliveServerConfig { idle_timeout: s.int(c, "Keepalive.IdleTimeout") }) }
+    let codings: Option<Vec<str>> = .None
+    if s.has(c, "CompressionAlgorithms") { codings = .Some(texts(s.at(c, "CompressionAlgorithms"))) }
+    wire.HttpServerConfig {
+        net: addr_of(s, s.at(c, "NetAddr")), tls: server_tls(s, c), cors, max_request_body_size: s.int(c, "MaxRequestBodySize"),
+        include_metadata: s.flag(c, "IncludeMetadata"), response_headers: headers_of(s, s.at(c, "ResponseHeaders")),
+        compression_algorithms: codings, read_timeout: s.int(c, "ReadTimeout"), read_header_timeout: s.int(c, "ReadHeaderTimeout"),
+        write_timeout: s.int(c, "WriteTimeout"), keepalive,
+    }
+}
+
+/// `exporterhelper`'s user agent.
+pub fn user_agent() -> str {
+    let arch = if std.os.host_cpu() is .Aarch64 { "arm64" } else { "amd64" }
+    "Local OpenTelemetry Collector binary, testing only./0.167.0-dev (${if MACOS { "darwin" } else { "linux" }}/$arch)"
+}
+
+/// The settings of `configgrpc.ClientConfig`.
+pub fn grpc_client_of(s: otelcol.conf.Schema, c: otelcol.conf.Cfg) -> wire.GrpcClientConfig {
+    let pick_first: Option<wire.PickFirstConfig> = .None
+    if s.has(c, "PickFirst") { pick_first = .Some(wire.PickFirstConfig { shuffle_address_list: s.flag(c, "PickFirst.ShuffleAddressList") }) }
+    let keepalive: Option<wire.KeepaliveClientConfig> = .None
+    if s.has(c, "Keepalive") {
+        keepalive = .Some(wire.KeepaliveClientConfig {
+            time: s.int(c, "Keepalive.Time"), timeout: s.int(c, "Keepalive.Timeout"),
+            permit_without_stream: s.flag(c, "Keepalive.PermitWithoutStream"),
+        })
+    }
+    let agent = s.text(c, "UserAgent")
+    wire.GrpcClientConfig {
+        endpoint: s.text(c, "Endpoint").to_owned(), authority: s.text(c, "Authority").to_owned(),
+        balancer_name: s.text(c, "BalancerName").to_owned(), pick_first, compression: s.text(c, "Compression").to_owned(),
+        headers: headers_of(s, s.at(c, "Headers")), keepalive, read_buffer_size: s.int(c, "ReadBufferSize"),
+        write_buffer_size: s.int(c, "WriteBufferSize"), tls: client_tls(s, c),
+        user_agent: if agent == "" { user_agent() } else { agent.to_owned() }, wait_for_ready: s.flag(c, "WaitForReady"),
+    }
+}
+
+/// The settings of `confighttp.ClientConfig`.
+pub fn http_client_of(s: otelcol.conf.Schema, c: otelcol.conf.Cfg) -> wire.HttpClientConfig {
+    let body: Option<wire.ResponseBodyConfig> = .None
+    if s.has(c, "ResponseBody") {
+        body = .Some(wire.ResponseBodyConfig {
+            max_size: s.int(c, "ResponseBody.MaxSize"), max_size_handler: s.text(c, "ResponseBody.MaxSizeHandler").to_owned(),
+        })
+    }
+    let keepalive: Option<wire.HttpKeepaliveClientConfig> = .None
+    if s.has(c, "Keepalive") {
+        keepalive = .Some(wire.HttpKeepaliveClientConfig {
+            idle_conn_timeout: s.int(c, "Keepalive.IdleConnTimeout"), max_idle_conns: s.int(c, "Keepalive.MaxIdleConns"),
+            max_idle_conns_per_host: s.int(c, "Keepalive.MaxIdleConnsPerHost"),
+        })
+    }
+    wire.HttpClientConfig {
+        endpoint: s.text(c, "Endpoint").to_owned(), proxy_url: s.text(c, "ProxyURL").to_owned(), tls: client_tls(s, c),
+        read_buffer_size: s.int(c, "ReadBufferSize"), write_buffer_size: s.int(c, "WriteBufferSize"),
+        timeout: s.int(c, "Timeout"), headers: headers_of(s, s.at(c, "Headers")), compression: s.text(c, "Compression").to_owned(),
+        compression_level: s.int(c, "CompressionParams.Level"), max_conns_per_host: s.int(c, "MaxConnsPerHost"), response_body: body,
+        http2_read_idle_timeout: s.int(c, "HTTP2ReadIdleTimeout"), http2_ping_timeout: s.int(c, "HTTP2PingTimeout"),
+        cookies: s.has(c, "Cookies"), force_attempt_http2: s.flag(c, "ForceAttemptHTTP2"), keepalive,
+    }
+}
+
+/// `retry_on_failure`, when it is on.
+pub fn backoff_of(s: otelcol.conf.Schema, c: otelcol.conf.Cfg) -> Option<Backoff> {
+    if !s.flag(c, "RetryConfig.Enabled") { return .None }
+    let factor = s.leaf(c, "RetryConfig.Multiplier")
+    let spread = s.leaf(c, "RetryConfig.RandomizationFactor")
+    .Some(Backoff {
+        initial: s.int(c, "RetryConfig.InitialInterval"), spread: spread.float, factor: factor.float,
+        cap: s.int(c, "RetryConfig.MaxInterval"), total: s.int(c, "RetryConfig.MaxElapsedTime"),
+    })
+}
+
+/// What a `sending_queue` or the `queue_batch` processor is set to.
+pub struct Queueing {
+    pub sizer: Sizer = .Requests
+    pub room: i64 = 0
+    pub block: bool = false
+    pub wait: bool = false
+    pub consumers: u64 = 0
+    pub storage: bool = false
+    pub batching: Option<Batching> = .None
+}
+
+pub fn queueing_of(s: otelcol.conf.Schema, q: otelcol.conf.Cfg) -> Queueing {
+    let batching: Option<Batching> = .None
+    if s.has(q, "Batch") {
+        let least = s.int(q, "Batch.MinSize")
+        let most = s.int(q, "Batch.MaxSize")
+        // Metadata names are matched in lower case.
+        batching = .Some(Batching {
+            flush: s.uint(q, "Batch.FlushTimeout"), min: if least > 0 { least.to_u64() } else { 0 },
+            max: if most > 0 { most.to_u64() } else { 0 }, bytes: s.text(q, "Batch.Sizer") == "bytes",
+            keys: [std.text.lower(k.text) for k in s.at(q, "Batch.Partition.MetadataKeys").kids],
+            cache: s.uint(q, "Batch.Partition.CacheSize"), idle: s.uint(q, "Batch.Partition.IdleTimeout"),
+        })
+    }
+    let sizer: Sizer = match s.text(q, "Sizer") { "items" => .Items, "bytes" => .Bytes, _ => .Requests }
+    Queueing {
+        sizer, room: s.int(q, "QueueSize"), block: s.flag(q, "BlockOnOverflow"), wait: s.flag(q, "WaitForResult"),
+        consumers: std.num.max(s.uint(q, "NumConsumers"), 1), storage: s.has(q, "StorageID"), batching,
+    }
+}
+
+/// What `auth`, `middlewares` and the like ask of an extension.
+@derive(Copy, Eq)
+pub enum Role { HttpServer, GrpcServer, HttpClient, GrpcClient }
+
+/// Checks the extensions a server or client names, in Go's order, and gives the memory limiters among them.
+pub fn helpers_of(s: otelcol.conf.Schema, c: otelcol.conf.Cfg, role: Role, extensions: Vec<str>) -> Vec<str> fails { Failure } {
+    match role {
+        .GrpcServer => {
+            check_auth(s, c, role, extensions)?
+            middlewares_of(s, c, role, extensions)?
+        },
+        .GrpcClient => {
+            check_auth(s, c, role, extensions)?
+            let _ = middlewares_of(s, c, role, extensions)?
+            check_dialer(s, c, extensions)?
+            []
+        },
+        .HttpServer => {
+            let found = middlewares_of(s, c, role, extensions)?
+            check_auth(s, c, role, extensions)?
+            found
+        },
+        .HttpClient => {
+            check_dialer(s, c, extensions)?
+            let _ = middlewares_of(s, c, role, extensions)?
+            check_auth(s, c, role, extensions)?
+            []
+        },
+    }
+}
+
+/// No extension here can authenticate anyone.
+fn check_auth(s: otelcol.conf.Schema, c: otelcol.conf.Cfg, role: Role, extensions: Vec<str>) fails { Failure } {
+    if !s.has(c, "Auth") { return }
+    let id = if role == Role.HttpServer { s.text(c, "Auth.Config.AuthenticatorID") } else { s.text(c, "Auth.AuthenticatorID") }
+    if !extensions.contains(id) {
+        fail Failure { text: "failed to resolve authenticator ${otelcol.conf.quote(id)}: authenticator not found" }
+    }
+    let kind: view str = match role { .HttpClient => "HTTP client", .GrpcClient => "gRPC client", _ => "server" }
+    fail Failure { text: "requested authenticator is not a $kind authenticator" }
+}
+
+/// Memory limiters are the only middlewares, and only for servers.
+fn middlewares_of(s: otelcol.conf.Schema, c: otelcol.conf.Cfg, role: Role, extensions: Vec<str>) -> Vec<str> fails { Failure } {
+    let (what, prefix) = match role {
+        .HttpServer => ("an HTTP server", ""),
+        .GrpcServer => ("a gRPC server", "failed to get gRPC server options from middleware: "),
+        .HttpClient => ("an HTTP client", ""),
+        .GrpcClient => ("a gRPC client", "failed to get gRPC client options from middleware: "),
+    }
+    let server = role == Role.HttpServer || role == Role.GrpcServer
+    let ids: Vec<str> = [s.text(m, "ID").to_owned() for m in s.at(c, "Middlewares").kids]
+    // HTTP wraps from the inside out.
+    let inward = role == Role.HttpServer || role == Role.HttpClient
+    for i in 0..ids.len() {
+        let id: view str = ids[if inward { ids.len() - 1 - i } else { i }]
+        if !extensions.contains(id) {
+            fail Failure { text: "${prefix}failed to resolve middleware ${otelcol.conf.quote(id)}: middleware not found" }
+        }
+        if !server || otelcol.conf.id_type(id) != "memory_limiter" {
+            fail Failure { text: "${prefix}requested extension is not $what middleware" }
+        }
+    }
+    ids
+}
+
+/// No extension here can open connections either.
+fn check_dialer(s: otelcol.conf.Schema, c: otelcol.conf.Cfg, extensions: Vec<str>) fails { Failure } {
+    if !s.has(c, "DialerMiddleware") { return }
+    let id = s.text(c, "DialerMiddleware.ID")
+    if !extensions.contains(id) {
+        fail Failure { text: "failed to resolve middleware ${otelcol.conf.quote(id)}: middleware not found" }
+    }
+    fail Failure { text: "requested extension is not a dialer middleware" }
+}
+
+/// HTTP servers that name a middleware to listen with do not start, in Go too. gRPC servers ignore it.
+pub fn check_listener(s: otelcol.conf.Schema, c: otelcol.conf.Cfg) fails { Failure } {
+    if s.has(c, "ListenerMiddleware") {
+        fail Failure { text: "listen_middleware is configured but this component or its host does not support extensions" }
+    }
+}

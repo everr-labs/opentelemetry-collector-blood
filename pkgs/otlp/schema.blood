@@ -1,0 +1,330 @@
+// Written by conformance/otlp/gen/gen.py from the collector's pdata/internal/generated_*.go. Do not edit.
+/// The OTLP messages as pdata encodes them, one row per field in marshal order.
+namespace otlp
+
+priv const M_ANY_VALUE: u32 = 0
+priv const M_ARRAY_VALUE: u32 = 1
+priv const M_KEY_VALUE_LIST: u32 = 2
+priv const M_KEY_VALUE: u32 = 3
+priv const M_EXPORT_TRACE_SERVICE_REQUEST: u32 = 4
+priv const M_EXPORT_METRICS_SERVICE_REQUEST: u32 = 5
+priv const M_EXPORT_LOGS_SERVICE_REQUEST: u32 = 6
+priv const M_EXPORT_PROFILES_SERVICE_REQUEST: u32 = 7
+priv const M_ENTITY_REF: u32 = 8
+priv const M_EXEMPLAR: u32 = 9
+priv const M_EXPONENTIAL_HISTOGRAM: u32 = 10
+priv const M_EXPONENTIAL_HISTOGRAM_DATA_POINT: u32 = 11
+priv const M_EXPONENTIAL_HISTOGRAM_DATA_POINT_BUCKETS: u32 = 12
+priv const M_EXPORT_LOGS_PARTIAL_SUCCESS: u32 = 13
+priv const M_EXPORT_LOGS_SERVICE_RESPONSE: u32 = 14
+priv const M_EXPORT_METRICS_PARTIAL_SUCCESS: u32 = 15
+priv const M_EXPORT_METRICS_SERVICE_RESPONSE: u32 = 16
+priv const M_EXPORT_PROFILES_PARTIAL_SUCCESS: u32 = 17
+priv const M_EXPORT_PROFILES_SERVICE_RESPONSE: u32 = 18
+priv const M_EXPORT_TRACE_PARTIAL_SUCCESS: u32 = 19
+priv const M_EXPORT_TRACE_SERVICE_RESPONSE: u32 = 20
+priv const M_FUNCTION: u32 = 21
+priv const M_GAUGE: u32 = 22
+priv const M_HISTOGRAM: u32 = 23
+priv const M_HISTOGRAM_DATA_POINT: u32 = 24
+priv const M_INSTRUMENTATION_SCOPE: u32 = 25
+priv const M_KEY_VALUE_AND_UNIT: u32 = 26
+priv const M_LINE: u32 = 27
+priv const M_LINK: u32 = 28
+priv const M_LOCATION: u32 = 29
+priv const M_LOG_RECORD: u32 = 30
+priv const M_MAPPING: u32 = 31
+priv const M_METRIC: u32 = 32
+priv const M_NUMBER_DATA_POINT: u32 = 33
+priv const M_PROFILE: u32 = 34
+priv const M_PROFILES_DICTIONARY: u32 = 35
+priv const M_RESOURCE: u32 = 36
+priv const M_RESOURCE_LOGS: u32 = 37
+priv const M_RESOURCE_METRICS: u32 = 38
+priv const M_RESOURCE_PROFILES: u32 = 39
+priv const M_RESOURCE_SPANS: u32 = 40
+priv const M_SAMPLE: u32 = 41
+priv const M_SCOPE_LOGS: u32 = 42
+priv const M_SCOPE_METRICS: u32 = 43
+priv const M_SCOPE_PROFILES: u32 = 44
+priv const M_SCOPE_SPANS: u32 = 45
+priv const M_SPAN: u32 = 46
+priv const M_SPAN_EVENT: u32 = 47
+priv const M_SPAN_LINK: u32 = 48
+priv const M_STACK: u32 = 49
+priv const M_STATUS: u32 = 50
+priv const M_SUM: u32 = 51
+priv const M_SUMMARY: u32 = 52
+priv const M_SUMMARY_DATA_POINT: u32 = 53
+priv const M_SUMMARY_DATA_POINT_VALUE_AT_QUANTILE: u32 = 54
+priv const M_VALUE_TYPE: u32 = 55
+priv const MSGS: u64 = 56
+
+priv const E_AGGREGATION_TEMPORALITY: u32 = 0
+priv const E_SEVERITY_NUMBER: u32 = 1
+priv const E_SPAN_KIND: u32 = 2
+priv const E_STATUS_CODE: u32 = 3
+
+priv const ENUM_NAMES: [EnumName; 37] = [
+    EnumName { set: E_AGGREGATION_TEMPORALITY, name: "AGGREGATION_TEMPORALITY_UNSPECIFIED", value: 0 },
+    EnumName { set: E_AGGREGATION_TEMPORALITY, name: "AGGREGATION_TEMPORALITY_DELTA", value: 1 },
+    EnumName { set: E_AGGREGATION_TEMPORALITY, name: "AGGREGATION_TEMPORALITY_CUMULATIVE", value: 2 },
+    EnumName { set: E_SEVERITY_NUMBER, name: "SEVERITY_NUMBER_UNSPECIFIED", value: 0 },
+    EnumName { set: E_SEVERITY_NUMBER, name: "SEVERITY_NUMBER_TRACE ", value: 1 },
+    EnumName { set: E_SEVERITY_NUMBER, name: "SEVERITY_NUMBER_TRACE2", value: 2 },
+    EnumName { set: E_SEVERITY_NUMBER, name: "SEVERITY_NUMBER_TRACE3", value: 3 },
+    EnumName { set: E_SEVERITY_NUMBER, name: "SEVERITY_NUMBER_TRACE4", value: 4 },
+    EnumName { set: E_SEVERITY_NUMBER, name: "SEVERITY_NUMBER_DEBUG", value: 5 },
+    EnumName { set: E_SEVERITY_NUMBER, name: "SEVERITY_NUMBER_DEBUG2", value: 6 },
+    EnumName { set: E_SEVERITY_NUMBER, name: "SEVERITY_NUMBER_DEBUG3", value: 7 },
+    EnumName { set: E_SEVERITY_NUMBER, name: "SEVERITY_NUMBER_DEBUG4", value: 8 },
+    EnumName { set: E_SEVERITY_NUMBER, name: "SEVERITY_NUMBER_INFO", value: 9 },
+    EnumName { set: E_SEVERITY_NUMBER, name: "SEVERITY_NUMBER_INFO2", value: 10 },
+    EnumName { set: E_SEVERITY_NUMBER, name: "SEVERITY_NUMBER_INFO3", value: 11 },
+    EnumName { set: E_SEVERITY_NUMBER, name: "SEVERITY_NUMBER_INFO4", value: 12 },
+    EnumName { set: E_SEVERITY_NUMBER, name: "SEVERITY_NUMBER_WARN", value: 13 },
+    EnumName { set: E_SEVERITY_NUMBER, name: "SEVERITY_NUMBER_WARN2", value: 14 },
+    EnumName { set: E_SEVERITY_NUMBER, name: "SEVERITY_NUMBER_WARN3", value: 15 },
+    EnumName { set: E_SEVERITY_NUMBER, name: "SEVERITY_NUMBER_WARN4", value: 16 },
+    EnumName { set: E_SEVERITY_NUMBER, name: "SEVERITY_NUMBER_ERROR", value: 17 },
+    EnumName { set: E_SEVERITY_NUMBER, name: "SEVERITY_NUMBER_ERROR2", value: 18 },
+    EnumName { set: E_SEVERITY_NUMBER, name: "SEVERITY_NUMBER_ERROR3", value: 19 },
+    EnumName { set: E_SEVERITY_NUMBER, name: "SEVERITY_NUMBER_ERROR4", value: 20 },
+    EnumName { set: E_SEVERITY_NUMBER, name: "SEVERITY_NUMBER_FATAL", value: 21 },
+    EnumName { set: E_SEVERITY_NUMBER, name: "SEVERITY_NUMBER_FATAL2", value: 22 },
+    EnumName { set: E_SEVERITY_NUMBER, name: "SEVERITY_NUMBER_FATAL3", value: 23 },
+    EnumName { set: E_SEVERITY_NUMBER, name: "SEVERITY_NUMBER_FATAL4", value: 24 },
+    EnumName { set: E_SPAN_KIND, name: "SPAN_KIND_UNSPECIFIED", value: 0 },
+    EnumName { set: E_SPAN_KIND, name: "SPAN_KIND_INTERNAL", value: 1 },
+    EnumName { set: E_SPAN_KIND, name: "SPAN_KIND_SERVER", value: 2 },
+    EnumName { set: E_SPAN_KIND, name: "SPAN_KIND_CLIENT", value: 3 },
+    EnumName { set: E_SPAN_KIND, name: "SPAN_KIND_PRODUCER", value: 4 },
+    EnumName { set: E_SPAN_KIND, name: "SPAN_KIND_CONSUMER", value: 5 },
+    EnumName { set: E_STATUS_CODE, name: "STATUS_CODE_UNSET", value: 0 },
+    EnumName { set: E_STATUS_CODE, name: "STATUS_CODE_OK", value: 1 },
+    EnumName { set: E_STATUS_CODE, name: "STATUS_CODE_ERROR", value: 2 },
+]
+
+priv const FIELDS: [Fld; 221] = [
+    Fld { msg: M_ANY_VALUE, num: 8, wire: 0, kind: K_I32, flags: F_ONEOF, child: 0, class: 0, order: 1, name: "StringValueStrindex", json: "stringValueStrindex", alt: "string_value_strindex" },
+    Fld { msg: M_ANY_VALUE, num: 7, wire: 2, kind: K_BYTES, flags: F_ONEOF, child: 0, class: 0, order: 1, name: "BytesValue", json: "bytesValue", alt: "bytes_value" },
+    Fld { msg: M_ANY_VALUE, num: 6, wire: 2, kind: K_MSG, flags: F_ONEOF, child: M_KEY_VALUE_LIST, class: 0, order: 1, name: "KvlistValue", json: "kvlistValue", alt: "kvlist_value" },
+    Fld { msg: M_ANY_VALUE, num: 5, wire: 2, kind: K_MSG, flags: F_ONEOF, child: M_ARRAY_VALUE, class: 0, order: 1, name: "ArrayValue", json: "arrayValue", alt: "array_value" },
+    Fld { msg: M_ANY_VALUE, num: 4, wire: 1, kind: K_DOUBLE, flags: F_ONEOF, child: 0, class: 0, order: 1, name: "DoubleValue", json: "doubleValue", alt: "double_value" },
+    Fld { msg: M_ANY_VALUE, num: 3, wire: 0, kind: K_I64, flags: F_ONEOF, child: 0, class: 0, order: 1, name: "IntValue", json: "intValue", alt: "int_value" },
+    Fld { msg: M_ANY_VALUE, num: 2, wire: 0, kind: K_BOOL, flags: F_ONEOF, child: 0, class: 0, order: 1, name: "BoolValue", json: "boolValue", alt: "bool_value" },
+    Fld { msg: M_ANY_VALUE, num: 1, wire: 2, kind: K_STR, flags: F_ONEOF, child: 0, class: 0, order: 1, name: "StringValue", json: "stringValue", alt: "string_value" },
+    Fld { msg: M_ARRAY_VALUE, num: 1, wire: 2, kind: K_MSG, flags: F_REP, child: M_ANY_VALUE, class: 0, order: 1, name: "Values", json: "values", alt: "values" },
+    Fld { msg: M_KEY_VALUE_LIST, num: 1, wire: 2, kind: K_MSG, flags: F_REP, child: M_KEY_VALUE, class: 0, order: 1, name: "Values", json: "values", alt: "values" },
+    Fld { msg: M_KEY_VALUE, num: 3, wire: 0, kind: K_I32, flags: 0, child: 0, class: 0, order: 1, name: "KeyStrindex", json: "keyStrindex", alt: "key_strindex" },
+    Fld { msg: M_KEY_VALUE, num: 2, wire: 2, kind: K_MSG, flags: F_ALWAYS, child: M_ANY_VALUE, class: 0, order: 2, name: "Value", json: "value", alt: "value" },
+    Fld { msg: M_KEY_VALUE, num: 1, wire: 2, kind: K_STR, flags: 0, child: 0, class: 0, order: 3, name: "Key", json: "key", alt: "key" },
+    Fld { msg: M_EXPORT_TRACE_SERVICE_REQUEST, num: 1, wire: 2, kind: K_MSG, flags: F_REP, child: M_RESOURCE_SPANS, class: 3, order: 1, name: "ResourceSpans", json: "resourceSpans", alt: "resource_spans" },
+    Fld { msg: M_EXPORT_METRICS_SERVICE_REQUEST, num: 1, wire: 2, kind: K_MSG, flags: F_REP, child: M_RESOURCE_METRICS, class: 3, order: 1, name: "ResourceMetrics", json: "resourceMetrics", alt: "resource_metrics" },
+    Fld { msg: M_EXPORT_LOGS_SERVICE_REQUEST, num: 1, wire: 2, kind: K_MSG, flags: F_REP, child: M_RESOURCE_LOGS, class: 3, order: 1, name: "ResourceLogs", json: "resourceLogs", alt: "resource_logs" },
+    Fld { msg: M_EXPORT_PROFILES_SERVICE_REQUEST, num: 2, wire: 2, kind: K_MSG, flags: F_ALWAYS, child: M_PROFILES_DICTIONARY, class: 0, order: 1, name: "Dictionary", json: "dictionary", alt: "dictionary" },
+    Fld { msg: M_EXPORT_PROFILES_SERVICE_REQUEST, num: 1, wire: 2, kind: K_MSG, flags: F_REP, child: M_RESOURCE_PROFILES, class: 3, order: 2, name: "ResourceProfiles", json: "resourceProfiles", alt: "resource_profiles" },
+    Fld { msg: M_ENTITY_REF, num: 4, wire: 2, kind: K_STR, flags: F_REP, child: 0, class: 0, order: 1, name: "DescriptionKeys", json: "descriptionKeys", alt: "description_keys" },
+    Fld { msg: M_ENTITY_REF, num: 3, wire: 2, kind: K_STR, flags: F_REP, child: 0, class: 0, order: 2, name: "IdKeys", json: "idKeys", alt: "id_keys" },
+    Fld { msg: M_ENTITY_REF, num: 2, wire: 2, kind: K_STR, flags: 0, child: 0, class: 0, order: 3, name: "Type", json: "type", alt: "type" },
+    Fld { msg: M_ENTITY_REF, num: 1, wire: 2, kind: K_STR, flags: 0, child: 0, class: 0, order: 4, name: "SchemaUrl", json: "schemaUrl", alt: "schema_url" },
+    Fld { msg: M_EXEMPLAR, num: 4, wire: 2, kind: K_ID8, flags: F_ALWAYS, child: 0, class: 0, order: 1, name: "SpanId", json: "spanId", alt: "span_id" },
+    Fld { msg: M_EXEMPLAR, num: 5, wire: 2, kind: K_ID16, flags: F_ALWAYS, child: 0, class: 0, order: 2, name: "TraceId", json: "traceId", alt: "trace_id" },
+    Fld { msg: M_EXEMPLAR, num: 6, wire: 1, kind: K_SFIX64, flags: F_ONEOF, child: 0, class: 0, order: 3, name: "AsInt", json: "asInt", alt: "as_int" },
+    Fld { msg: M_EXEMPLAR, num: 3, wire: 1, kind: K_DOUBLE, flags: F_ONEOF, child: 0, class: 0, order: 3, name: "AsDouble", json: "asDouble", alt: "as_double" },
+    Fld { msg: M_EXEMPLAR, num: 2, wire: 1, kind: K_FIX64, flags: 0, child: 0, class: 0, order: 4, name: "TimeUnixNano", json: "timeUnixNano", alt: "time_unix_nano" },
+    Fld { msg: M_EXEMPLAR, num: 7, wire: 2, kind: K_MSG, flags: F_REP, child: M_KEY_VALUE, class: 0, order: 5, name: "FilteredAttributes", json: "filteredAttributes", alt: "filtered_attributes" },
+    Fld { msg: M_EXPONENTIAL_HISTOGRAM, num: 2, wire: 0, kind: K_ENUM, flags: 0, child: E_AGGREGATION_TEMPORALITY, class: 0, order: 1, name: "AggregationTemporality", json: "aggregationTemporality", alt: "aggregation_temporality" },
+    Fld { msg: M_EXPONENTIAL_HISTOGRAM, num: 1, wire: 2, kind: K_MSG, flags: F_REP, child: M_EXPONENTIAL_HISTOGRAM_DATA_POINT, class: 1, order: 2, name: "DataPoints", json: "dataPoints", alt: "data_points" },
+    Fld { msg: M_EXPONENTIAL_HISTOGRAM_DATA_POINT, num: 14, wire: 1, kind: K_DOUBLE, flags: 0, child: 0, class: 0, order: 1, name: "ZeroThreshold", json: "zeroThreshold", alt: "zero_threshold" },
+    Fld { msg: M_EXPONENTIAL_HISTOGRAM_DATA_POINT, num: 13, wire: 1, kind: K_DOUBLE, flags: F_OPT, child: 0, class: 0, order: 2, name: "Max", json: "max", alt: "max" },
+    Fld { msg: M_EXPONENTIAL_HISTOGRAM_DATA_POINT, num: 12, wire: 1, kind: K_DOUBLE, flags: F_OPT, child: 0, class: 0, order: 3, name: "Min", json: "min", alt: "min" },
+    Fld { msg: M_EXPONENTIAL_HISTOGRAM_DATA_POINT, num: 11, wire: 2, kind: K_MSG, flags: F_REP, child: M_EXEMPLAR, class: 0, order: 4, name: "Exemplars", json: "exemplars", alt: "exemplars" },
+    Fld { msg: M_EXPONENTIAL_HISTOGRAM_DATA_POINT, num: 10, wire: 0, kind: K_U32, flags: 0, child: 0, class: 0, order: 5, name: "Flags", json: "flags", alt: "flags" },
+    Fld { msg: M_EXPONENTIAL_HISTOGRAM_DATA_POINT, num: 9, wire: 2, kind: K_MSG, flags: F_ALWAYS, child: M_EXPONENTIAL_HISTOGRAM_DATA_POINT_BUCKETS, class: 0, order: 6, name: "Negative", json: "negative", alt: "negative" },
+    Fld { msg: M_EXPONENTIAL_HISTOGRAM_DATA_POINT, num: 8, wire: 2, kind: K_MSG, flags: F_ALWAYS, child: M_EXPONENTIAL_HISTOGRAM_DATA_POINT_BUCKETS, class: 0, order: 7, name: "Positive", json: "positive", alt: "positive" },
+    Fld { msg: M_EXPONENTIAL_HISTOGRAM_DATA_POINT, num: 7, wire: 1, kind: K_FIX64, flags: 0, child: 0, class: 0, order: 8, name: "ZeroCount", json: "zeroCount", alt: "zero_count" },
+    Fld { msg: M_EXPONENTIAL_HISTOGRAM_DATA_POINT, num: 6, wire: 0, kind: K_SINT32, flags: 0, child: 0, class: 0, order: 9, name: "Scale", json: "scale", alt: "scale" },
+    Fld { msg: M_EXPONENTIAL_HISTOGRAM_DATA_POINT, num: 5, wire: 1, kind: K_DOUBLE, flags: F_OPT, child: 0, class: 0, order: 10, name: "Sum", json: "sum", alt: "sum" },
+    Fld { msg: M_EXPONENTIAL_HISTOGRAM_DATA_POINT, num: 4, wire: 1, kind: K_FIX64, flags: 0, child: 0, class: 0, order: 11, name: "Count", json: "count", alt: "count" },
+    Fld { msg: M_EXPONENTIAL_HISTOGRAM_DATA_POINT, num: 3, wire: 1, kind: K_FIX64, flags: 0, child: 0, class: 0, order: 12, name: "TimeUnixNano", json: "timeUnixNano", alt: "time_unix_nano" },
+    Fld { msg: M_EXPONENTIAL_HISTOGRAM_DATA_POINT, num: 2, wire: 1, kind: K_FIX64, flags: 0, child: 0, class: 0, order: 13, name: "StartTimeUnixNano", json: "startTimeUnixNano", alt: "start_time_unix_nano" },
+    Fld { msg: M_EXPONENTIAL_HISTOGRAM_DATA_POINT, num: 1, wire: 2, kind: K_MSG, flags: F_REP, child: M_KEY_VALUE, class: 0, order: 14, name: "Attributes", json: "attributes", alt: "attributes" },
+    Fld { msg: M_EXPONENTIAL_HISTOGRAM_DATA_POINT_BUCKETS, num: 2, wire: 0, kind: K_U64, flags: F_REP, child: 0, class: 0, order: 1, name: "BucketCounts", json: "bucketCounts", alt: "bucket_counts" },
+    Fld { msg: M_EXPONENTIAL_HISTOGRAM_DATA_POINT_BUCKETS, num: 1, wire: 0, kind: K_SINT32, flags: 0, child: 0, class: 0, order: 2, name: "Offset", json: "offset", alt: "offset" },
+    Fld { msg: M_EXPORT_LOGS_PARTIAL_SUCCESS, num: 2, wire: 2, kind: K_STR, flags: 0, child: 0, class: 0, order: 1, name: "ErrorMessage", json: "errorMessage", alt: "error_message" },
+    Fld { msg: M_EXPORT_LOGS_PARTIAL_SUCCESS, num: 1, wire: 0, kind: K_I64, flags: 0, child: 0, class: 0, order: 2, name: "RejectedLogRecords", json: "rejectedLogRecords", alt: "rejected_log_records" },
+    Fld { msg: M_EXPORT_LOGS_SERVICE_RESPONSE, num: 1, wire: 2, kind: K_MSG, flags: F_ALWAYS, child: M_EXPORT_LOGS_PARTIAL_SUCCESS, class: 0, order: 1, name: "PartialSuccess", json: "partialSuccess", alt: "partial_success" },
+    Fld { msg: M_EXPORT_METRICS_PARTIAL_SUCCESS, num: 2, wire: 2, kind: K_STR, flags: 0, child: 0, class: 0, order: 1, name: "ErrorMessage", json: "errorMessage", alt: "error_message" },
+    Fld { msg: M_EXPORT_METRICS_PARTIAL_SUCCESS, num: 1, wire: 0, kind: K_I64, flags: 0, child: 0, class: 0, order: 2, name: "RejectedDataPoints", json: "rejectedDataPoints", alt: "rejected_data_points" },
+    Fld { msg: M_EXPORT_METRICS_SERVICE_RESPONSE, num: 1, wire: 2, kind: K_MSG, flags: F_ALWAYS, child: M_EXPORT_METRICS_PARTIAL_SUCCESS, class: 0, order: 1, name: "PartialSuccess", json: "partialSuccess", alt: "partial_success" },
+    Fld { msg: M_EXPORT_PROFILES_PARTIAL_SUCCESS, num: 2, wire: 2, kind: K_STR, flags: 0, child: 0, class: 0, order: 1, name: "ErrorMessage", json: "errorMessage", alt: "error_message" },
+    Fld { msg: M_EXPORT_PROFILES_PARTIAL_SUCCESS, num: 1, wire: 0, kind: K_I64, flags: 0, child: 0, class: 0, order: 2, name: "RejectedProfiles", json: "rejectedProfiles", alt: "rejected_profiles" },
+    Fld { msg: M_EXPORT_PROFILES_SERVICE_RESPONSE, num: 1, wire: 2, kind: K_MSG, flags: F_ALWAYS, child: M_EXPORT_PROFILES_PARTIAL_SUCCESS, class: 0, order: 1, name: "PartialSuccess", json: "partialSuccess", alt: "partial_success" },
+    Fld { msg: M_EXPORT_TRACE_PARTIAL_SUCCESS, num: 2, wire: 2, kind: K_STR, flags: 0, child: 0, class: 0, order: 1, name: "ErrorMessage", json: "errorMessage", alt: "error_message" },
+    Fld { msg: M_EXPORT_TRACE_PARTIAL_SUCCESS, num: 1, wire: 0, kind: K_I64, flags: 0, child: 0, class: 0, order: 2, name: "RejectedSpans", json: "rejectedSpans", alt: "rejected_spans" },
+    Fld { msg: M_EXPORT_TRACE_SERVICE_RESPONSE, num: 1, wire: 2, kind: K_MSG, flags: F_ALWAYS, child: M_EXPORT_TRACE_PARTIAL_SUCCESS, class: 0, order: 1, name: "PartialSuccess", json: "partialSuccess", alt: "partial_success" },
+    Fld { msg: M_FUNCTION, num: 4, wire: 0, kind: K_I64, flags: 0, child: 0, class: 0, order: 1, name: "StartLine", json: "startLine", alt: "start_line" },
+    Fld { msg: M_FUNCTION, num: 3, wire: 0, kind: K_I32, flags: 0, child: 0, class: 0, order: 2, name: "FilenameStrindex", json: "filenameStrindex", alt: "filename_strindex" },
+    Fld { msg: M_FUNCTION, num: 2, wire: 0, kind: K_I32, flags: 0, child: 0, class: 0, order: 3, name: "SystemNameStrindex", json: "systemNameStrindex", alt: "system_name_strindex" },
+    Fld { msg: M_FUNCTION, num: 1, wire: 0, kind: K_I32, flags: 0, child: 0, class: 0, order: 4, name: "NameStrindex", json: "nameStrindex", alt: "name_strindex" },
+    Fld { msg: M_GAUGE, num: 1, wire: 2, kind: K_MSG, flags: F_REP, child: M_NUMBER_DATA_POINT, class: 1, order: 1, name: "DataPoints", json: "dataPoints", alt: "data_points" },
+    Fld { msg: M_HISTOGRAM, num: 2, wire: 0, kind: K_ENUM, flags: 0, child: E_AGGREGATION_TEMPORALITY, class: 0, order: 1, name: "AggregationTemporality", json: "aggregationTemporality", alt: "aggregation_temporality" },
+    Fld { msg: M_HISTOGRAM, num: 1, wire: 2, kind: K_MSG, flags: F_REP, child: M_HISTOGRAM_DATA_POINT, class: 1, order: 2, name: "DataPoints", json: "dataPoints", alt: "data_points" },
+    Fld { msg: M_HISTOGRAM_DATA_POINT, num: 12, wire: 1, kind: K_DOUBLE, flags: F_OPT, child: 0, class: 0, order: 1, name: "Max", json: "max", alt: "max" },
+    Fld { msg: M_HISTOGRAM_DATA_POINT, num: 11, wire: 1, kind: K_DOUBLE, flags: F_OPT, child: 0, class: 0, order: 2, name: "Min", json: "min", alt: "min" },
+    Fld { msg: M_HISTOGRAM_DATA_POINT, num: 10, wire: 0, kind: K_U32, flags: 0, child: 0, class: 0, order: 3, name: "Flags", json: "flags", alt: "flags" },
+    Fld { msg: M_HISTOGRAM_DATA_POINT, num: 8, wire: 2, kind: K_MSG, flags: F_REP, child: M_EXEMPLAR, class: 0, order: 4, name: "Exemplars", json: "exemplars", alt: "exemplars" },
+    Fld { msg: M_HISTOGRAM_DATA_POINT, num: 7, wire: 1, kind: K_DOUBLE, flags: F_REP | F_REPLACE, child: 0, class: 0, order: 5, name: "ExplicitBounds", json: "explicitBounds", alt: "explicit_bounds" },
+    Fld { msg: M_HISTOGRAM_DATA_POINT, num: 6, wire: 1, kind: K_FIX64, flags: F_REP | F_REPLACE, child: 0, class: 0, order: 6, name: "BucketCounts", json: "bucketCounts", alt: "bucket_counts" },
+    Fld { msg: M_HISTOGRAM_DATA_POINT, num: 5, wire: 1, kind: K_DOUBLE, flags: F_OPT, child: 0, class: 0, order: 7, name: "Sum", json: "sum", alt: "sum" },
+    Fld { msg: M_HISTOGRAM_DATA_POINT, num: 4, wire: 1, kind: K_FIX64, flags: 0, child: 0, class: 0, order: 8, name: "Count", json: "count", alt: "count" },
+    Fld { msg: M_HISTOGRAM_DATA_POINT, num: 3, wire: 1, kind: K_FIX64, flags: 0, child: 0, class: 0, order: 9, name: "TimeUnixNano", json: "timeUnixNano", alt: "time_unix_nano" },
+    Fld { msg: M_HISTOGRAM_DATA_POINT, num: 2, wire: 1, kind: K_FIX64, flags: 0, child: 0, class: 0, order: 10, name: "StartTimeUnixNano", json: "startTimeUnixNano", alt: "start_time_unix_nano" },
+    Fld { msg: M_HISTOGRAM_DATA_POINT, num: 9, wire: 2, kind: K_MSG, flags: F_REP, child: M_KEY_VALUE, class: 0, order: 11, name: "Attributes", json: "attributes", alt: "attributes" },
+    Fld { msg: M_INSTRUMENTATION_SCOPE, num: 4, wire: 0, kind: K_U32, flags: 0, child: 0, class: 0, order: 1, name: "DroppedAttributesCount", json: "droppedAttributesCount", alt: "dropped_attributes_count" },
+    Fld { msg: M_INSTRUMENTATION_SCOPE, num: 3, wire: 2, kind: K_MSG, flags: F_REP, child: M_KEY_VALUE, class: 0, order: 2, name: "Attributes", json: "attributes", alt: "attributes" },
+    Fld { msg: M_INSTRUMENTATION_SCOPE, num: 2, wire: 2, kind: K_STR, flags: 0, child: 0, class: 0, order: 3, name: "Version", json: "version", alt: "version" },
+    Fld { msg: M_INSTRUMENTATION_SCOPE, num: 1, wire: 2, kind: K_STR, flags: 0, child: 0, class: 0, order: 4, name: "Name", json: "name", alt: "name" },
+    Fld { msg: M_KEY_VALUE_AND_UNIT, num: 3, wire: 0, kind: K_I32, flags: 0, child: 0, class: 0, order: 1, name: "UnitStrindex", json: "unitStrindex", alt: "unit_strindex" },
+    Fld { msg: M_KEY_VALUE_AND_UNIT, num: 2, wire: 2, kind: K_MSG, flags: F_ALWAYS, child: M_ANY_VALUE, class: 0, order: 2, name: "Value", json: "value", alt: "value" },
+    Fld { msg: M_KEY_VALUE_AND_UNIT, num: 1, wire: 0, kind: K_I32, flags: 0, child: 0, class: 0, order: 3, name: "KeyStrindex", json: "keyStrindex", alt: "key_strindex" },
+    Fld { msg: M_LINE, num: 3, wire: 0, kind: K_I64, flags: 0, child: 0, class: 0, order: 1, name: "Column", json: "column", alt: "column" },
+    Fld { msg: M_LINE, num: 2, wire: 0, kind: K_I64, flags: 0, child: 0, class: 0, order: 2, name: "Line", json: "line", alt: "line" },
+    Fld { msg: M_LINE, num: 1, wire: 0, kind: K_I32, flags: 0, child: 0, class: 0, order: 3, name: "FunctionIndex", json: "functionIndex", alt: "function_index" },
+    Fld { msg: M_LINK, num: 2, wire: 2, kind: K_ID8, flags: F_ALWAYS, child: 0, class: 0, order: 1, name: "SpanId", json: "spanId", alt: "span_id" },
+    Fld { msg: M_LINK, num: 1, wire: 2, kind: K_ID16, flags: F_ALWAYS, child: 0, class: 0, order: 2, name: "TraceId", json: "traceId", alt: "trace_id" },
+    Fld { msg: M_LOCATION, num: 4, wire: 0, kind: K_I32, flags: F_REP, child: 0, class: 0, order: 1, name: "AttributeIndices", json: "attributeIndices", alt: "attribute_indices" },
+    Fld { msg: M_LOCATION, num: 3, wire: 2, kind: K_MSG, flags: F_REP, child: M_LINE, class: 0, order: 2, name: "Lines", json: "lines", alt: "lines" },
+    Fld { msg: M_LOCATION, num: 2, wire: 0, kind: K_U64, flags: 0, child: 0, class: 0, order: 3, name: "Address", json: "address", alt: "address" },
+    Fld { msg: M_LOCATION, num: 1, wire: 0, kind: K_I32, flags: 0, child: 0, class: 0, order: 4, name: "MappingIndex", json: "mappingIndex", alt: "mapping_index" },
+    Fld { msg: M_LOG_RECORD, num: 12, wire: 2, kind: K_STR, flags: 0, child: 0, class: 0, order: 1, name: "EventName", json: "eventName", alt: "event_name" },
+    Fld { msg: M_LOG_RECORD, num: 10, wire: 2, kind: K_ID8, flags: F_ALWAYS, child: 0, class: 0, order: 2, name: "SpanId", json: "spanId", alt: "span_id" },
+    Fld { msg: M_LOG_RECORD, num: 9, wire: 2, kind: K_ID16, flags: F_ALWAYS, child: 0, class: 0, order: 3, name: "TraceId", json: "traceId", alt: "trace_id" },
+    Fld { msg: M_LOG_RECORD, num: 8, wire: 5, kind: K_FIX32, flags: 0, child: 0, class: 0, order: 4, name: "Flags", json: "flags", alt: "flags" },
+    Fld { msg: M_LOG_RECORD, num: 7, wire: 0, kind: K_U32, flags: 0, child: 0, class: 0, order: 5, name: "DroppedAttributesCount", json: "droppedAttributesCount", alt: "dropped_attributes_count" },
+    Fld { msg: M_LOG_RECORD, num: 6, wire: 2, kind: K_MSG, flags: F_REP, child: M_KEY_VALUE, class: 0, order: 6, name: "Attributes", json: "attributes", alt: "attributes" },
+    Fld { msg: M_LOG_RECORD, num: 5, wire: 2, kind: K_MSG, flags: F_ALWAYS, child: M_ANY_VALUE, class: 0, order: 7, name: "Body", json: "body", alt: "body" },
+    Fld { msg: M_LOG_RECORD, num: 3, wire: 2, kind: K_STR, flags: 0, child: 0, class: 0, order: 8, name: "SeverityText", json: "severityText", alt: "severity_text" },
+    Fld { msg: M_LOG_RECORD, num: 2, wire: 0, kind: K_ENUM, flags: 0, child: E_SEVERITY_NUMBER, class: 0, order: 9, name: "SeverityNumber", json: "severityNumber", alt: "severity_number" },
+    Fld { msg: M_LOG_RECORD, num: 11, wire: 1, kind: K_FIX64, flags: 0, child: 0, class: 0, order: 10, name: "ObservedTimeUnixNano", json: "observedTimeUnixNano", alt: "observed_time_unix_nano" },
+    Fld { msg: M_LOG_RECORD, num: 1, wire: 1, kind: K_FIX64, flags: 0, child: 0, class: 0, order: 11, name: "TimeUnixNano", json: "timeUnixNano", alt: "time_unix_nano" },
+    Fld { msg: M_MAPPING, num: 5, wire: 0, kind: K_I32, flags: F_REP, child: 0, class: 0, order: 1, name: "AttributeIndices", json: "attributeIndices", alt: "attribute_indices" },
+    Fld { msg: M_MAPPING, num: 4, wire: 0, kind: K_I32, flags: 0, child: 0, class: 0, order: 2, name: "FilenameStrindex", json: "filenameStrindex", alt: "filename_strindex" },
+    Fld { msg: M_MAPPING, num: 3, wire: 0, kind: K_U64, flags: 0, child: 0, class: 0, order: 3, name: "FileOffset", json: "fileOffset", alt: "file_offset" },
+    Fld { msg: M_MAPPING, num: 2, wire: 0, kind: K_U64, flags: 0, child: 0, class: 0, order: 4, name: "MemoryLimit", json: "memoryLimit", alt: "memory_limit" },
+    Fld { msg: M_MAPPING, num: 1, wire: 0, kind: K_U64, flags: 0, child: 0, class: 0, order: 5, name: "MemoryStart", json: "memoryStart", alt: "memory_start" },
+    Fld { msg: M_METRIC, num: 12, wire: 2, kind: K_MSG, flags: F_REP, child: M_KEY_VALUE, class: 0, order: 1, name: "Metadata", json: "metadata", alt: "metadata" },
+    Fld { msg: M_METRIC, num: 11, wire: 2, kind: K_MSG, flags: F_ONEOF, child: M_SUMMARY, class: 0, order: 2, name: "Summary", json: "summary", alt: "summary" },
+    Fld { msg: M_METRIC, num: 10, wire: 2, kind: K_MSG, flags: F_ONEOF, child: M_EXPONENTIAL_HISTOGRAM, class: 0, order: 2, name: "ExponentialHistogram", json: "exponentialHistogram", alt: "exponential_histogram" },
+    Fld { msg: M_METRIC, num: 9, wire: 2, kind: K_MSG, flags: F_ONEOF, child: M_HISTOGRAM, class: 0, order: 2, name: "Histogram", json: "histogram", alt: "histogram" },
+    Fld { msg: M_METRIC, num: 7, wire: 2, kind: K_MSG, flags: F_ONEOF, child: M_SUM, class: 0, order: 2, name: "Sum", json: "sum", alt: "sum" },
+    Fld { msg: M_METRIC, num: 5, wire: 2, kind: K_MSG, flags: F_ONEOF, child: M_GAUGE, class: 0, order: 2, name: "Gauge", json: "gauge", alt: "gauge" },
+    Fld { msg: M_METRIC, num: 3, wire: 2, kind: K_STR, flags: 0, child: 0, class: 0, order: 3, name: "Unit", json: "unit", alt: "unit" },
+    Fld { msg: M_METRIC, num: 2, wire: 2, kind: K_STR, flags: 0, child: 0, class: 0, order: 4, name: "Description", json: "description", alt: "description" },
+    Fld { msg: M_METRIC, num: 1, wire: 2, kind: K_STR, flags: 0, child: 0, class: 0, order: 5, name: "Name", json: "name", alt: "name" },
+    Fld { msg: M_NUMBER_DATA_POINT, num: 8, wire: 0, kind: K_U32, flags: 0, child: 0, class: 0, order: 1, name: "Flags", json: "flags", alt: "flags" },
+    Fld { msg: M_NUMBER_DATA_POINT, num: 5, wire: 2, kind: K_MSG, flags: F_REP, child: M_EXEMPLAR, class: 0, order: 2, name: "Exemplars", json: "exemplars", alt: "exemplars" },
+    Fld { msg: M_NUMBER_DATA_POINT, num: 6, wire: 1, kind: K_SFIX64, flags: F_ONEOF, child: 0, class: 0, order: 3, name: "AsInt", json: "asInt", alt: "as_int" },
+    Fld { msg: M_NUMBER_DATA_POINT, num: 4, wire: 1, kind: K_DOUBLE, flags: F_ONEOF, child: 0, class: 0, order: 3, name: "AsDouble", json: "asDouble", alt: "as_double" },
+    Fld { msg: M_NUMBER_DATA_POINT, num: 3, wire: 1, kind: K_FIX64, flags: 0, child: 0, class: 0, order: 4, name: "TimeUnixNano", json: "timeUnixNano", alt: "time_unix_nano" },
+    Fld { msg: M_NUMBER_DATA_POINT, num: 2, wire: 1, kind: K_FIX64, flags: 0, child: 0, class: 0, order: 5, name: "StartTimeUnixNano", json: "startTimeUnixNano", alt: "start_time_unix_nano" },
+    Fld { msg: M_NUMBER_DATA_POINT, num: 7, wire: 2, kind: K_MSG, flags: F_REP, child: M_KEY_VALUE, class: 0, order: 6, name: "Attributes", json: "attributes", alt: "attributes" },
+    Fld { msg: M_PROFILE, num: 11, wire: 0, kind: K_I32, flags: F_REP, child: 0, class: 0, order: 1, name: "AttributeIndices", json: "attributeIndices", alt: "attribute_indices" },
+    Fld { msg: M_PROFILE, num: 10, wire: 2, kind: K_BYTES, flags: 0, child: 0, class: 0, order: 2, name: "OriginalPayload", json: "originalPayload", alt: "original_payload" },
+    Fld { msg: M_PROFILE, num: 9, wire: 2, kind: K_STR, flags: 0, child: 0, class: 0, order: 3, name: "OriginalPayloadFormat", json: "originalPayloadFormat", alt: "original_payload_format" },
+    Fld { msg: M_PROFILE, num: 8, wire: 0, kind: K_U32, flags: 0, child: 0, class: 0, order: 4, name: "DroppedAttributesCount", json: "droppedAttributesCount", alt: "dropped_attributes_count" },
+    Fld { msg: M_PROFILE, num: 7, wire: 2, kind: K_IDP, flags: F_ALWAYS, child: 0, class: 0, order: 5, name: "ProfileId", json: "profileId", alt: "profile_id" },
+    Fld { msg: M_PROFILE, num: 6, wire: 0, kind: K_I64, flags: 0, child: 0, class: 0, order: 6, name: "Period", json: "period", alt: "period" },
+    Fld { msg: M_PROFILE, num: 5, wire: 2, kind: K_MSG, flags: F_ALWAYS, child: M_VALUE_TYPE, class: 0, order: 7, name: "PeriodType", json: "periodType", alt: "period_type" },
+    Fld { msg: M_PROFILE, num: 4, wire: 0, kind: K_U64, flags: 0, child: 0, class: 0, order: 8, name: "DurationNano", json: "durationNano", alt: "duration_nano" },
+    Fld { msg: M_PROFILE, num: 3, wire: 1, kind: K_FIX64, flags: 0, child: 0, class: 0, order: 9, name: "TimeUnixNano", json: "timeUnixNano", alt: "time_unix_nano" },
+    Fld { msg: M_PROFILE, num: 2, wire: 2, kind: K_MSG, flags: F_REP, child: M_SAMPLE, class: 1, order: 10, name: "Samples", json: "samples", alt: "samples" },
+    Fld { msg: M_PROFILE, num: 1, wire: 2, kind: K_MSG, flags: F_ALWAYS, child: M_VALUE_TYPE, class: 0, order: 11, name: "SampleType", json: "sampleType", alt: "sample_type" },
+    Fld { msg: M_PROFILES_DICTIONARY, num: 7, wire: 2, kind: K_MSG, flags: F_REP, child: M_STACK, class: 0, order: 1, name: "StackTable", json: "stackTable", alt: "stack_table" },
+    Fld { msg: M_PROFILES_DICTIONARY, num: 6, wire: 2, kind: K_MSG, flags: F_REP, child: M_KEY_VALUE_AND_UNIT, class: 0, order: 2, name: "AttributeTable", json: "attributeTable", alt: "attribute_table" },
+    Fld { msg: M_PROFILES_DICTIONARY, num: 5, wire: 2, kind: K_STR, flags: F_REP, child: 0, class: 0, order: 3, name: "StringTable", json: "stringTable", alt: "string_table" },
+    Fld { msg: M_PROFILES_DICTIONARY, num: 4, wire: 2, kind: K_MSG, flags: F_REP, child: M_LINK, class: 0, order: 4, name: "LinkTable", json: "linkTable", alt: "link_table" },
+    Fld { msg: M_PROFILES_DICTIONARY, num: 3, wire: 2, kind: K_MSG, flags: F_REP, child: M_FUNCTION, class: 0, order: 5, name: "FunctionTable", json: "functionTable", alt: "function_table" },
+    Fld { msg: M_PROFILES_DICTIONARY, num: 2, wire: 2, kind: K_MSG, flags: F_REP, child: M_LOCATION, class: 0, order: 6, name: "LocationTable", json: "locationTable", alt: "location_table" },
+    Fld { msg: M_PROFILES_DICTIONARY, num: 1, wire: 2, kind: K_MSG, flags: F_REP, child: M_MAPPING, class: 0, order: 7, name: "MappingTable", json: "mappingTable", alt: "mapping_table" },
+    Fld { msg: M_RESOURCE, num: 3, wire: 2, kind: K_MSG, flags: F_REP, child: M_ENTITY_REF, class: 0, order: 1, name: "EntityRefs", json: "entityRefs", alt: "entity_refs" },
+    Fld { msg: M_RESOURCE, num: 2, wire: 0, kind: K_U32, flags: 0, child: 0, class: 0, order: 2, name: "DroppedAttributesCount", json: "droppedAttributesCount", alt: "dropped_attributes_count" },
+    Fld { msg: M_RESOURCE, num: 1, wire: 2, kind: K_MSG, flags: F_REP, child: M_KEY_VALUE, class: 0, order: 3, name: "Attributes", json: "attributes", alt: "attributes" },
+    Fld { msg: M_RESOURCE_LOGS, num: 1000, wire: 2, kind: K_MSG, flags: F_REP, child: M_SCOPE_LOGS, class: 0, order: 1, name: "DeprecatedScopeLogs", json: "deprecatedScopeLogs", alt: "deprecated_scope_logs" },
+    Fld { msg: M_RESOURCE_LOGS, num: 3, wire: 2, kind: K_STR, flags: 0, child: 0, class: 0, order: 2, name: "SchemaUrl", json: "schemaUrl", alt: "schema_url" },
+    Fld { msg: M_RESOURCE_LOGS, num: 2, wire: 2, kind: K_MSG, flags: F_REP, child: M_SCOPE_LOGS, class: 0, order: 3, name: "ScopeLogs", json: "scopeLogs", alt: "scope_logs" },
+    Fld { msg: M_RESOURCE_LOGS, num: 1, wire: 2, kind: K_MSG, flags: F_ALWAYS, child: M_RESOURCE, class: 0, order: 4, name: "Resource", json: "resource", alt: "resource" },
+    Fld { msg: M_RESOURCE_METRICS, num: 1000, wire: 2, kind: K_MSG, flags: F_REP, child: M_SCOPE_METRICS, class: 0, order: 1, name: "DeprecatedScopeMetrics", json: "deprecatedScopeMetrics", alt: "deprecated_scope_metrics" },
+    Fld { msg: M_RESOURCE_METRICS, num: 3, wire: 2, kind: K_STR, flags: 0, child: 0, class: 0, order: 2, name: "SchemaUrl", json: "schemaUrl", alt: "schema_url" },
+    Fld { msg: M_RESOURCE_METRICS, num: 2, wire: 2, kind: K_MSG, flags: F_REP, child: M_SCOPE_METRICS, class: 0, order: 3, name: "ScopeMetrics", json: "scopeMetrics", alt: "scope_metrics" },
+    Fld { msg: M_RESOURCE_METRICS, num: 1, wire: 2, kind: K_MSG, flags: F_ALWAYS, child: M_RESOURCE, class: 0, order: 4, name: "Resource", json: "resource", alt: "resource" },
+    Fld { msg: M_RESOURCE_PROFILES, num: 3, wire: 2, kind: K_STR, flags: 0, child: 0, class: 0, order: 1, name: "SchemaUrl", json: "schemaUrl", alt: "schema_url" },
+    Fld { msg: M_RESOURCE_PROFILES, num: 2, wire: 2, kind: K_MSG, flags: F_REP, child: M_SCOPE_PROFILES, class: 0, order: 2, name: "ScopeProfiles", json: "scopeProfiles", alt: "scope_profiles" },
+    Fld { msg: M_RESOURCE_PROFILES, num: 1, wire: 2, kind: K_MSG, flags: F_ALWAYS, child: M_RESOURCE, class: 0, order: 3, name: "Resource", json: "resource", alt: "resource" },
+    Fld { msg: M_RESOURCE_SPANS, num: 1000, wire: 2, kind: K_MSG, flags: F_REP, child: M_SCOPE_SPANS, class: 0, order: 1, name: "DeprecatedScopeSpans", json: "deprecatedScopeSpans", alt: "deprecated_scope_spans" },
+    Fld { msg: M_RESOURCE_SPANS, num: 3, wire: 2, kind: K_STR, flags: 0, child: 0, class: 0, order: 2, name: "SchemaUrl", json: "schemaUrl", alt: "schema_url" },
+    Fld { msg: M_RESOURCE_SPANS, num: 2, wire: 2, kind: K_MSG, flags: F_REP, child: M_SCOPE_SPANS, class: 0, order: 3, name: "ScopeSpans", json: "scopeSpans", alt: "scope_spans" },
+    Fld { msg: M_RESOURCE_SPANS, num: 1, wire: 2, kind: K_MSG, flags: F_ALWAYS, child: M_RESOURCE, class: 0, order: 4, name: "Resource", json: "resource", alt: "resource" },
+    Fld { msg: M_SAMPLE, num: 5, wire: 1, kind: K_FIX64, flags: F_REP | F_REPLACE, child: 0, class: 0, order: 1, name: "TimestampsUnixNano", json: "timestampsUnixNano", alt: "timestamps_unix_nano" },
+    Fld { msg: M_SAMPLE, num: 4, wire: 0, kind: K_I64, flags: F_REP, child: 0, class: 0, order: 2, name: "Values", json: "values", alt: "values" },
+    Fld { msg: M_SAMPLE, num: 3, wire: 0, kind: K_I32, flags: 0, child: 0, class: 0, order: 3, name: "LinkIndex", json: "linkIndex", alt: "link_index" },
+    Fld { msg: M_SAMPLE, num: 2, wire: 0, kind: K_I32, flags: F_REP, child: 0, class: 0, order: 4, name: "AttributeIndices", json: "attributeIndices", alt: "attribute_indices" },
+    Fld { msg: M_SAMPLE, num: 1, wire: 0, kind: K_I32, flags: 0, child: 0, class: 0, order: 5, name: "StackIndex", json: "stackIndex", alt: "stack_index" },
+    Fld { msg: M_SCOPE_LOGS, num: 3, wire: 2, kind: K_STR, flags: 0, child: 0, class: 0, order: 1, name: "SchemaUrl", json: "schemaUrl", alt: "schema_url" },
+    Fld { msg: M_SCOPE_LOGS, num: 2, wire: 2, kind: K_MSG, flags: F_REP, child: M_LOG_RECORD, class: 1, order: 2, name: "LogRecords", json: "logRecords", alt: "log_records" },
+    Fld { msg: M_SCOPE_LOGS, num: 1, wire: 2, kind: K_MSG, flags: F_ALWAYS, child: M_INSTRUMENTATION_SCOPE, class: 0, order: 3, name: "Scope", json: "scope", alt: "scope" },
+    Fld { msg: M_SCOPE_METRICS, num: 3, wire: 2, kind: K_STR, flags: 0, child: 0, class: 0, order: 1, name: "SchemaUrl", json: "schemaUrl", alt: "schema_url" },
+    Fld { msg: M_SCOPE_METRICS, num: 2, wire: 2, kind: K_MSG, flags: F_REP, child: M_METRIC, class: 2, order: 2, name: "Metrics", json: "metrics", alt: "metrics" },
+    Fld { msg: M_SCOPE_METRICS, num: 1, wire: 2, kind: K_MSG, flags: F_ALWAYS, child: M_INSTRUMENTATION_SCOPE, class: 0, order: 3, name: "Scope", json: "scope", alt: "scope" },
+    Fld { msg: M_SCOPE_PROFILES, num: 3, wire: 2, kind: K_STR, flags: 0, child: 0, class: 0, order: 1, name: "SchemaUrl", json: "schemaUrl", alt: "schema_url" },
+    Fld { msg: M_SCOPE_PROFILES, num: 2, wire: 2, kind: K_MSG, flags: F_REP, child: M_PROFILE, class: 2, order: 2, name: "Profiles", json: "profiles", alt: "profiles" },
+    Fld { msg: M_SCOPE_PROFILES, num: 1, wire: 2, kind: K_MSG, flags: F_ALWAYS, child: M_INSTRUMENTATION_SCOPE, class: 0, order: 3, name: "Scope", json: "scope", alt: "scope" },
+    Fld { msg: M_SCOPE_SPANS, num: 3, wire: 2, kind: K_STR, flags: 0, child: 0, class: 0, order: 1, name: "SchemaUrl", json: "schemaUrl", alt: "schema_url" },
+    Fld { msg: M_SCOPE_SPANS, num: 2, wire: 2, kind: K_MSG, flags: F_REP, child: M_SPAN, class: 1, order: 2, name: "Spans", json: "spans", alt: "spans" },
+    Fld { msg: M_SCOPE_SPANS, num: 1, wire: 2, kind: K_MSG, flags: F_ALWAYS, child: M_INSTRUMENTATION_SCOPE, class: 0, order: 3, name: "Scope", json: "scope", alt: "scope" },
+    Fld { msg: M_SPAN, num: 15, wire: 2, kind: K_MSG, flags: F_ALWAYS, child: M_STATUS, class: 0, order: 1, name: "Status", json: "status", alt: "status" },
+    Fld { msg: M_SPAN, num: 14, wire: 0, kind: K_U32, flags: 0, child: 0, class: 0, order: 2, name: "DroppedLinksCount", json: "droppedLinksCount", alt: "dropped_links_count" },
+    Fld { msg: M_SPAN, num: 13, wire: 2, kind: K_MSG, flags: F_REP, child: M_SPAN_LINK, class: 0, order: 3, name: "Links", json: "links", alt: "links" },
+    Fld { msg: M_SPAN, num: 12, wire: 0, kind: K_U32, flags: 0, child: 0, class: 0, order: 4, name: "DroppedEventsCount", json: "droppedEventsCount", alt: "dropped_events_count" },
+    Fld { msg: M_SPAN, num: 11, wire: 2, kind: K_MSG, flags: F_REP, child: M_SPAN_EVENT, class: 0, order: 5, name: "Events", json: "events", alt: "events" },
+    Fld { msg: M_SPAN, num: 10, wire: 0, kind: K_U32, flags: 0, child: 0, class: 0, order: 6, name: "DroppedAttributesCount", json: "droppedAttributesCount", alt: "dropped_attributes_count" },
+    Fld { msg: M_SPAN, num: 9, wire: 2, kind: K_MSG, flags: F_REP, child: M_KEY_VALUE, class: 0, order: 7, name: "Attributes", json: "attributes", alt: "attributes" },
+    Fld { msg: M_SPAN, num: 8, wire: 1, kind: K_FIX64, flags: 0, child: 0, class: 0, order: 8, name: "EndTimeUnixNano", json: "endTimeUnixNano", alt: "end_time_unix_nano" },
+    Fld { msg: M_SPAN, num: 7, wire: 1, kind: K_FIX64, flags: 0, child: 0, class: 0, order: 9, name: "StartTimeUnixNano", json: "startTimeUnixNano", alt: "start_time_unix_nano" },
+    Fld { msg: M_SPAN, num: 6, wire: 0, kind: K_ENUM, flags: 0, child: E_SPAN_KIND, class: 0, order: 10, name: "Kind", json: "kind", alt: "kind" },
+    Fld { msg: M_SPAN, num: 5, wire: 2, kind: K_STR, flags: 0, child: 0, class: 0, order: 11, name: "Name", json: "name", alt: "name" },
+    Fld { msg: M_SPAN, num: 16, wire: 5, kind: K_FIX32, flags: 0, child: 0, class: 0, order: 12, name: "Flags", json: "flags", alt: "flags" },
+    Fld { msg: M_SPAN, num: 4, wire: 2, kind: K_ID8, flags: F_ALWAYS, child: 0, class: 0, order: 13, name: "ParentSpanId", json: "parentSpanId", alt: "parent_span_id" },
+    Fld { msg: M_SPAN, num: 3, wire: 2, kind: K_STR, flags: 0, child: 0, class: 0, order: 14, name: "TraceState", json: "traceState", alt: "trace_state" },
+    Fld { msg: M_SPAN, num: 2, wire: 2, kind: K_ID8, flags: F_ALWAYS, child: 0, class: 0, order: 15, name: "SpanId", json: "spanId", alt: "span_id" },
+    Fld { msg: M_SPAN, num: 1, wire: 2, kind: K_ID16, flags: F_ALWAYS, child: 0, class: 0, order: 16, name: "TraceId", json: "traceId", alt: "trace_id" },
+    Fld { msg: M_SPAN_EVENT, num: 4, wire: 0, kind: K_U32, flags: 0, child: 0, class: 0, order: 1, name: "DroppedAttributesCount", json: "droppedAttributesCount", alt: "dropped_attributes_count" },
+    Fld { msg: M_SPAN_EVENT, num: 3, wire: 2, kind: K_MSG, flags: F_REP, child: M_KEY_VALUE, class: 0, order: 2, name: "Attributes", json: "attributes", alt: "attributes" },
+    Fld { msg: M_SPAN_EVENT, num: 2, wire: 2, kind: K_STR, flags: 0, child: 0, class: 0, order: 3, name: "Name", json: "name", alt: "name" },
+    Fld { msg: M_SPAN_EVENT, num: 1, wire: 1, kind: K_FIX64, flags: 0, child: 0, class: 0, order: 4, name: "TimeUnixNano", json: "timeUnixNano", alt: "time_unix_nano" },
+    Fld { msg: M_SPAN_LINK, num: 6, wire: 5, kind: K_FIX32, flags: 0, child: 0, class: 0, order: 1, name: "Flags", json: "flags", alt: "flags" },
+    Fld { msg: M_SPAN_LINK, num: 5, wire: 0, kind: K_U32, flags: 0, child: 0, class: 0, order: 2, name: "DroppedAttributesCount", json: "droppedAttributesCount", alt: "dropped_attributes_count" },
+    Fld { msg: M_SPAN_LINK, num: 4, wire: 2, kind: K_MSG, flags: F_REP, child: M_KEY_VALUE, class: 0, order: 3, name: "Attributes", json: "attributes", alt: "attributes" },
+    Fld { msg: M_SPAN_LINK, num: 3, wire: 2, kind: K_STR, flags: 0, child: 0, class: 0, order: 4, name: "TraceState", json: "traceState", alt: "trace_state" },
+    Fld { msg: M_SPAN_LINK, num: 2, wire: 2, kind: K_ID8, flags: F_ALWAYS, child: 0, class: 0, order: 5, name: "SpanId", json: "spanId", alt: "span_id" },
+    Fld { msg: M_SPAN_LINK, num: 1, wire: 2, kind: K_ID16, flags: F_ALWAYS, child: 0, class: 0, order: 6, name: "TraceId", json: "traceId", alt: "trace_id" },
+    Fld { msg: M_STACK, num: 1, wire: 0, kind: K_I32, flags: F_REP, child: 0, class: 0, order: 1, name: "LocationIndices", json: "locationIndices", alt: "location_indices" },
+    Fld { msg: M_STATUS, num: 3, wire: 0, kind: K_ENUM, flags: 0, child: E_STATUS_CODE, class: 0, order: 1, name: "Code", json: "code", alt: "code" },
+    Fld { msg: M_STATUS, num: 2, wire: 2, kind: K_STR, flags: 0, child: 0, class: 0, order: 2, name: "Message", json: "message", alt: "message" },
+    Fld { msg: M_SUM, num: 3, wire: 0, kind: K_BOOL, flags: 0, child: 0, class: 0, order: 1, name: "IsMonotonic", json: "isMonotonic", alt: "is_monotonic" },
+    Fld { msg: M_SUM, num: 2, wire: 0, kind: K_ENUM, flags: 0, child: E_AGGREGATION_TEMPORALITY, class: 0, order: 2, name: "AggregationTemporality", json: "aggregationTemporality", alt: "aggregation_temporality" },
+    Fld { msg: M_SUM, num: 1, wire: 2, kind: K_MSG, flags: F_REP, child: M_NUMBER_DATA_POINT, class: 1, order: 3, name: "DataPoints", json: "dataPoints", alt: "data_points" },
+    Fld { msg: M_SUMMARY, num: 1, wire: 2, kind: K_MSG, flags: F_REP, child: M_SUMMARY_DATA_POINT, class: 1, order: 1, name: "DataPoints", json: "dataPoints", alt: "data_points" },
+    Fld { msg: M_SUMMARY_DATA_POINT, num: 8, wire: 0, kind: K_U32, flags: 0, child: 0, class: 0, order: 1, name: "Flags", json: "flags", alt: "flags" },
+    Fld { msg: M_SUMMARY_DATA_POINT, num: 6, wire: 2, kind: K_MSG, flags: F_REP, child: M_SUMMARY_DATA_POINT_VALUE_AT_QUANTILE, class: 0, order: 2, name: "QuantileValues", json: "quantileValues", alt: "quantile_values" },
+    Fld { msg: M_SUMMARY_DATA_POINT, num: 5, wire: 1, kind: K_DOUBLE, flags: 0, child: 0, class: 0, order: 3, name: "Sum", json: "sum", alt: "sum" },
+    Fld { msg: M_SUMMARY_DATA_POINT, num: 4, wire: 1, kind: K_FIX64, flags: 0, child: 0, class: 0, order: 4, name: "Count", json: "count", alt: "count" },
+    Fld { msg: M_SUMMARY_DATA_POINT, num: 3, wire: 1, kind: K_FIX64, flags: 0, child: 0, class: 0, order: 5, name: "TimeUnixNano", json: "timeUnixNano", alt: "time_unix_nano" },
+    Fld { msg: M_SUMMARY_DATA_POINT, num: 2, wire: 1, kind: K_FIX64, flags: 0, child: 0, class: 0, order: 6, name: "StartTimeUnixNano", json: "startTimeUnixNano", alt: "start_time_unix_nano" },
+    Fld { msg: M_SUMMARY_DATA_POINT, num: 7, wire: 2, kind: K_MSG, flags: F_REP, child: M_KEY_VALUE, class: 0, order: 7, name: "Attributes", json: "attributes", alt: "attributes" },
+    Fld { msg: M_SUMMARY_DATA_POINT_VALUE_AT_QUANTILE, num: 2, wire: 1, kind: K_DOUBLE, flags: 0, child: 0, class: 0, order: 1, name: "Value", json: "value", alt: "value" },
+    Fld { msg: M_SUMMARY_DATA_POINT_VALUE_AT_QUANTILE, num: 1, wire: 1, kind: K_DOUBLE, flags: 0, child: 0, class: 0, order: 2, name: "Quantile", json: "quantile", alt: "quantile" },
+    Fld { msg: M_VALUE_TYPE, num: 2, wire: 0, kind: K_I32, flags: 0, child: 0, class: 0, order: 1, name: "UnitStrindex", json: "unitStrindex", alt: "unit_strindex" },
+    Fld { msg: M_VALUE_TYPE, num: 1, wire: 0, kind: K_I32, flags: 0, child: 0, class: 0, order: 2, name: "TypeStrindex", json: "typeStrindex", alt: "type_strindex" },
+]

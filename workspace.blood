@@ -1,0 +1,3 @@
+Workspace {
+    members: ["app", "pkgs/yamlv4", "pkgs/wire", "pkgs/otlp", "pkgs/zstdlevel"]
+}

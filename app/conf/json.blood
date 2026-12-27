@@ -1,0 +1,135 @@
+/// `encoding/json` output with a two-space indent, as `print-config --format json` writes it.
+namespace otelcol.conf
+
+pub fn to_json(a: Any) -> str fails { ConfErr } {
+    let out = ""
+    write_json(mut out, a, 0)?
+    out.push("\n")
+    out
+}
+
+fn indent(mut out: str, depth: u64) {
+    out.push("\n")
+    for _ in 0..depth { out.push("  ") }
+}
+
+pub fn json_string(mut out: str, s: str) {
+    out.push("\"")
+    for c in s.chars() {
+        match c {
+            34 => out.push("\\\""),
+            92 => out.push("\\\\"),
+            8 => out.push("\\b"),
+            9 => out.push("\\t"),
+            10 => out.push("\\n"),
+            12 => out.push("\\f"),
+            13 => out.push("\\r"),
+            _ => {
+                if c < 32 || c == '<' || c == '>' || c == '&' || c == 0x2028 || c == 0x2029 {
+                    let code: u32 = c
+                    out.push("\\u")
+                    out.push_hex_u64(code.to_u64(), 4)
+                } else {
+                    out.push_scalar(c)
+                }
+            },
+        }
+    }
+    out.push("\"")
+}
+
+pub fn json_float(x: f64) -> str {
+    let size = x.abs()
+    if size != 0.0 && size < 1e-6 { return tight_exponent(shortest(x, 21)) }
+    if size >= 1e21 { return shortest(x, 21) }
+    plain_float(x)
+}
+
+/// `e-09` is written `e-9`.
+fn tight_exponent(s: str) -> str {
+    let n = s.len()
+    if n >= 4 && s.byte(n - 4) == 'e' && s.byte(n - 3) == '-' && s.byte(n - 2) == '0' {
+        return "${cut(s, 0, n - 2)}${cut(s, n - 1, n)}"
+    }
+    s.clone()
+}
+
+/// Shortest digits without an exponent.
+fn plain_float(x: f64) -> str {
+    let s = shortest(x, 21)
+    if !s.contains("e") { return s }
+    // Only magnitudes in [1e-6, 1e-4) still carry an exponent here.
+    let neg = s.starts_with("-")
+    let mantissa = cut(s, if neg { 1 } else { 0 }, s.find("e") ?? 0).replace(".", "")
+    let exp = std.num.parse_i64(cut(s, (s.find("e-") ?? 0) + 2, s.len())) ?? 1
+    let zeros = std.text.repeat("0", (exp - 1).to_u64())
+    if neg { "-0.$zeros$mantissa" } else { "0.$zeros$mantissa" }
+}
+
+fn write_json(mut out: str, a: Any, depth: u64) fails { ConfErr } {
+    match a {
+        .Nil => out.push("null"),
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Int(n) | .Int64(n) | .Duration(n) => out.push_i64(n),
+        .Uint64(n) => out.push_u64(n),
+        .Float(x) => {
+            if !x.is_finite() { fail bad("json: unsupported value: ${float_v(x)}") }
+            out.push(json_float(x))
+        },
+        .Str(s) => json_string(mut out, s),
+        .Time(t) => {
+            out.push("\"")
+            out.push(t.rfc3339())
+            out.push("\"")
+        },
+        .List { nil, items } => {
+            if nil {
+                out.push("null")
+                return
+            }
+            if items.len() == 0 {
+                out.push("[]")
+                return
+            }
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                indent(mut out, depth + 1)
+                write_json(mut out, items[i], depth + 1)?
+            }
+            indent(mut out, depth)
+            out.push("]")
+        },
+        .Map { nil, items } => {
+            if nil {
+                out.push("null")
+                return
+            }
+            if items.len() == 0 {
+                out.push("{}")
+                return
+            }
+            out.push("{")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                indent(mut out, depth + 1)
+                json_string(mut out, items[i].key)
+                out.push(": ")
+                write_json(mut out, items[i].val, depth + 1)?
+            }
+            indent(mut out, depth)
+            out.push("}")
+        },
+        .LooseMap { .. } => fail bad("json: unsupported type: map[interface {}]interface {}"),
+        .Expanded { value, .. } => write_json(mut out, value.view(), depth)?,
+    }
+}
+
+test "json floats follow encoding/json" {
+    assert json_float(1.5) == "1.5"
+    assert json_float(1e21) == "1e+21"
+    assert json_float(1e-7) == "1e-7"
+    assert json_float(0.00001234) == "0.00001234"
+    assert json_float(1e20) == "100000000000000000000"
+    assert json_float(-0.5) == "-0.5"
+}

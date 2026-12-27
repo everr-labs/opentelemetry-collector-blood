@@ -1,0 +1,148 @@
+/// Tests for the value tree: what the differential harness cannot see, such as document order.
+namespace yamlv4
+
+priv fn load_ok(src: str) -> Value needs { std.test.Asserts } {
+    match try load(src) {
+        .Ok(v) => move v
+        .Err(e) => {
+            assert e.msg == ""
+            .Null
+        }
+    }
+}
+
+priv fn load_error(src: str) -> str {
+    match try load(src) {
+        .Ok(_) => "loaded"
+        .Err(e) => e.msg.clone()
+    }
+}
+
+/// Space-separated string keys in stored order.
+priv fn key_list(m: Mapping) -> str {
+    let out: str = ""
+    for i in 0..m.len() {
+        if i > 0 { out.push(" ") }
+        out.push(m.key_str(i))
+    }
+    out
+}
+
+test "a loaded map keeps document order" {
+    let v = load_ok("z: 1\na: 2\nm: {y: 1, b: 2, x: 3}\n10: 4\n")
+    assert v is .Map(_)
+    if v is .Map(m) {
+        assert m.is_general()
+        assert m.len() == 4
+        assert m.key_str(0) == "z" && m.key_str(1) == "a" && m.key_str(2) == "m"
+        assert m.key_str(3) == ""
+        assert m.key_at(3) is .Int(10)
+        if m.value_at(2) is .Map(inner) {
+            assert !inner.is_general()
+            assert key_list(inner) == "y b x"
+        }
+    }
+}
+
+test "merged keys come after the map's own" {
+    let v = load_ok("base: &b {k: 1, n: 2}\nv: {n: 5, <<: *b, q: 3}\n")
+    let .Some(inner) = v.get("v") else {
+        assert false
+        return
+    }
+    assert go_sprint(inner) == "map[k:1 n:5 q:3]"
+    if inner is .Map(m) { assert m.len() == 3 }
+}
+
+test "insert keeps the position of an existing key" {
+    let m = Mapping.new()
+    m.insert("b", .Int(1))
+    m.insert("a", .Int(2))
+    m.insert("b", .Int(3))
+    assert key_list(m) == "b a"
+    assert go_sprint(m.value_at(0)) == "3"
+    assert !m.is_general() && !m.is_nil()
+}
+
+test "replace and remove hand back the old value" {
+    let m = Mapping.new()
+    for i in 0..40 { m.insert("k$i", .Int(i.to_i64())) }
+    assert m.replace("k7", .Str("new")) is .Some(.Int(7))
+    assert m.replace("fresh", .Null) is .None
+    assert m.len() == 41
+    assert m.remove("k3") is .Some(.Int(3))
+    assert m.remove("k3") is .None
+    assert m.len() == 40 && m.key_str(3) == "k4" && m.key_str(39) == "fresh"
+    for i in 0..40 {
+        if i != 3 { assert m.find("k$i") == .Some(if i < 3 { i } else { i - 1 }) }
+    }
+    assert !m.contains("k3")
+}
+
+test "values are writable in place" {
+    let m = Mapping.new()
+    m.insert("a", .Int(1))
+    m.insert("b", .Int(2))
+    let one = m.get_mut("b")
+    assert one.len() == 1
+    one[0] = .Str("x")
+    assert m.get_mut("zz").len() == 0
+    let all = m.values_mut()
+    all[0] = .Bool(true)
+    assert go_sprint(.Map(move m)) == "map[a:true b:x]"
+}
+
+test "entries come out in order" {
+    let m = Mapping.new_general()
+    m.insert_key(.Int(2), .Str("two"))
+    m.insert_key(.Null, .Str("nil"))
+    m.insert_key(.Str("2"), .Str("text"))
+    let entries = (move m).into_entries()
+    assert entries.len() == 3
+    assert entries[0].key is .Int(2)
+    assert entries[1].key is .Null
+    assert go_sprint(entries[2].value) == "text"
+}
+
+test "keys compare as Go map keys do" {
+    let nan = Value.Float(std.f64.NAN)
+    assert !Value.key_eq(nan, nan)
+    assert !Value.key_eq(.Int(1), .Float(1.0))
+    assert !Value.key_eq(.Int(1), .Int64(1))
+    assert !Value.key_eq(.Int(1), .Str("1"))
+    assert Value.key_eq(.Float(0.0), .Float(-0.0))
+    assert Value.key_eq(.Str("a"), .Str("a"))
+    assert Value.key_eq(.Null, .Null)
+}
+
+test "nil collections stay apart from empty ones" {
+    let nil_map = Mapping.new_nil(false)
+    assert nil_map.is_nil() && nil_map.is_empty()
+    assert go_type_name(.Map(Mapping.new_nil(true))) == "map[interface {}]interface {}"
+    assert go_type_name(.NilList) == "[]interface {}"
+    assert go_sprint(.NilList) == "[]" && go_sprint(.List([])) == "[]"
+    nil_map.insert("a", .Null)
+    assert !nil_map.is_nil() && nil_map.len() == 1
+}
+
+test "an empty map of either type loads as map[string]any" {
+    let v = load_ok("a: {}\nb: []\nc:\n")
+    if v.get("a") is .Some(a) { assert go_type_name(a) == "map[string]interface {}" }
+    if v.get("b") is .Some(b) { assert (b is .List(_)) && b.len() == 0 }
+    if v.get("c") is .Some(c) { assert c is .Null }
+    assert v.get("d") is .None
+}
+
+test "borrowed access walks lists and maps" {
+    let v = load_ok("list: [1, {k: v}]\n")
+    if v.get("list") is .Some(list) {
+        assert list.len() == 2
+        assert list.at(2) is .None
+        assert list.key_at(0) is .None
+        if list.at(1) is .Some(item) {
+            if item.get("k") is .Some(found) { assert go_sprint(found) == "v" } else { assert false }
+        }
+    }
+    assert Value.Int(1).at(0) is .None
+    assert Value.Int(1).children() is .None
+}

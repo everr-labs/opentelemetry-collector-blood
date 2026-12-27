@@ -1,0 +1,225 @@
+/// The OTLP/JSON decoding of pdata's JSONUnmarshaler. Fields are written as protobuf in the order
+/// they appear and the result is put in canonical form.
+namespace otlp
+
+/// Parses an OTLP/JSON request into the protobuf bytes Go marshals for it.
+///
+/// Go accepts any nesting of attribute values here, although its own protobuf reader rejects more
+/// than 100 levels. This applies that limit to JSON as well.
+pub fn from_json(sig: Signal, data: [u8]) -> Vec<u8> fails { Error } {
+    let v = decode_json(data, request_msg(sig))?
+    if sig != Signal.Profiles { return move v }
+    let d = Dict.load(v)
+    let _ = check_profiles(d, v)?
+    convert_profiles(resolve_profiles(move d.strings, v))
+}
+
+/// Parses the JSON form of any message of the schema into canonical protobuf.
+priv fn decode_json(data: [u8], msg: u32) -> Vec<u8> fails { Error } {
+    let j = Json.new()
+    let raw = std.bytes.Bytes.with_capacity(data.len() / 2 + 16)
+    read_message(mut j, mut raw, data, msg, 0)
+    if j.fault != Fault.Clear { fail Json.take_error(mut j) }
+    let r = Rewriter.new(raw.len() + raw.len() / 8 + 64, true, false)
+    Rewriter.message(mut r, raw.view_of(), msg, 0, raw.len())
+    r.out.into_vec()
+}
+
+/// The row of a JSON field name, looked for from the row after the last match, or ROWS.
+priv fn find_row(msg: u32, name: [u8], guess: u64) -> u64 {
+    let first = FIRST[msg.to_u64()].to_u64()
+    let end = FIRST[msg.to_u64() + 1].to_u64()
+    let row = guess
+    for _ in first..end {
+        if row <= first || row > end { row = end }
+        row -= 1
+        let f = fld(row)
+        if name_is(name, f.json) || name_is(name, f.alt) { return row }
+    }
+    ROWS
+}
+
+@inline(always)
+priv fn name_is(name: [u8], word: str) -> bool {
+    if name.len() != word.len() { return false }
+    for i in 0..name.len() { if name[i] != word.byte(i) { return false } }
+    true
+}
+
+priv fn read_message(mut j: Json, mut out: std.bytes.Bytes, data: [u8], msg: u32, depth: u32) {
+    // JSON fields usually come in the reverse of the protobuf marshal order.
+    let guess: u64 = 0
+    loop {
+        let name = Json.field(mut j, data)
+        if name.from == name.to || Json.failed(j) { return }
+        let row = find_row(msg, Json.view(j, data, name), guess)
+        guess = row
+        if row == ROWS {
+            Json.skip(mut j, data)
+        } else if fld(row).flags & F_REP != 0 {
+            while Json.element(mut j, data) {
+                read_field(mut j, mut out, data, row, depth)
+                if Json.failed(j) { return }
+            }
+        } else {
+            read_field(mut j, mut out, data, row, depth)
+        }
+        if Json.failed(j) { return }
+    }
+}
+
+/// Reads one value into field `row`. Zero values are written too, since they replace earlier ones.
+priv fn read_field(mut j: Json, mut out: std.bytes.Bytes, data: [u8], row: u64, depth: u32) {
+    let f = fld(row)
+    push_var(mut out, (f.num * 8 + f.wire).to_u64())
+    let kind = f.kind
+    if kind == K_MSG {
+        let inner: u32 = if f.child <= M_KEY_VALUE && f.msg <= M_KEY_VALUE { depth + 1 } else { 0 }
+        if inner >= DEPTH_LIMIT {
+            Json.fail(mut j, std.bytes.Bytes.from_vec(std.bytes.of_str("proto: exceeded max recursion depth")))
+            return
+        }
+        let mark = open_len(mut out, 0)
+        read_message(mut j, mut out, data, f.child, inner)
+        close_len(mut out, mark)
+    } else if kind == K_STR {
+        let t = Json.string(mut j, data)
+        push_var(mut out, t.to - t.from)
+        out.push_bytes(Json.view(j, data, t))
+    } else if kind == K_BYTES {
+        let t = Json.raw_string(mut j, data)
+        let mark = open_len(mut out, (t.to - t.from) * 3 / 4)
+        let bad = push_base64_decoded(mut out, Json.view(j, data, t))
+        close_len(mut out, mark)
+        if bad != BASE64_OK { Json.report_str(mut j, data, "base64.Decode", "illegal base64 data at input byte $bad") }
+    } else if kind <= K_IDP {
+        read_id(mut j, mut out, data, if kind == K_ID8 { 8 } else { 16 })
+    } else if kind == K_BOOL {
+        out.push_byte(if Json.bool(mut j, data) { 1 } else { 0 })
+    } else if kind == K_DOUBLE {
+        out.push_u64_le(Json.double(mut j, data))
+    } else if kind == K_FIX64 {
+        out.push_u64_le(Json.integer(mut j, data, 64, false))
+    } else if kind == K_SFIX64 {
+        out.push_u64_le(Json.integer(mut j, data, 64, true))
+    } else if kind == K_FIX32 {
+        out.push_u32_le(Json.integer(mut j, data, 32, false).to_u32())
+    } else if kind == K_U64 || kind == K_U32 {
+        push_var(mut out, Json.integer(mut j, data, if kind == K_U64 { 64 } else { 32 }, false))
+    } else if kind == K_ENUM {
+        push_var(mut out, read_enum(mut j, data, f.child))
+    } else {
+        let v = Json.integer(mut j, data, if kind == K_I64 { 64 } else { 32 }, true)
+        push_var(mut out, if kind == K_SINT32 { zigzag32(v.to_u32().to_i32()) } else { v })
+    }
+}
+
+priv fn read_enum(mut j: Json, data: [u8], set: u32) -> u64 {
+    let c = Json.peek(mut j, data)
+    if c == '"' {
+        let t = Json.string(mut j, data)
+        let name = Json.view(j, data, t)
+        for e in ENUM_NAMES { if e.set == set && name_is(name, e.name) { return e.value.to_i64().to_u64() } }
+        Json.report_str(mut j, data, "ReadEnumValue", "unknown string value")
+        return 0
+    }
+    if starts_number(c) { return Json.integer(mut j, data, 32, true) }
+    Json.report_str(mut j, data, "ReadEnumValue", "unsupported value type")
+    0
+}
+
+/// A trace, span or profile ID in hexadecimal; an empty string is the zero ID.
+priv fn read_id(mut j: Json, mut out: std.bytes.Bytes, data: [u8], size: u64) {
+    let t = Json.raw_string(mut j, data)
+    let n = t.to - t.from
+    if n == 0 {
+        out.push_byte(0)
+        return
+    }
+    if n / 2 != size {
+        Json.report_str(mut j, data, "ID.UnmarshalJSONIter", "length mismatch")
+        return
+    }
+    let s = Json.view(j, data, t)
+    push_var(mut out, size)
+    let bad = s.len()
+    for i in 0..s.len() {
+        match std.enc.hex_nibble(s[i]) {
+            .Some(d) => if i % 2 == 0 { out.push_byte(d << 4) } else { out.set(out.len() - 1, out.byte(out.len() - 1) | d) },
+            .None => {
+                bad = i
+                break
+            }
+        }
+    }
+    if bad < s.len() {
+        let m = std.bytes.Bytes.new()
+        m.push_str("encoding/hex: invalid byte: ")
+        push_unicode(mut m, s[bad])
+        Json.report(mut j, data, "ID.UnmarshalJSONIter", m.view_of())
+    } else if n % 2 == 1 {
+        Json.report_str(mut j, data, "ID.UnmarshalJSONIter", "encoding/hex: odd length hex string")
+    }
+}
+
+/// fmt's %#U of a byte taken as a code point.
+priv fn push_unicode(mut out: std.bytes.Bytes, b: u8) {
+    out.push_str("U+00")
+    out.push_byte(std.enc.hex_digit_upper((b >> 4).to_u64()))
+    out.push_byte(std.enc.hex_digit_upper((b & 15).to_u64()))
+    if is_print(b.to_u32()) {
+        out.push_str(" '")
+        push_rune(mut out, b.to_u32())
+        out.push_byte(0x27)
+    }
+}
+
+priv const BASE64_OK: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+priv fn base64_digit(b: u8) -> u32 {
+    if b >= 'A' && b <= 'Z' { return (b - 'A').to_u32() }
+    if b >= 'a' && b <= 'z' { return (b - 'a').to_u32() + 26 }
+    if is_digit(b) { return (b - '0').to_u32() + 52 }
+    if b == '+' { 62 } else if b == '/' { 63 } else { 64 }
+}
+
+/// Decodes padded base64, ignoring line breaks. Returns BASE64_OK or the offset Go reports.
+priv fn push_base64_decoded(mut out: std.bytes.Bytes, s: [u8]) -> u64 {
+    let v: u32 = 0
+    let have: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s[i]
+        i += 1
+        if b == '\n' || b == '\r' { continue }
+        let d = base64_digit(b)
+        if d < 64 {
+            v = v << 6 | d
+            have += 1
+            if have == 4 {
+                out.push_byte((v >> 16 & 255).to_u8())
+                out.push_byte((v >> 8 & 255).to_u8())
+                out.push_byte((v & 255).to_u8())
+                v = 0
+                have = 0
+            }
+            continue
+        }
+        if b != '=' || have < 2 { return i - 1 }
+        if have == 2 {
+            while i < s.len() && (s[i] == '\n' || s[i] == '\r') { i += 1 }
+            if i == s.len() { return s.len() }
+            if s[i] != '=' { return i - 1 }
+            i += 1
+        }
+        while i < s.len() && (s[i] == '\n' || s[i] == '\r') { i += 1 }
+        if have == 2 {
+            out.push_byte((v >> 4 & 255).to_u8())
+        } else {
+            out.push_byte((v >> 10 & 255).to_u8())
+            out.push_byte((v >> 2 & 255).to_u8())
+        }
+        return if i < s.len() { i } else { BASE64_OK }
+    }
+    if have == 0 { BASE64_OK } else { s.len() - have }
+}

@@ -1,0 +1,134 @@
+namespace wire
+
+priv fn resolved(base: str, r: str) -> str {
+    try { url_text(url_resolve(parse_url(base, false)?, parse_url(r, false)?), false) } catch { Error { text, .. } => text.clone() }
+}
+
+test "a Location resolves as net/url does it" {
+    let base = "http://a/b/c/d;p?q"
+    for pair in [
+        ("g", "http://a/b/c/g"), ("./g/", "http://a/b/c/g/"), ("/g", "http://a/g"), ("//g", "http://g"), ("?y", "http://a/b/c/d;p?y"),
+        ("g?y", "http://a/b/c/g?y"), ("#s", "http://a/b/c/d;p?q#s"), ("g#s", "http://a/b/c/g#s"), ("", "http://a/b/c/d;p?q"),
+        (".", "http://a/b/c/"), ("..", "http://a/b/"), ("../..", "http://a/"), ("../../../g", "http://a/g"), ("g/./h", "http://a/b/c/g/h"),
+        ("g/../h", "http://a/b/c/h"), ("https://x/%7e", "https://x/%7e"), (":x", "parse \":x\": missing protocol scheme"),
+    ] {
+        let (r, want) = pair
+        assert resolved(base, r) == want
+    }
+}
+
+test "passwords stay out of URLs in errors" {
+    let u = parse_url("http://us:secret@h:1/a?b#c%20d", false)?
+    assert url_text(u, true) == "http://us:***@h:1/a?b#c%20d"
+    assert url_text(u, false) == "http://us:secret@h:1/a?b#c%20d"
+}
+
+priv fn jar_with(url: str, lines: Vec<str>) -> CookieJar needs { Sys } fails { Error } {
+    let j = jar_new()
+    let h = HeaderList.new()
+    for l in lines { h.add("Set-Cookie", l) }
+    jar_store(mut j, parse_url(url, false)?, h, 1000)
+    j
+}
+
+test "cookies go back where they belong" {
+    provide { Native } {
+        let j = jar_with("http://www.host.test/dir/page", [
+            "a=1", "b=2; Path=/", "c=3; Domain=host.test; Path=/", "d=4; Domain=other.test", "e=5; Secure; Path=/", "f=6; Max-Age=10; Path=/", "g=7; Domain=test", "bad",
+        ])?
+        assert jar_header(mut j, parse_url("http://www.host.test/dir/x", false)?, 1001) == "a=1; b=2; c=3; f=6"
+        assert jar_header(mut j, parse_url("https://www.host.test/", false)?, 1001) == "b=2; c=3; e=5; f=6"
+        assert jar_header(mut j, parse_url("http://host.test/", false)?, 1001) == "c=3"
+        assert jar_header(mut j, parse_url("http://www.host.test/", false)?, 1011) == "b=2; c=3"
+    }
+}
+
+test "the cookie jar stays within its bounds" {
+    provide { Native } {
+        let j = jar_new()
+        let u = parse_url("http://h.test/", false)?
+        for i: u64 in 0..4000 {
+            let h = HeaderList.new()
+            h.add("Set-Cookie", "c$i=1")
+            jar_store(mut j, u, h, 1000)
+            assert j.items.len() <= COOKIES_MAX
+        }
+        let h = HeaderList.new()
+        h.add("Set-Cookie", "big=${std.text.repeat("x", 5000)}")
+        let before = j.items.len()
+        jar_store(mut j, u, h, 1000)
+        assert j.items.len() == before
+    }
+}
+
+priv fn read_whole(text: str, method: str) -> str {
+    let h = resp_new()
+    let at: u64 = 0
+    match read_response_head(text, mut at, true, method, mut h) {
+        .More => "more", .Bad { text } => text,
+        .Ready => "${h.status} ${h.length} ${h.chunked} ${h.close} $at",
+    }
+}
+
+test "response heads" {
+    assert read_whole("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", "GET") == "200 5 false false 38"
+    assert read_whole("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", "HEAD") == "200 0 false false 38"
+    assert read_whole("HTTP/1.1 200 OK\r\n\r\n", "GET") == "200 -1 false true 19"
+    assert read_whole("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 1\r\n\r\n", "GET") == "200 -1 true false 66"
+    assert read_whole("SSH-2.0", "GET") == "malformed HTTP response \"SSH-2.0\""
+    assert read_whole("HTTP/1.1 20", "GET") == "malformed HTTP status code \"20\""
+    assert read_whole("HTTP/1.1 200 OK\r\nA: b\r\n", "GET") == "unexpected EOF"
+}
+
+test "a damaged response head never traps" {
+    let good: [u8] = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\nTrailer: A, B\r\nSet-Cookie: a=b; Expires=Wed, 21 Oct 2099 07:28:00 GMT\r\nPragma: no-cache\r\n x\r\n\r\n5\r\nhello\r\n0\r\nA: 1\r\n\r\n"
+    let seed: u64 = 3
+    for i: u64 in 0..20_000 {
+        let b = good.to_vec()
+        for _ in 0..1 + i % 3 {
+            seed = std.hash.mix64(seed + 1)
+            let at = seed % b.len()
+            b.set(at, ((seed >> 32) & 0xff).to_u8())?
+        }
+        if i % 4 == 0 { b.truncate(seed % b.len()) }
+        let h = resp_new()
+        let at: u64 = 0
+        let r = read_response_head(b, mut at, i % 2 == 0, "GET", mut h)
+        if r is .Ready {
+            let c = chunks_new()
+            let out: Vec<u8> = []
+            let _ = read_chunks(mut c, b, mut at, mut out, 100)
+            assert out.len() <= 101
+            if h.headers.get("Set-Cookie") is .Some(line) { let _ = read_set_cookie(line) }
+        }
+    }
+}
+
+test "gzip bodies keep what could be read" {
+    let src: Vec<u8> = Vec.new()
+    for i: u64 in 0..50_000 { src.push((std.hash.mix64(i / 3) & 0x3f).to_u8()) }
+    let z = std.compress.gzip.compress(src)
+    let s = scratch_new()
+    let out: Vec<u8> = []
+    assert unpack(z, std.u64.MAX - 1, "", mut s, mut out) == ""
+    assert std.bytes.eq(out, src)
+    out.clear()
+    assert unpack(z, 100, "", mut s, mut out) == ""
+    assert out.len() == 101
+    out.clear()
+    assert unpack(z[0..z.len() / 2], std.u64.MAX - 1, "", mut s, mut out) == "unexpected EOF"
+    assert out.len() > 1000 && std.bytes.eq(out, src[0..out.len()])
+    out.clear()
+    assert unpack("0123456789abcdef", 100, "", mut s, mut out) == "gzip: invalid header"
+}
+
+test "a message can be cut anywhere, its prefix too" {
+    let whole = b"12345abcdef"
+    for at: u64 in 0..12 {
+        for n: u64 in 0..12 - at {
+            let tx = std.bytes.Bytes.new()
+            push_piece(mut tx, whole[0..5], whole[5..11], at, n)
+            assert std.bytes.eq(tx.view_of(), whole[at..at + n])
+        }
+    }
+}

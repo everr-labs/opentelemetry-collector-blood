@@ -1,0 +1,300 @@
+/// Content codings, with the limits and error texts of the Go libraries the collector uses.
+namespace wire
+
+@derive(Copy, Eq)
+priv enum Coding { Identity, Gzip, Zlib, SnappyAuto, SnappyFramed, SnappyBlock, Zstd, Lz4, Missing }
+
+/// Working memory of the codecs, reused between messages.
+priv struct Scratch {
+    inflate: std.compress.deflate.InflateScratch, deflate: std.compress.deflate.CompressScratch,
+    unzstd: std.compress.zstd.DecompressScratch, zstd: std.compress.zstd.CompressScratch,
+    unsnappy: snappy.DecompressScratch, snappy: snappy.CompressScratch,
+    unlz4: lz4.DecompressScratch, lz4: lz4.CompressScratch,
+    zstd_more: zstdlevel.Scratch,
+    /// Where the last zlib stream ended. What follows it is not looked at.
+    zlib_end: u64,
+}
+
+priv fn scratch_new() -> Scratch {
+    Scratch {
+        inflate: std.compress.deflate.InflateScratch.new(), deflate: std.compress.deflate.CompressScratch.new(),
+        unzstd: std.compress.zstd.DecompressScratch.new(), zstd: std.compress.zstd.CompressScratch.new(),
+        unsnappy: snappy.DecompressScratch.new(), snappy: snappy.CompressScratch.new(),
+        unlz4: lz4.DecompressScratch.new(), lz4: lz4.CompressScratch.new(),
+        zstd_more: zstdlevel.Scratch.new(), zlib_end: 0,
+    }
+}
+
+/// How a decode ended. `Open` failures are the ones Go reports when it creates the reader, `Read`
+/// failures those that come while reading.
+priv enum Decoded { Ok, TooLarge, Open { text: str }, Read { text: str } }
+
+/// grpc-go's registered compressors.
+priv fn grpc_coding(name: [u8]) -> Option<Coding> {
+    if std.bytes.eq(name, "gzip") { return .Some(.Gzip) }
+    if std.bytes.eq(name, "zstd") { return .Some(.Zstd) }
+    if std.bytes.eq(name, "snappy") { return .Some(.SnappyFramed) }
+    .None
+}
+
+/// The window a zstd frame may ask for when `limit` bytes are accepted.
+priv fn zstd_window(limit: u64) -> u64 { std.num.clamp<u64>(limit, 8_388_608, 536_870_912) }
+
+/// Appends the decoded form of `src`, at most `limit` bytes.
+priv fn decode_body(coding: Coding, src: [u8], limit: u64, mut s: Scratch, mut out: Vec<u8>) -> Decoded {
+    match coding {
+        .Identity | .Missing => {
+            if src.len() > limit { return .TooLarge }
+            out.push_bytes(src)
+            .Ok
+        },
+        .Gzip => decode_gzip(src, limit, mut s, mut out),
+        .Zlib => decode_zlib(src, limit, mut s, mut out),
+        .Zstd => {
+            if src.len() == 0 { return .Ok }
+            let window: u64 = try { std.compress.zstd.inspect_frame_header(src)?.window } catch { _ => 0 }
+            if window > zstd_window(limit) { return .Read { text: "window size exceeded" } }
+            try { let _ = std.compress.zstd.decompress_with_scratch_into(src, limit, mut s.unzstd, mut out)?; .Ok } catch {
+                std.compress.zstd.Error.OutputTooLarge => .TooLarge,
+                std.compress.zstd.Error.BadMagic => .Read { text: "invalid input: magic number mismatch" },
+                std.compress.zstd.Error.Truncated => .Read { text: "unexpected EOF" },
+                std.compress.zstd.Error.ChecksumMismatch => .Read { text: "CRC check failed" },
+                std.compress.zstd.Error.WindowTooLarge => .Read { text: "window size exceeded" },
+                std.compress.zstd.Error.UnsupportedDict | std.compress.zstd.Error.DictMismatch => .Read { text: "unknown dictionary" },
+                std.compress.zstd.Error.Corrupt => .Read { text: "corrupt input" },
+            }
+        },
+        .SnappyFramed => {
+            if src.len() == 0 { return .Ok }
+            snappy_framed(src, limit, mut s, mut out)
+        },
+        .SnappyBlock => snappy_block(src, limit, mut s, mut out, "snappy: decoded size exceeds max request body size"),
+        .SnappyAuto => {
+            if std.bytes.starts_with(src, snappy.FRAME_STREAM_IDENTIFIER) {
+                return snappy_framed(src, limit, mut s, mut out)
+            }
+            snappy_block(src, limit, mut s, mut out, "snappy: decoded size exceeds max request body size")
+        },
+        .Lz4 => {
+            if src.len() == 0 { return .Ok }
+            try { let _ = lz4.decompress_frame_with_scratch_into(src, limit, mut s.unlz4, mut out)?; .Ok } catch {
+                lz4.Error.OutputTooLarge => .TooLarge,
+                lz4.Error.BadMagic => .Read { text: "lz4: bad magic number" },
+                lz4.Error.Truncated => .Read { text: "unexpected EOF" },
+                lz4.Error.HeaderChecksumMismatch => .Read { text: "lz4: invalid header checksum" },
+                lz4.Error.ChecksumMismatch => .Read { text: "lz4: invalid frame checksum" },
+                lz4.Error.UnsupportedVersion | lz4.Error.UnsupportedFeature => .Read { text: "lz4: invalid frame" },
+                lz4.Error.Corrupt => .Read { text: "lz4: invalid source or destination buffer too short" },
+            }
+        },
+    }
+}
+
+/// How far `b` consists of complete chunks.
+priv fn snappy_whole(b: [u8]) -> u64 {
+    let at: u64 = 0
+    while b.len() - at >= 4 {
+        let n = std.bytes.load_u24_le(b, at + 1).to_u64()
+        if n > b.len() - at - 4 { break }
+        at += 4 + n
+    }
+    at
+}
+
+/// Whether the header of the chunk at `at` alone makes it corrupt.
+priv fn snappy_odd(b: [u8], at: u64) -> bool {
+    if b.len() - at < 4 { return false }
+    let n = std.bytes.load_u24_le(b, at + 1).to_u64()
+    if at == 0 && b[0] != 0xff { return true }
+    if b[at] == 0xff { n != 6 } else { b[at] < 2 && n < 4 }
+}
+
+/// Whether the header of the chunk at `at` alone makes it one that Go calls "unsupported".
+priv fn snappy_strange(b: [u8], at: u64) -> bool {
+    b.len() - at >= 4 && (std.bytes.load_u24_le(b, at + 1) > 76_494 || (b[at] >= 2 && b[at] < 0x80))
+}
+
+priv fn snappy_framed(src: [u8], limit: u64, mut s: Scratch, mut out: Vec<u8>) -> Decoded {
+    let r = snappy_result(try { .Ok(snappy.decompress_frame_with_scratch_into(src, limit, mut s.unsnappy, mut out)?) } catch { e => .Err(e) }, false)
+    if r is .Read { .. } {
+        // Go calls a chunk "unsupported" by its header alone, once everything before it was sound.
+        let at: u64 = 0
+        while src.len() - at >= 4 && (at > 0 || src[0] == 0xff) {
+            let n = std.bytes.load_u24_le(src, at + 1).to_u64()
+            if snappy_strange(src, at) {
+                let before: Vec<u8> = []
+                if at == 0 || try { let _ = snappy.decompress_frame_with_scratch_into(src[0..at], limit, mut s.unsnappy, mut before)?; true } catch { _ => false } {
+                    return .Read { text: "snappy: unsupported input" }
+                }
+                break
+            }
+            if n > src.len() - at - 4 { break }
+            at += 4 + n
+        }
+        return .Read { text: "snappy: corrupt input" }
+    }
+    r
+}
+
+priv fn snappy_result(move r: Result<u64, snappy.Error>, open: bool) -> Decoded {
+    let text: str = match r {
+        .Ok(_) => return .Ok,
+        .Err(e) => match e {
+            .OutputTooLarge => return .TooLarge,
+            .UnsupportedChunk => "snappy: unsupported input",
+            _ => "snappy: corrupt input",
+        },
+    }
+    if open { .Open { text: move text } } else { .Read { text: move text } }
+}
+
+priv fn snappy_block(src: [u8], limit: u64, mut s: Scratch, mut out: Vec<u8>, over: str) -> Decoded {
+    let want: u64 = snappy.uncompressed_length(src) catch { _ => return .Open { text: "snappy: corrupt input" } }
+    if want > limit { return .Open { text: over.clone() } }
+    snappy_result(try { .Ok(snappy.decompress_with_scratch_into(src, limit, mut s.unsnappy, mut out)?) } catch { e => .Err(e) }, true)
+}
+
+/// `gzip.Reader.readHeader`: moves `at` past a member's header. The error is `EOF` when nothing is
+/// left. Unlike `std.compress.gzip`, Go ignores the reserved flags and bounds names to 512 bytes.
+priv fn gzip_head(b: [u8], mut at: u64) -> Option<str> {
+    let from = at
+    let short = "unexpected EOF"
+    if at == b.len() { return .Some("EOF") }
+    if b.len() - at < 10 { return .Some(short) }
+    if b[at] != 0x1f || b[at + 1] != 0x8b || b[at + 2] != 8 { return .Some("gzip: invalid header") }
+    let flags = b[at + 3]
+    at += 10
+    if flags & 4 != 0 {
+        if b.len() - at < 2 { return .Some(short) }
+        let n = std.bytes.load_u16_le(b, at).to_u64()
+        at += 2
+        if b.len() - at < n { return .Some(short) }
+        at += n
+    }
+    for bit in [8u8, 16u8] {
+        if flags & bit == 0 { continue }
+        let end = b.find_byte(at, std.num.min(b.len(), at + 512), 0)
+        if end == at + 512 { return .Some("gzip: invalid header") }
+        if end == b.len() { return .Some(short) }
+        at = end + 1
+    }
+    if flags & 2 != 0 {
+        if b.len() - at < 2 { return .Some(short) }
+        if std.bytes.load_u16_le(b, at).to_u32() != std.hash.crc32_from(0, b[from..at]) & 0xffff { return .Some("gzip: invalid header") }
+        at += 2
+    }
+    .None
+}
+
+priv fn decode_gzip(src: [u8], limit: u64, mut s: Scratch, mut out: Vec<u8>) -> Decoded {
+    let at: u64 = 0
+    if gzip_head(src, mut at) is .Some(text) { return .Open { text } }
+    let base = out.len()
+    loop {
+        let from = out.len()
+        let opts = std.compress.deflate.Options { max_out: limit - (from - base), max_blocks: std.u64.MAX }
+        let used: u64 = try {
+            std.compress.deflate.inflate_consumed_with_scratch_into(src[at..src.len()], opts, std.compress.deflate.WINDOW, mut s.inflate, mut out)?.consumed
+        } catch {
+            std.compress.deflate.Error.OutputTooLarge => return .TooLarge,
+            _ => return .Read { text: flate_text(src[at..src.len()]) },
+        }
+        at += used
+        if src.len() - at < 8 { return .Read { text: "unexpected EOF" } }
+        let made: [u8] = out
+        let sum = std.hash.crc32_from(0, made[from..made.len()])
+        let size = ((made.len() - from) & 0xffff_ffff).to_u32()
+        if std.bytes.load_u32_le(src, at) != sum || std.bytes.load_u32_le(src, at + 4) != size { return .Read { text: "gzip: invalid checksum" } }
+        at += 8
+        if gzip_head(src, mut at) is .Some(text) { return if text == "EOF" { .Ok } else { .Read { text } } }
+    }
+}
+
+priv fn decode_zlib(src: [u8], limit: u64, mut s: Scratch, mut out: Vec<u8>) -> Decoded {
+    if src.len() < 2 { return .Open { text: "unexpected EOF" } }
+    let head = (src[0].to_u32() << 8) | src[1].to_u32()
+    if src[0] & 0x0f != 8 || src[0] >> 4 > 7 || head % 31 != 0 { return .Open { text: "zlib: invalid header" } }
+    if src[1] & 0x20 != 0 { return .Open { text: "zlib: invalid dictionary" } }
+    let opts = std.compress.deflate.Options { max_out: limit, max_blocks: std.u64.MAX }
+    try { s.zlib_end = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(src, opts, mut s.inflate, mut out)?.consumed; .Ok } catch {
+        std.compress.deflate.Error.OutputTooLarge => .TooLarge,
+        std.compress.deflate.Error.ChecksumMismatch => .Read { text: "zlib: invalid checksum" },
+        _ => .Read { text: flate_text(src[2..src.len()]) },
+    }
+}
+
+/// Appends the zstd frame `src` without the size of its content. Nothing when it does not say it.
+priv fn zstd_unsized(src: [u8], mut out: Vec<u8>) {
+    if src.len() < 18 || std.bytes.load_u32_le(src, 0) != 0xfd2f_b528 { return }
+    let kind = src[4] >> 6
+    let single = src[4] & 0x20 != 0
+    if kind == 0 && !single { return }
+    let ids: [u64; 4] = [0, 1, 2, 4]
+    let from: u64 = if single { 5 } else { 6 }
+    let to = from + ids[(src[4] & 3).to_u64()]
+    let size: u64 = match kind { 0 => src[to].to_u64(), 1 => std.bytes.load_u16_le(src, to).to_u64() + 256, 2 => std.bytes.load_u32_le(src, to).to_u64(), _ => std.bytes.load_u64_le(src, to) }
+    let window = src[5]
+    if single {
+        // Such a frame has its content for a window: the smallest that can be written and holds it.
+        let e: u64 = 0
+        while e < 30 && (2048u64 << e) <= size { e += 1 }
+        let base = 1024u64 << e
+        let eighths = if size > base { (size - base + base / 8 - 1) / (base / 8) } else { 0 }
+        window = (std.num.min<u64>(e * 8 + eighths, 255)).to_u8()
+    }
+    out.push_bytes(src[0..4])
+    out.push(src[4] & 0x1f)
+    out.push(window)
+    out.push_bytes(src[from..to])
+    out.push_bytes(src[to + (1u64 << kind.to_u64())..src.len()])
+}
+
+/// Whether decoding `src`, the start of a body, comes to an error without more of it.
+priv fn fails_within(coding: Coding, src: [u8], limit: u64, mut s: Scratch) -> bool {
+    let out: Vec<u8> = []
+    if coding == .SnappyFramed || (coding == .SnappyAuto && std.bytes.starts_with(src, snappy.FRAME_STREAM_IDENTIFIER)) {
+        let whole = snappy_whole(src)
+        return snappy_odd(src, whole) || snappy_strange(src, whole) || !(decode_body(coding, src[0..whole], limit, mut s, mut out) is .Ok)
+    }
+    // A zstd frame that announces its size is refused for it at once here, but not by Go.
+    let plain: Vec<u8> = []
+    if coding == .Zstd { zstd_unsized(src, mut plain) }
+    match decode_body(coding, if plain.is_empty() { src } else { plain.view_of() }, limit, mut s, mut out) {
+        .Ok => false,
+        .TooLarge => true,
+        .Open { text } | .Read { text } => text != "EOF" && text != "unexpected EOF",
+    }
+}
+
+/// Appends the encoded form of `src`. `level` is Go's numbering: 0 and -1 are the default, -2 is
+/// Huffman codes alone for gzip and zlib, and zstd takes any number.
+priv fn encode_body(coding: Coding, level: i64, src: [u8], mut s: Scratch, mut out: Vec<u8>) {
+    let flate = if level <= 0 || level > 9 { 6u8 } else { level.to_u8() }
+    match coding {
+        .Identity | .Missing => out.push_bytes(src),
+        .Gzip if level == -2 => {
+            // No name and no time, as from Go: an unknown system, and nothing said about the level.
+            out.push_bytes([0x1fu8, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff])
+            huffman_only(src, mut out)
+            out.push_u32_le(std.hash.crc32_from(0, src))
+            out.push_u32_le((src.len & 0xffff_ffff).to_u32())
+        },
+        .Zlib if level == -2 => {
+            out.push_bytes([0x78u8, 0x01])
+            huffman_only(src, mut out)
+            out.push_u32_be(adler32(src))
+        },
+        .Gzip => { let _ = std.compress.gzip.compress_level_with_scratch_into(src, flate, mut s.deflate, mut out) },
+        .Zlib => { let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(src, flate, mut s.deflate, mut out) },
+        .Zstd => {
+            // Go's four levels: below 3, 3 to 5, 6 to 9, and from 10 on.
+            let _ = if level < 3 { std.compress.zstd.compress_with_scratch_into(src, mut s.zstd, mut out) }
+                else if level < 6 { zstdlevel.compress_into(src, .More, mut s.zstd_more, mut out) }
+                else if level < 10 { zstdlevel.compress_into(src, .High, mut s.zstd_more, mut out) }
+                else { zstdlevel.compress_into(src, .Best, mut s.zstd_more, mut out) }
+        },
+        .SnappyFramed | .SnappyAuto => { let _ = snappy.compress_frame_with_scratch_into(src, mut s.snappy, mut out) },
+        .SnappyBlock => { let _ = snappy.compress_into(src, mut s.snappy, mut out) catch { _ => 0 } },
+        .Lz4 => { let _ = lz4.compress_frame_with_scratch_into(src, lz4.FrameOptions.default(), mut s.lz4, mut out) },
+    }
+}

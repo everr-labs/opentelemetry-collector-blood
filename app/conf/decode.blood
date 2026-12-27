@@ -1,0 +1,397 @@
+/// Decoding a value into a typed config, with the coercions, defaults and error text of
+/// `confmap.Conf.Unmarshal`.
+///
+/// The Go side runs a chain of hooks and then a kind-directed decoder; here each target kind spells
+/// out what the whole chain does for it.
+namespace otelcol.conf
+
+const JOINED_PREFIX: str = "decoding failed due to the following error(s):\n\n"
+
+/// Wraps an error in the name of the field it happened in.
+fn named(name: str, move e: ConfErr) -> ConfErr {
+    ConfErr { msg: "'$name' ${e.msg}", joined: e.joined }
+}
+
+fn mistyped(s: Schema, name: str, input: Any, ty: u64) -> ConfErr {
+    bad("'$name' expected type '${s.types[ty].name}', got unconvertible type '${input.type_name()}'")
+}
+
+/// Keeps the low `bits` of `n`, sign-extended.
+fn narrow(n: i64, bits: u32) -> i64 {
+    match bits {
+        8 => n.to_i8().to_i64(),
+        32 => n.to_i32().to_i64(),
+        _ => n,
+    }
+}
+
+/// The value at `path` under `c`, writable in place, as a one-element slice.
+fn child_mut(mut c: Cfg, path: [u64]) -> [Cfg] from { c } {
+    let i = path[0]
+    let one = c.kids.slice_mut(i, i + 1)
+    if path.len() == 1 { one } else { child_mut(mut one[0], path[1..]) }
+}
+
+fn child(c: Cfg, path: [u64]) -> view Cfg {
+    if path.len() == 0 { return c }
+    child(c.kids[path[0]], path[1..])
+}
+
+/// One `mapstructure.Decoder.Decode` call over `input`.
+pub fn Schema.decode(s: Schema, input: Any, ty: u64, mut out: Cfg, skip_custom: bool) fails { ConfErr } {
+    try { decode_value(s, "", input, ty, mut out, skip_custom)? } catch {
+        ConfErr { msg, joined } => {
+            if joined { fail ConfErr { msg: "$JOINED_PREFIX$msg", joined } }
+            fail ConfErr { msg: move msg, joined }
+        },
+    }
+}
+
+/// `Conf.Unmarshal` into `out`.
+pub fn Schema.unmarshal(s: Schema, c: Conf, ty: u64, mut out: Cfg) fails { ConfErr } {
+    s.decode(c.to_any(), ty, mut out, false)?
+}
+
+fn decode_value(s: Schema, name: str, input: Any, ty: u64, mut out: Cfg, skip_custom: bool) fails { ConfErr } {
+    if !(input is .Expanded { .. }) { return decode_plain(s, name, input, ty, mut out, skip_custom)? }
+    let .Expanded { value, original } = input else { return }
+    let base = ty
+    while s.types[base].kind is .Ptr { base = s.types[base].elem }
+    let parsed = value.view()
+    let through_pointer = base != ty
+    if s.types[base].kind is .Text && !(through_pointer && parsed is .Nil) {
+        return decode_plain(s, name, .Str(original.clone()), ty, mut out, skip_custom)?
+    }
+    if !(parsed is .Nil) { return decode_plain(s, name, parsed, ty, mut out, skip_custom)? }
+    // A reference that resolved to nothing decodes the zero value of the target type.
+    match s.types[ty].kind {
+        .Ptr | .Iface | .Map | .Slice => (),
+        .Optional => out.num = SOME,
+        _ => out = s.zero(ty),
+    }
+}
+
+fn decode_plain(s: Schema, name: str, input: Any, ty: u64, mut out: Cfg, skip_custom: bool) fails { ConfErr } {
+    let t: view Type = s.types[ty]
+    match t.kind {
+        .Bool => match input {
+            .Nil => out.num = 0,
+            .Bool(b) => out.num = if b { 1 } else { 0 },
+            _ => fail mistyped(s, name, input, ty),
+        },
+        .Text => match input {
+            .Nil => decode_text(name, t, "", mut out)?,
+            .Str(x) => decode_text(name, t, x, mut out)?,
+            _ => fail mistyped(s, name, input, ty),
+        },
+        .Int => match input {
+            .Nil => out.num = 0,
+            .Str(x) => {
+                if t.is_duration {
+                    out.num = try { parse_duration(x)? } catch {
+                        BadDuration { msg } => fail named(name, bad(move msg)),
+                    }
+                } else if t.from_text {
+                    decode_text(name, t, x, mut out)?
+                } else {
+                    fail mistyped(s, name, input, ty)
+                }
+            },
+            .Int(n) | .Int64(n) | .Duration(n) => out.num = narrow(n, t.bits),
+            .Uint64(n) => out.num = narrow(n.to_i64(), t.bits),
+            .Float(x) => out.num = narrow(x.to_i64(), t.bits),
+            _ => fail mistyped(s, name, input, ty),
+        },
+        .Uint => {
+            let n = match input {
+                .Nil => 0u64,
+                .Int(n) | .Int64(n) | .Duration(n) => {
+                    if n < 0 { fail bad("'$name' cannot parse value as '${t.name}': $n overflows uint") }
+                    n.to_u64()
+                },
+                .Uint64(n) => n,
+                .Float(x) => {
+                    if x < 0.0 {
+                        fail bad("'$name' cannot parse value as '${t.name}': ${std.text.fmt_f64_fixed(x, 6)} overflows uint")
+                    }
+                    x.to_u64()
+                },
+                _ => fail mistyped(s, name, input, ty),
+            }
+            out.num = if t.bits == 32 { n.to_u32().to_i64() } else { n.to_i64() }
+        },
+        .Float => match input {
+            .Nil => out.float = 0.0,
+            .Int(n) | .Int64(n) | .Duration(n) => out.float = n.to_f64(),
+            .Uint64(n) => out.float = n.to_f64(),
+            .Float(x) => out.float = x,
+            _ => fail mistyped(s, name, input, ty),
+        },
+        .Struct => decode_struct(s, name, input, ty, mut out, skip_custom)?,
+        .Optional => {
+            try { decode_optional(s, input, ty, mut out)? } catch { e => fail named(name, move e) }
+        },
+        .Ptr => match input {
+            .Nil => (),
+            .Map { nil: true, .. } => (),
+            _ => {
+                if out.nil {
+                    let target = s.zero(t.elem)
+                    decode_value(s, name, input, t.elem, mut target, false)?
+                    out.kids = [move target]
+                    out.nil = false
+                } else {
+                    decode_value(s, name, input, t.elem, mut out.kids[0], false)?
+                }
+            },
+        },
+        .Iface => {
+            if out.kids.len() > 0 {
+                if input is .Nil | .Map { nil: true, .. } { return }
+                let held = out.kids[0].ty
+                return decode_value(s, name, input, held, mut out.kids[0], false)?
+            }
+            if input is .Nil { return }
+            out.any = input.clone()
+            out.nil = false
+        },
+        .Slice => decode_slice(s, name, input, ty, mut out)?,
+        .Map => decode_map(s, name, input, ty, mut out)?,
+    }
+}
+
+fn decode_text(name: str, t: Type, text: str, mut out: Cfg) fails { ConfErr } {
+    if !t.from_text {
+        out.text = text.clone()
+        return
+    }
+    try { read_text(t.name, text, mut out)? } catch { e => fail named(name, move e) }
+}
+
+fn decode_struct(s: Schema, name: str, input: Any, ty: u64, mut out: Cfg, skip_custom: bool) fails { ConfErr } {
+    let t: view Type = s.types[ty]
+    match input {
+        .Str(x) => {
+            if t.from_text { return decode_text(name, t, x, mut out)? }
+            fail bad("'$name' expected a map or struct, got \"string\"")
+        },
+        .Nil => if t.from_map && !skip_custom {
+            try { unmarshal_custom(s, Conf { nil: true }, ty, mut out)? } catch { e => fail named(name, move e) }
+        },
+        .Map { items, .. } => {
+            if t.from_map && !skip_custom {
+                return try { unmarshal_custom(s, Conf.from_map(input), ty, mut out)? } catch { e => fail named(name, move e) }
+            }
+            decode_fields(s, name, items, ty, mut out)?
+        },
+        // A time has no exported fields, so it sets nothing.
+        .Time(_) => (),
+        _ => fail bad("'$name' expected a map or struct, got \"${input.kind_name()}\""),
+    }
+}
+
+fn joined_error(errors: Vec<str>) -> ConfErr { ConfErr { msg: std.text.join(errors, "\n"), joined: true } }
+
+priv struct Slot { path: Vec<u64>, ty: u64, key: str }
+
+fn decode_fields(s: Schema, name: str, items: [Entry], ty: u64, mut out: Cfg) fails { ConfErr } {
+    // Squashed structs are visited after the fields of the struct that holds them.
+    let slots: Vec<Slot> = []
+    let rest: Option<Vec<u64>> = .None
+    let queue: Vec<(Vec<u64>, u64)> = [([], ty)]
+    let head: u64 = 0
+    while head < queue.len() {
+        let holder = queue[head].1
+        for i in 0..s.types[holder].fields.len() {
+            let f: view Field = s.types[holder].fields[i]
+            let path = queue[head].0.clone()
+            path.push(i)
+            if f.squash {
+                queue.push((move path, f.ty))
+            } else if f.remain {
+                rest = .Some(move path)
+            } else {
+                let target = f.ty
+                let elem = s.types[target].elem
+                if s.types[target].kind is .Ptr && s.types[elem].kind is .Struct && !child(out, path).nil {
+                    path.push(0)
+                    target = elem
+                }
+                slots.push(Slot { path: move path, ty: target, key: f.key.clone() })
+            }
+        }
+        head += 1
+    }
+
+    let errors: Vec<str> = []
+    let used: Vec<bool> = Vec.filled(items.len(), false)
+    for slot_ in slots {
+        let (i, hit) = slot(items, slot_.key)
+        if !hit { continue }
+        used[i] = true
+        let full = if name == "" { slot_.key.clone() } else { "$name.${slot_.key}" }
+        let place = child_mut(mut out, slot_.path)
+        match (try decode_value(s, full, items[i].val, slot_.ty, mut place[0], false)) {
+            .Ok(_) => (),
+            .Err(e) => errors.push(e.msg.clone()),
+        }
+    }
+
+    let unused: Vec<str> = []
+    for i in 0..items.len() { if !used[i] { unused.push(items[i].key.clone()) } }
+    if unused.len() > 0 {
+        if rest is .Some(path) {
+            let place = child_mut(mut out, path)
+            if s.types[place[0].ty].kind is .Map {
+                place[0].nil = false
+                for i in 0..items.len() {
+                    if used[i] { continue }
+                    let v = s.zero(s.types[place[0].ty].elem)
+                    let held = v.ty
+                    decode_value(s, name, items[i].val, held, mut v, false)?
+                    put_key(mut place[0], items[i].key, move v)
+                }
+            } else {
+                // The Go decoder panics here; its message is kept as an ordinary error.
+                errors.push("'$name' $PANIC_TEXT")
+            }
+        } else {
+            let shown = if name == "" { s.types[ty].name.clone() } else { name.clone() }
+            errors.push("'$shown' has invalid keys: ${std.text.join(unused, ", ")}")
+        }
+    }
+    if errors.len() > 0 { fail joined_error(errors) }
+}
+
+/// Sets a map entry, keeping keys in byte order.
+pub fn put_key(mut m: Cfg, key: str, move v: Cfg) {
+    let at: u64 = 0
+    while at < m.keys.len() && std.bytes.cmp(m.keys[at], key) is .Less { at += 1 }
+    if at < m.keys.len() && m.keys[at] == key {
+        m.kids[at] = move v
+        return
+    }
+    m.keys.insert(at, key.clone()) ?? ()
+    m.kids.insert(at, move v) ?? ()
+}
+
+fn decode_optional(s: Schema, input: Any, ty: u64, mut out: Cfg) fails { ConfErr } {
+    let elem = s.types[ty].elem
+    let from_conf = s.types[elem].kind is .Struct && !s.types[elem].from_text
+    match input {
+        .Map { nil: false, .. } => (),
+        .Nil | .Map { .. } => if !from_conf {
+            out.kids[0] = s.zero(elem)
+            out.num = NONE
+            return
+        },
+        _ => {
+            s.decode(input, elem, mut out.kids[0], false)?
+            out.num = SOME
+            return
+        },
+    }
+    let conf = Conf.from_map(input)
+    if out.num == NONE && conf.nil { return }
+    let enabled = true
+    if conf.is_set("enabled") {
+        let given = match conf.get("enabled") {
+            .Some(v) => sanitize(v),
+            .None => Any.Nil,
+        }
+        conf.delete("enabled")
+        let .Bool(on) = given else {
+            fail bad("unexpected type ${given.type_name()} for 'enabled': got '${given.format()}' value expected 'true' or 'false'")
+        }
+        enabled = on
+    }
+    s.unmarshal(conf, elem, mut out.kids[0])?
+    if enabled {
+        out.num = SOME
+    } else {
+        out.num = NONE
+        out.kids[0] = s.zero(elem)
+    }
+}
+
+fn decode_slice(s: Schema, name: str, input: Any, ty: u64, mut out: Cfg) fails { ConfErr } {
+    let t: view Type = s.types[ty]
+    match input {
+        .Nil => (),
+        .List { nil: true, .. } => (),
+        .List { items, .. } => {
+            out.nil = false
+            out.kids = []
+            let errors: Vec<str> = []
+            for i in 0..items.len() {
+                let v = s.zero(t.elem)
+                match (try decode_value(s, "$name[$i]", items[i], t.elem, mut v, false)) {
+                    .Ok(_) => (),
+                    .Err(e) => errors.push(e.msg.clone()),
+                }
+                out.kids.push(move v)
+            }
+            if errors.len() > 0 { fail joined_error(errors) }
+        },
+        .Str(x) if t.name == "[]string" => {
+            out.nil = false
+            out.kids = []
+            if x == "" { return }
+            for part in x.split(",") { out.kids.push(Cfg { ty: t.elem, text: part.clone() }) }
+        },
+        .Map { .. } if t.from_map => {
+            try { unmarshal_custom(s, Conf.from_map(input), ty, mut out)? } catch { e => fail named(name, move e) }
+        },
+        _ => fail bad("'$name' source data must be an array or slice, got ${input.kind_name()}"),
+    }
+}
+
+fn decode_map(s: Schema, name: str, input: Any, ty: u64, mut out: Cfg) fails { ConfErr } {
+    let t: view Type = s.types[ty]
+    let items: [Entry] = match input {
+        .Nil => return,
+        .Map { nil: true, .. } => return,
+        .Map { items, .. } => items.view_of(),
+        .Time(_) => {
+            out.nil = false
+            return
+        },
+        _ => fail mistyped(s, name, input, ty),
+    }
+    let key_type: view Type = s.types[t.key]
+    if key_type.from_text {
+        let seen: Vec<str> = []
+        for e in items {
+            let k = Cfg { ty: t.key }
+            try { read_text(key_type.name, e.key, mut k)? } catch { err => fail named(name, move err) }
+            if seen.contains(k.text) {
+                fail bad("'$name' duplicate name ${quote(e.key)} after unmarshaling ${k.text}")
+            }
+            seen.push(k.text.clone())
+        }
+    }
+    out.nil = false
+    let errors: Vec<str> = []
+    let elem: view Type = s.types[t.elem]
+    let fills_nil = elem.kind is .Ptr && s.types[elem.elem].kind is .Struct
+    for e in items {
+        let full = "$name[${e.key}]"
+        let k = Cfg { ty: t.key, text: e.key.clone() }
+        if key_type.from_text { read_text(key_type.name, e.key, mut k)? }
+        let v = s.zero(t.elem)
+        if fills_nil && e.val is .Nil {
+            v.nil = false
+            v.kids = [s.zero(elem.elem)]
+        } else {
+            match (try decode_value(s, full, e.val, t.elem, mut v, false)) {
+                .Ok(_) => (),
+                .Err(err) => {
+                    errors.push(err.msg.clone())
+                    continue
+                },
+            }
+        }
+        put_key(mut out, k.text, move v)
+    }
+    if errors.len() > 0 { fail joined_error(errors) }
+}

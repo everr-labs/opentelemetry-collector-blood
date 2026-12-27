@@ -1,0 +1,127 @@
+/// Match extension, repeat offsets and literal copies.
+// From Blood's std/compress/zstd (v0.0.25), MIT License, Copyright (c) 2026 Anomaly. See LICENSE-blood.
+namespace zstdlevel
+
+/// Cold SIMD/8-byte/scalar continuation of match extension past an inline 8-byte probe
+/// (or within 7 bytes of `input.len`). Kept out-of-line so short matches in
+/// `find_sequences_nodict_17` avoid `ymm` register use (`vzeroupper`) and spilling.
+@cold
+@overflow(wrap)
+priv fn extend_match_tail(input: [u8], prev: u64, at: u64, start_len: u64) -> u64 {
+    let n: u64 = input.len
+    let p: u64 = at + start_len
+    let q: u64 = prev + start_len
+    if n >= 32u64 {
+        let lim32: u64 = n - 32u64
+        while p <= lim32 {
+            let d: u32 = (std.simd.u8x32.load(input, q) != std.simd.u8x32.load(input, p)).bitmask()
+            if d != 0u32 { return (p - at) + d.trailing_zeros().to_u64() }
+            p = p + 32u64; q = q + 32u64
+        }
+    }
+    if n >= 8u64 {
+        let lim8: u64 = n - 8u64
+        while p <= lim8 {
+            let diff8: u64 = std.bytes.load_u64_le(input, q) ^ std.bytes.load_u64_le(input, p)
+            if diff8 != 0u64 { return (p - at) + (diff8.trailing_zeros() >> 3u64) }
+            p = p + 8u64; q = q + 8u64
+        }
+    }
+    while p < n && input[q] == input[p] { p = p + 1u64; q = q + 1u64 }
+    p - at
+}
+
+/// How far the match at `at` and `prev` (`prev < at`) runs past `start_len` already-equal bytes.
+@inline(always)
+@overflow(wrap)
+priv fn extend_match_from(input: [u8], prev: u64, at: u64, start_len: u64) -> u64 {
+    let p: u64 = at + start_len
+    if input.len >= 8u64 && p <= input.len - 8u64 {
+        let diff64: u64 = std.bytes.load_u64_le(input, prev + start_len) ^ std.bytes.load_u64_le(input, p)
+        if diff64 != 0u64 { return start_len + (diff64.trailing_zeros() >> 3u64) }
+        return extend_match_tail(input, prev, at, start_len + 8u64)
+    }
+    extend_match_tail(input, prev, at, start_len)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn encode_offset(dist: u64, ll: u64, mut r0: u64, mut r1: u64, mut r2: u64) -> u64 {
+    if ll > 0u64 {
+        if dist == r0 { return 1u64 }
+        if dist == r1 { r1 = r0; r0 = dist; return 2u64 }
+        if dist == r2 { r2 = r1; r1 = r0; r0 = dist; return 3u64 }
+    } else {
+        if dist == r1 { r1 = r0; r0 = dist; return 1u64 }
+        if dist == r2 { r2 = r1; r1 = r0; r0 = dist; return 2u64 }
+        if r0 > 1u64 && dist == r0 - 1u64 { r2 = r1; r1 = r0; r0 = dist; return 3u64 }
+    }
+    r2 = r1; r1 = r0; r0 = dist
+    dist + 3u64
+}
+
+/// The fast stores may touch the next literal's slot; both slices must have
+/// space for the entire store. Tails without slack use the exact copy.
+@inline
+@overflow(wrap)
+priv fn copy_match_literals(mut dst: [u8], pos: u64, lits: [u8], cursor: u64, ll: u64) {
+    if ll <= 8 && dst.len() >= 8 && pos <= dst.len() - 8 && lits.len() >= 8 && cursor <= lits.len() - 8 {
+        std.bytes.store_u64_le_slice(mut dst, pos, std.bytes.load_u64_le(lits, cursor))
+        return
+    }
+    if ll <= 32 && dst.len() >= 32 && pos <= dst.len() - 32 && lits.len() >= 32 && cursor <= lits.len() - 32 {
+        std.bytes.store_u64_le_slice(mut dst, pos, std.bytes.load_u64_le(lits, cursor))
+        std.bytes.store_u64_le_slice(mut dst, pos + 8, std.bytes.load_u64_le(lits, cursor + 8))
+        if ll > 16 {
+            std.bytes.store_u64_le_slice(mut dst, pos + 16, std.bytes.load_u64_le(lits, cursor + 16))
+            if ll > 24 {
+                std.bytes.store_u64_le_slice(mut dst, pos + 24, std.bytes.load_u64_le(lits, cursor + 24))
+            }
+        }
+        return
+    }
+    copy_literals_long(mut dst, pos, lits, cursor, ll)
+}
+
+priv fn copy_literals_long(mut dst: [u8], pos: u64, lits: [u8], cursor: u64, ll: u64) {
+    copy_slice_bytes(mut dst, pos, lits, cursor, ll)
+}
+
+priv fn ensure_seq_buf(mut seq_buf: buf<SeqCode>, need: u64) {
+    let cur: u64 = seq_buf.len()
+    if cur >= need { return }
+    seq_buf.reserve(need - cur)
+    let zero: SeqCode = SeqCode { a: 0u32, b: 0u32, c: 0u32, pad: 0u32 }
+    for _ in cur..need {
+        seq_buf.push(zero)
+    }
+}
+
+@inline
+priv fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+@inline
+priv fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+@inline
+priv fn log2(value: u64) -> u64 {
+    if value <= 1 { 0 } else { 63u64 - value.leading_zeros() }
+}
+
+@inline
+@overflow(wrap)
+priv fn copy_slice_bytes(mut dst: [u8], pos: u64, src: [u8], from: u64, len: u64) {
+    if pos > dst.len() || len > dst.len() - pos || from > src.len() || len > src.len() - from { return }
+    let k: u64 = 0
+    if len >= 8 {
+        let lim = len - 8
+        while k <= lim {
+            std.bytes.store_u64_le_slice(mut dst, pos + k, std.bytes.load_u64_le(src, from + k))
+            k += 8
+        }
+    }
+    while k < len {
+        dst[pos + k] = src[from + k]
+        k += 1
+    }
+}

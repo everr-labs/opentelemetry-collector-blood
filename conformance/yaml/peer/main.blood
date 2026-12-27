@@ -1,0 +1,287 @@
+/// Runs the yamlv4 package over a batch of cases for the oracle to compare.
+///
+/// The batch is a run of `kind: u8, len: u32le, data`. Each case answers with five sections, each
+/// `len: u32le, data`: the load error, the typed value, the marshalled text, `%v` and `%T`.
+namespace yamlpeer
+
+priv const LOAD: u8 = 0
+priv const VALUE: u8 = 1
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let data = std.sys.Fs.read(args[0])?
+        let out: Vec<u8> = Vec.with_capacity(data.len() * 4)
+        let at: u64 = 0
+        while at + 5 <= data.len() {
+            let kind = data[at]
+            let len = std.bytes.load_u32_le(data, at + 1).to_u64()
+            let input = data[at + 5..at + 5 + len]
+            if kind == VALUE { value_case(mut out, input) } else { load_case(mut out, input, kind == LOAD) }
+            at += 5 + len
+        }
+        std.sys.Fs.write(args[1], out)?
+    }
+}
+
+priv fn section(mut out: Vec<u8>, data: [u8]) {
+    if data.len() > 1 << 18 {
+        let hash: u64 = 0xCBF2_9CE4_8422_2325
+        for b in data { hash = (hash ^ b.to_u64()).wrapping_mul(0x100_0000_01B3) }
+        let short: str = "#${data.len()}#$hash"
+        push_len(mut out, short.len())
+        out.push_bytes(short)
+        return
+    }
+    push_len(mut out, data.len())
+    out.push_bytes(data)
+}
+
+priv fn push_len(mut out: Vec<u8>, n: u64) {
+    for k in 0..4 { out.push((n >> (k * 8)).to_u8()) }
+}
+
+priv fn load_case(mut out: Vec<u8>, input: [u8], marshal: bool) {
+    match try yamlv4.load(input) {
+        .Ok(v) => {
+            push_len(mut out, 0)
+            answer(mut out, v, marshal)
+        }
+        .Err(e) => {
+            section(mut out, e.msg)
+            for _ in 0..4 { push_len(mut out, 0) }
+        }
+    }
+}
+
+priv fn value_case(mut out: Vec<u8>, input: [u8]) {
+    let r = Reader { s: input }
+    let v = r.value()
+    push_len(mut out, 0)
+    answer(mut out, v, true)
+}
+
+priv fn answer(mut out: Vec<u8>, v: yamlv4.Value, marshal: bool) {
+    let text: Vec<u8> = []
+    dump(mut text, v)
+    section(mut out, text)
+    if marshal { section(mut out, yamlv4.marshal(v)) } else { push_len(mut out, 0) }
+    section(mut out, yamlv4.go_sprint_bytes(v))
+    section(mut out, yamlv4.go_type_name(v))
+}
+
+priv fn put_number(mut b: Vec<u8>, tag: u8, n: i64) {
+    b.push(tag)
+    b.push_i64(n)
+    b.push(';')
+}
+
+/// A list or map being dumped; a list has no `keys`.
+@derive(Copy)
+priv struct Dumping {
+    values: [yamlv4.Value]
+    keys: Option<[yamlv4.Value]>
+    // Where this collection's entries begin in the stack of entry starts.
+    base: u64
+    i: u64 = 0
+}
+
+/// The typed canonical form; map entries are sorted by their encoding.
+priv fn dump(mut b: Vec<u8>, v: yamlv4.Value) {
+    if !dump_leaf(mut b, v) { return }
+    let stack: Vec<Dumping> = []
+    let starts: Vec<u64> = []
+    if v.children() is .Some(values) { stack.push(Dumping { values, keys: v.child_keys(), base: 0 }) }
+    while !stack.is_empty() {
+        let top = stack.len() - 1
+        let f = stack[top]
+        if f.i == f.values.len() {
+            if f.keys is .Some(_) {
+                sort_entries(mut b, starts[f.base..starts.len()])
+                starts.truncate(f.base)
+                b.push('}')
+            } else {
+                b.push(']')
+            }
+            stack.truncate(top)
+            continue
+        }
+        stack[top].i = f.i + 1
+        if f.keys is .Some(keys) {
+            starts.push(b.len())
+            let _ = dump_leaf(mut b, keys[f.i])
+        }
+        if dump_leaf(mut b, f.values[f.i]) {
+            if f.values[f.i].children() is .Some(values) {
+                stack.push(Dumping { values, keys: f.values[f.i].child_keys(), base: starts.len() })
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Piece { bytes: [u8] }
+
+/// Reorders the entries that begin at `starts` and run to the end of the buffer.
+priv fn sort_entries(mut b: Vec<u8>, starts: [u64]) {
+    if starts.len() < 2 { return }
+    let first = starts[0]
+    let old = b[first..b.len()].to_vec()
+    let entries: Vec<Piece> = []
+    for i in 0..starts.len() {
+        let end = if i + 1 < starts.len() { starts[i + 1] - first } else { old.len() }
+        entries.push(Piece { bytes: old[starts[i] - first..end] })
+    }
+    entries.sort_by { x, y => std.slice.cmp<u8>(x.bytes, y.bytes) }
+    b.truncate(first)
+    for e in entries { b.push_bytes(e.bytes) }
+}
+
+/// Dumps a leaf whole, or what opens a collection; `true` for a collection.
+priv fn dump_leaf(mut b: Vec<u8>, v: yamlv4.Value) -> bool {
+    match v {
+        .Null => b.push('n')
+        .Bool(x) => b.push_str(if x { "btrue;" } else { "bfalse;" })
+        .Int(n) => put_number(mut b, 'i', n)
+        .Int64(n) => put_number(mut b, 'I', n)
+        .Duration(n) => put_number(mut b, 'd', n)
+        .Uint64(n) => {
+            b.push('u')
+            b.push_u64(n)
+            b.push(';')
+        }
+        .Float(f) => if f != f { b.push_str("fnan;") } else {
+            b.push('f')
+            b.push_u64(f.to_bits())
+            b.push(';')
+        }
+        .Str(s) => {
+            put_number(mut b, 's', s.len().to_i64())
+            b.push_bytes(s)
+        }
+        .RawStr(s) => {
+            put_number(mut b, 'r', s.len().to_i64())
+            b.push_bytes(s)
+        }
+        .Time(t) => {
+            put_number(mut b, 't', t.sec)
+            b.push_u64(t.nsec.to_u64())
+            b.push(';')
+            b.push_i64(t.offset.to_i64())
+            b.push(';')
+            b.push(match t.zone {
+                .Utc => 'U'
+                .Local => 'L'
+                .Fixed => 'F'
+            })
+        }
+        .NilList => b.push('N')
+        .List(_) => {
+            b.push('[')
+            return true
+        }
+        .Map(m) => {
+            if m.is_nil() {
+                b.push(if m.is_general() { 'G' } else { 'M' })
+            } else {
+                b.push(if m.is_general() { '<' } else { '{' })
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Reads values back from the dump form.
+priv struct Reader {
+    s: [u8]
+    at: u64 = 0
+}
+
+priv fn Reader.next(mut r: Reader) -> u8 {
+    let c = r.s[r.at]
+    r.at += 1
+    c
+}
+
+priv fn Reader.unsigned(mut r: Reader) -> u64 {
+    let n: u64 = 0
+    while true {
+        let c = r.next()
+        if c == ';' { break }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    n
+}
+
+priv fn Reader.signed(mut r: Reader) -> i64 {
+    if r.s[r.at] != '-' { return r.unsigned().to_i64() }
+    r.at += 1
+    0u64.wrapping_sub(r.unsigned()).to_i64()
+}
+
+priv fn Reader.bytes(mut r: Reader) -> Vec<u8> {
+    let n = r.unsigned()
+    let out = r.s[r.at..r.at + n].to_vec()
+    r.at += n
+    out
+}
+
+priv fn Reader.value(mut r: Reader) -> yamlv4.Value {
+    match r.next() {
+        'b' => {
+            let yes = r.s[r.at] == 't'
+            while r.next() != ';' {}
+            .Bool(yes)
+        }
+        'i' => .Int(r.signed())
+        'I' => .Int64(r.signed())
+        'd' => .Duration(r.signed())
+        'u' => .Uint64(r.unsigned())
+        'f' => {
+            if r.s[r.at] == 'n' {
+                r.at += 4
+                return .Float(std.f64.NAN)
+            }
+            .Float(std.f64.from_bits(r.unsigned()))
+        }
+        's' => {
+            let b = r.bytes()
+            .Str(std.text.from_utf8_lossy(b))
+        }
+        'r' => .RawStr(r.bytes())
+        't' => {
+            let sec = r.signed()
+            let nsec = r.unsigned().to_u32()
+            let offset = r.signed().to_i32()
+            let zone: yamlv4.Zone = match r.next() {
+                'U' => .Utc
+                'L' => .Local
+                _ => .Fixed
+            }
+            .Time(yamlv4.Timestamp { sec, nsec, offset, zone })
+        }
+        'N' => .NilList
+        'M' => .Map(yamlv4.Mapping.new_nil(false))
+        'G' => .Map(yamlv4.Mapping.new_nil(true))
+        '[' => {
+            let items: Vec<yamlv4.Value> = []
+            while r.s[r.at] != ']' { items.push(r.value()) }
+            r.at += 1
+            .List(move items)
+        }
+        '{' => .Map(r.entries(yamlv4.Mapping.new()))
+        '<' => .Map(r.entries(yamlv4.Mapping.new_general()))
+        _ => .Null
+    }
+}
+
+priv fn Reader.entries(mut r: Reader, move m: yamlv4.Mapping) -> yamlv4.Mapping {
+    while r.s[r.at] != '}' {
+        let key = r.value()
+        let value = r.value()
+        m.insert_key(move key, move value)
+    }
+    r.at += 1
+    move m
+}

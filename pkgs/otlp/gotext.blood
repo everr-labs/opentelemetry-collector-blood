@@ -1,0 +1,339 @@
+/// Go's text for quoted strings, characters and number parsing errors.
+namespace otlp
+
+/// strconv.IsPrint.
+priv fn is_print(r: u32) -> bool {
+    let lo: u64 = 0
+    let hi = PRINT_EDGES.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if PRINT_EDGES[mid] <= r { lo = mid + 1 } else { hi = mid }
+    }
+    lo % 2 == 1
+}
+
+/// Appends a code point as UTF-8, with U+FFFD for surrogates and values out of range.
+priv fn push_rune(mut out: std.bytes.Bytes, r: u32) {
+    let c = if r > 0x10FFFF || (r >= 0xD800 && r <= 0xDFFF) { 0xFFFD } else { r }
+    if c < 0x80 {
+        out.push_byte(c.to_u8())
+    } else if c < 0x800 {
+        out.push_byte((0xC0 | c >> 6).to_u8())
+        out.push_byte((0x80 | c & 63).to_u8())
+    } else if c < 0x10000 {
+        out.push_byte((0xE0 | c >> 12).to_u8())
+        out.push_byte((0x80 | c >> 6 & 63).to_u8())
+        out.push_byte((0x80 | c & 63).to_u8())
+    } else {
+        out.push_byte((0xF0 | c >> 18).to_u8())
+        out.push_byte((0x80 | c >> 12 & 63).to_u8())
+        out.push_byte((0x80 | c >> 6 & 63).to_u8())
+        out.push_byte((0x80 | c & 63).to_u8())
+    }
+}
+
+/// The code point of the valid UTF-8 sequence of `width` bytes at `at`.
+priv fn rune_at(s: [u8], at: u64, width: u64) -> u32 {
+    let b = s[at].to_u32()
+    if width == 1 { return b }
+    let r = if width == 2 { b & 31 } else if width == 3 { b & 15 } else { b & 7 }
+    for i in 1..width { r = r << 6 | (s[at + i] & 63).to_u32() }
+    r
+}
+
+priv fn push_hex_digits(mut out: std.bytes.Bytes, v: u32, count: u32) {
+    let left = count
+    while left > 0 {
+        left -= 1
+        out.push_byte(std.enc.hex_digit_lower((v >> left * 4 & 15).to_u64()))
+    }
+}
+
+/// strconv.Quote.
+priv fn push_quoted(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_byte('"')
+    let at: u64 = 0
+    while at < s.len() {
+        match try std.bytes.utf8_step(s, at) {
+            .Ok(width) => {
+                push_quoted_rune(mut out, rune_at(s, at, width))
+                at += width
+            }
+            .Err(_) => {
+                out.push_str("\\x")
+                push_hex_digits(mut out, s[at].to_u32(), 2)
+                at += 1
+            }
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn push_quoted_rune(mut out: std.bytes.Bytes, r: u32) {
+    if r == 0x22 || r == 0x5C {
+        out.push_byte('\\')
+        out.push_byte(r.to_u8())
+        return
+    }
+    if is_print(r) {
+        push_rune(mut out, r)
+        return
+    }
+    out.push_byte('\\')
+    if r >= 7 && r <= 13 {
+        out.push_byte("abtnvfr".byte(r.to_u64() - 7))
+    } else if r < 0x20 || r == 0x7F {
+        out.push_byte('x')
+        push_hex_digits(mut out, r, 2)
+    } else if r < 0x10000 {
+        out.push_byte('u')
+        push_hex_digits(mut out, r, 4)
+    } else {
+        out.push_byte('U')
+        push_hex_digits(mut out, r, 8)
+    }
+}
+
+/// The outcome of a strconv parse: the bits of the value, and whether Go reports a syntax or a
+/// range error.
+@derive(Copy)
+priv struct Parsed {
+    bits: u64
+    fault: u32
+}
+
+priv const PARSE_OK: u32 = 0
+priv const PARSE_SYNTAX: u32 = 1
+priv const PARSE_RANGE: u32 = 2
+
+/// The text of a strconv.NumError.
+priv fn push_num_error(mut out: std.bytes.Bytes, func: str, input: [u8], fault: u32) {
+    out.push_str("strconv.")
+    out.push_str(func)
+    out.push_str(": parsing ")
+    push_quoted(mut out, input)
+    out.push_str(if fault == PARSE_RANGE { ": value out of range" } else { ": invalid syntax" })
+}
+
+/// strconv.ParseUint(s, 10, bits).
+priv fn parse_uint(s: [u8], bits: u64) -> Parsed {
+    if s.len() == 0 { return Parsed { bits: 0, fault: PARSE_SYNTAX } }
+    let max: u64 = if bits == 32 { 0xFFFF_FFFF } else { 0xFFFF_FFFF_FFFF_FFFF }
+    let v: u64 = 0
+    for b in s {
+        if b < '0' || b > '9' { return Parsed { bits: 0, fault: PARSE_SYNTAX } }
+        let d = (b - '0').to_u64()
+        if v > max / 10 || v * 10 > max - d { return Parsed { bits: max, fault: PARSE_RANGE } }
+        v = v * 10 + d
+    }
+    Parsed { bits: v, fault: PARSE_OK }
+}
+
+/// strconv.ParseInt(s, 10, bits).
+priv fn parse_int(s: [u8], bits: u64) -> Parsed {
+    if s.len() == 0 { return Parsed { bits: 0, fault: PARSE_SYNTAX } }
+    let neg = s[0] == '-'
+    let u = parse_uint(if neg || s[0] == '+' { s[1..s.len()] } else { s }, bits)
+    if u.fault != PARSE_OK { return u }
+    let limit: u64 = if bits == 32 { 1 << 31 } else { 1 << 63 }
+    if u.bits > limit || (u.bits == limit && !neg) { return Parsed { bits: 0, fault: PARSE_RANGE } }
+    Parsed { bits: if neg && u.bits != 0 { (u.bits ^ 0xFFFF_FFFF_FFFF_FFFF) + 1 } else { u.bits }, fault: PARSE_OK }
+}
+
+@inline(always)
+priv fn lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+@inline(always)
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn equals_fold(s: [u8], word: str) -> bool {
+    if s.len() != word.len() { return false }
+    for i in 0..s.len() { if lower(s[i]) != word.byte(i) { return false } }
+    true
+}
+
+/// Whether the underscores in a number literal separate digits, as Go's syntax asks.
+priv fn underscores_ok(s: [u8]) -> bool {
+    let i: u64 = if s.len() > 0 && (s[0] == '-' || s[0] == '+') { 1 } else { 0 }
+    let hex = false
+    let digit = false
+    let under = false
+    if s.len() >= i + 2 && s[i] == '0' {
+        let c = lower(s[i + 1])
+        if c == 'b' || c == 'o' || c == 'x' {
+            hex = c == 'x'
+            digit = true
+            i += 2
+        }
+    }
+    while i < s.len() {
+        let c = lower(s[i])
+        if is_digit(c) || (hex && c >= 'a' && c <= 'f') {
+            digit = true
+            under = false
+        } else if c == '_' {
+            if !digit { return false }
+            digit = false
+            under = true
+        } else {
+            if under { return false }
+            digit = false
+        }
+        i += 1
+    }
+    !under
+}
+
+/// strconv.ParseFloat(s, 64), or with `narrow` the errors of strconv.ParseFloat(s, 32).
+priv fn parse_float(s: [u8], narrow: bool) -> Parsed {
+    let bad = Parsed { bits: 0, fault: PARSE_SYNTAX }
+    if s.len() == 0 { return bad }
+    if equals_fold(s, "nan") { return Parsed { bits: 0x7FF8_0000_0000_0001, fault: PARSE_OK } }
+    let signed = s[0] == '-' || s[0] == '+'
+    let sign: u64 = if s[0] == '-' { NEG_ZERO } else { 0 }
+    let i: u64 = if signed { 1 } else { 0 }
+    let body = s[i..s.len()]
+    if equals_fold(body, "inf") || equals_fold(body, "infinity") {
+        return Parsed { bits: 0x7FF0_0000_0000_0000 | sign, fault: PARSE_OK }
+    }
+    if s.len() > i + 2 && s[i] == '0' && lower(s[i + 1]) == 'x' { return parse_hex_float(s, i + 2, sign) }
+    // Only the syntax is checked here; the digits go to the correctly rounding parser.
+    let digits = false
+    let dot = false
+    let under = false
+    while i < s.len() {
+        let c = s[i]
+        if c == '_' {
+            under = true
+        } else if c == '.' && !dot {
+            dot = true
+        } else if is_digit(c) {
+            digits = true
+        } else {
+            break
+        }
+        i += 1
+    }
+    if !digits { return bad }
+    if i < s.len() {
+        if lower(s[i]) != 'e' { return bad }
+        i += 1
+        if i < s.len() && (s[i] == '+' || s[i] == '-') { i += 1 }
+        if i >= s.len() || !is_digit(s[i]) { return bad }
+        while i < s.len() {
+            if s[i] == '_' { under = true } else if !is_digit(s[i]) { return bad }
+            i += 1
+        }
+    }
+    if under {
+        if !underscores_ok(s) { return bad }
+        let plain: Vec<u8> = []
+        for b in s { if b != '_' { plain.push(b) } }
+        return parse_decimal(plain, narrow)
+    }
+    parse_decimal(s, narrow)
+}
+
+priv fn parse_decimal(s: [u8], narrow: bool) -> Parsed {
+    match try std.num.parse_f64_bytes(s) {
+        .Ok(v) => {
+            let bits = std.f64.to_bits(v)
+            if bits & 0x7FFF_FFFF_FFFF_FFFF == 0x7FF0_0000_0000_0000 { return Parsed { bits, fault: PARSE_RANGE } }
+            if narrow {
+                match try std.num.parse_f32_bytes(s) {
+                    .Ok(x) => if std.f32.to_bits(x) & 0x7FFF_FFFF == 0x7F80_0000 { return Parsed { bits, fault: PARSE_RANGE } },
+                    .Err(_) => {}
+                }
+            }
+            Parsed { bits, fault: PARSE_OK }
+        }
+        .Err(_) => Parsed { bits: 0, fault: PARSE_SYNTAX },
+    }
+}
+
+/// A hexadecimal float after its 0x prefix, which must have a binary exponent.
+priv fn parse_hex_float(s: [u8], from: u64, sign: u64) -> Parsed {
+    let bad = Parsed { bits: 0, fault: PARSE_SYNTAX }
+    let mant: u64 = 0
+    let exp: i64 = 0
+    let trunc = false
+    let digits = false
+    let dot = false
+    let under = false
+    let i = from
+    while i < s.len() {
+        let c = lower(s[i])
+        if c == '_' {
+            under = true
+        } else if c == '.' {
+            if dot { return bad }
+            dot = true
+        } else if is_digit(c) || (c >= 'a' && c <= 'f') {
+            digits = true
+            let d = if is_digit(c) { c - '0' } else { c - 'a' + 10 }
+            if mant >> 60 == 0 {
+                mant = mant << 4 | d.to_u64()
+                if dot { exp -= 4 }
+            } else {
+                if d != 0 { trunc = true }
+                if !dot { exp += 4 }
+            }
+        } else {
+            break
+        }
+        i += 1
+    }
+    if !digits || i + 1 >= s.len() || lower(s[i]) != 'p' { return bad }
+    i += 1
+    let neg_exp = s[i] == '-'
+    if s[i] == '+' || s[i] == '-' { i += 1 }
+    if i >= s.len() || !is_digit(s[i]) { return bad }
+    let e: i64 = 0
+    while i < s.len() {
+        if s[i] == '_' {
+            under = true
+        } else if is_digit(s[i]) {
+            if e < 10000 { e = e * 10 + (s[i] - '0').to_i64() }
+        } else {
+            return bad
+        }
+        i += 1
+    }
+    if under && !underscores_ok(s) { return bad }
+    exp += if neg_exp { 0 - e } else { e }
+    if mant == 0 { return Parsed { bits: sign, fault: PARSE_OK } }
+    pack_float(mant, exp, trunc, sign)
+}
+
+/// mant * 2^exp rounded to the nearest float64, ties to even. `trunc` means nonzero bits were cut.
+priv fn pack_float(mantissa: u64, exponent: i64, trunc: bool, sign: u64) -> Parsed {
+    let mant = mantissa
+    let exp = exponent + 52
+    while mant >> 54 == 0 {
+        mant = mant << 1
+        exp -= 1
+    }
+    if trunc { mant |= 1 }
+    while mant >> 55 != 0 {
+        mant = mant >> 1 | mant & 1
+        exp += 1
+    }
+    while mant > 1 && exp < 0 - 1024 {
+        mant = mant >> 1 | mant & 1
+        exp += 1
+    }
+    let round = mant & 3
+    mant = mant >> 2
+    round |= mant & 1
+    exp += 2
+    if round == 3 {
+        mant += 1
+        if mant == 1 << 53 {
+            mant = mant >> 1
+            exp += 1
+        }
+    }
+    if mant >> 52 == 0 { exp = 0 - 1023 }
+    if exp > 1023 { return Parsed { bits: 0x7FF0_0000_0000_0000 | sign, fault: PARSE_RANGE } }
+    Parsed { bits: mant & 0xF_FFFF_FFFF_FFFF | (exp + 1023).to_u64() << 52 | sign, fault: PARSE_OK }
+}

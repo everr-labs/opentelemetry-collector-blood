@@ -1,0 +1,100 @@
+/// What a handler sees and fills in.
+namespace wire
+
+@derive(Copy, Eq, Show) pub enum Proto { Grpc, Http1, Http2 }
+/// `Shake`: a TLS handshake with an HTTP server failed, `fault` says why. There is no request then, and
+/// nobody reads the reply. Only with `faults_to_handler`.
+@derive(Copy, Eq, Show) pub enum Phase { Head, Call, Shake }
+@derive(Copy, Eq, Show) pub enum FaultStage { Decoder, Body }
+
+/// `Done`: the reply is the answer. `Block`: call again on a worker thread, where it may block.
+/// `Continue`: only for phase `.Head`, go on and read the body.
+@derive(Copy, Eq, Show) pub enum Verdict { Done, Block, Continue }
+
+/// A body that could not be read or decoded.
+@derive(Eq, Show) pub struct Fault { pub status: u32, pub text: str, pub stage: FaultStage }
+
+@derive(Eq, Show)
+pub struct Peer {
+    pub network: str, pub addr: str, pub ip: str, pub port: u16, pub local_addr: str, pub tls: Option<TlsInfo>,
+}
+
+/// One call. Valid only while the handler runs.
+pub struct Request {
+    pub phase: Phase, pub proto: Proto,
+    pub method: view str, pub path: view str, pub query: view str, pub host: view str,
+    pub headers: view HeaderList, pub body: [u8], pub peer: view Peer,
+    /// HTTP: bytes of the body as it came, before decoding.
+    pub raw_size: u64,
+    pub deadline_ns: Option<u64>, pub fault: Option<view Fault>, pub may_block: bool,
+    priv cancel: Option<view std.sync.Atomic<u32>>, priv metadata: bool,
+}
+
+/// The first value of `name`, in any case.
+pub fn Request.header(r: Request, name: str) -> Option<view str> { r.headers.get(name) }
+
+/// Whether the peer went away or its deadline passed.
+pub fn Request.is_cancelled(r: Request) -> bool {
+    if r.deadline_ns is .Some(at) { if now_ns() >= at { return true } }
+    if r.cancel is .Some(c) { return flag_set(c) }
+    false
+}
+
+priv fn flag_set(a: std.sync.Atomic<u32>) -> bool { a.load(.Acquire) != 0 }
+
+/// The `client.Metadata` the collector builds from this request when `include_metadata` is set.
+pub fn Request.client_metadata(r: Request, mut out: HeaderList) {
+    out.clear()
+    if !r.metadata { return }
+    let host = false
+    for i in 0..r.headers.len() {
+        let low = std.text.ascii_lower_str(r.headers.name(i).to_owned())
+        if low == "host" { host = true }
+        out.add(low, r.headers.value(i))
+    }
+    if !host && !r.host.is_empty() { out.add("host", r.host) }
+}
+
+/// The answer, reused between calls.
+pub struct Reply {
+    pub status: u32, pub headers: HeaderList, pub trailers: HeaderList, pub body: std.bytes.Bytes,
+    pub code: u32, pub message: str, pub details: Vec<u8>,
+}
+
+priv fn reply_new() -> Reply {
+    Reply {
+        status: 200, headers: HeaderList.new(), trailers: HeaderList.new(), body: std.bytes.Bytes.new(),
+        code: 0, message: "", details: [],
+    }
+}
+
+priv fn reply_clear(mut r: Reply) {
+    r.status = 200
+    r.headers.clear()
+    r.trailers.clear()
+    r.body.clear()
+    r.code = 0
+    r.message.clear()
+    r.details.clear()
+}
+
+/// Ends a gRPC call with a status.
+pub fn Reply.fail_with(mut r: Reply, code: u32, message: str) {
+    r.code = code
+    r.message.clear()
+    r.message.push(message)
+    r.body.clear()
+}
+
+/// `http.Error`.
+pub fn Reply.http_error(mut r: Reply, status: u32, text: str) {
+    r.headers.remove("Content-Length")
+    r.headers.remove("Etag")
+    r.headers.remove("Last-Modified")
+    r.headers.set("Content-Type", "text/plain; charset=utf-8")
+    r.headers.set("X-Content-Type-Options", "nosniff")
+    r.status = status
+    r.body.clear()
+    r.body.push_str(text)
+    r.body.push_byte('\n')
+}

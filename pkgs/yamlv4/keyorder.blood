@@ -1,0 +1,137 @@
+/// The order in which marshalling writes the keys of a map.
+namespace yamlv4
+
+/// The numeric reading of a key: numbers and booleans compare with each other.
+priv fn key_number(v: Value) -> Option<f64> {
+    match v {
+        .Bool(b) => .Some(if b { 1.0 } else { 0.0 })
+        .Int(n) | .Int64(n) | .Duration(n) => .Some(n.to_f64())
+        .Uint64(n) => .Some(n.to_f64())
+        .Float(f) => .Some(f)
+        _ => .None
+    }
+}
+
+/// `reflect.Kind` of a key.
+priv fn key_kind(v: Value) -> u64 {
+    match v {
+        .Bool(_) => 1
+        .Int(_) => 2
+        .Int64(_) | .Duration(_) => 6
+        .Uint64(_) => 11
+        .Float(_) => 14
+        .Null => 20
+        .Map(_) => 21
+        .List(_) | .NilList => 23
+        .Str(_) | .RawStr(_) => 24
+        .Time(_) => 25
+    }
+}
+
+/// `.Equal` stands for "neither is less", which `NaN` gives against every number. Go then keeps
+/// whatever order its randomized map iteration produced; here the document order stays.
+priv fn compare_for_output(a: Value, b: Value) -> Ordering {
+    if a is .Str(x) {
+        if b is .Str(y) { return natural_order(x, y) }
+    }
+    let ka = key_kind(a)
+    let kb = key_kind(b)
+    if key_number(a) is .Some(x) {
+        if key_number(b) is .Some(y) {
+            if x != y { return if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+            if ka != kb { return ka.cmp(kb) }
+            return compare_same_kind(a, b)
+        }
+    }
+    if ka == 24 && kb == 24 {
+        return match a {
+            .Str(x) => natural_order_to(x, b)
+            .RawStr(x) => natural_order_to(x, b)
+            _ => .Equal
+        }
+    }
+    ka.cmp(kb)
+}
+
+/// Two integers of one kind whose floats are equal may still differ.
+priv fn compare_same_kind(a: Value, b: Value) -> Ordering {
+    match a {
+        .Int(x) => if b is .Int(y) { x.cmp(y) } else { .Equal }
+        .Int64(x) | .Duration(x) => match b {
+            .Int64(y) | .Duration(y) => x.cmp(y)
+            _ => .Equal
+        }
+        .Uint64(x) => if b is .Uint64(y) { x.cmp(y) } else { .Equal }
+        _ => .Equal
+    }
+}
+
+priv fn natural_order_to(a: [u8], b: Value) -> Ordering {
+    match b {
+        .Str(y) => natural_order(a, y)
+        .RawStr(y) => natural_order(a, y)
+        _ => .Equal
+    }
+}
+
+/// The code point at `i` as `[]rune(s)` holds it: a stray byte is one U+FFFD.
+priv fn rune_at(s: [u8], i: u64) -> Rune {
+    if s[i] < 0x80 { return Rune { code: s[i].to_u32(), width: 1 } }
+    let r = decode_rune(s, i)
+    if r.width == 0 { Rune { code: 0xFFFD, width: 1 } } else { r }
+}
+
+/// A digit run read as a number that wraps, and how many digits it had.
+@derive(Copy)
+priv struct Run { value: i64, count: u64 }
+
+priv fn read_run(s: [u8], start: i64) -> Run {
+    let i: u64 = 0
+    let value = start
+    let count: u64 = 0
+    while i < s.len() {
+        let r = rune_at(s, i)
+        if !is_unicode_digit(r.code) { break }
+        value = value.wrapping_mul(10).wrapping_add(r.code.to_i64() - 48)
+        count += 1
+        i += r.width
+    }
+    Run { value, count }
+}
+
+/// Text order in which digit runs compare as numbers and letters come after everything else.
+priv fn natural_order(a: [u8], b: [u8]) -> Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    // About the digits just passed: whether there are any, and whether one is not `0`.
+    let digits = false
+    let nonzero = false
+    while i < a.len() && j < b.len() {
+        let x = rune_at(a, i)
+        let y = rune_at(b, j)
+        if x.code != y.code {
+            return order_at_difference(a[i..a.len()], b[j..b.len()], digits, nonzero)
+        }
+        digits = is_unicode_digit(x.code)
+        nonzero = digits && (nonzero || x.code != '0')
+        i += x.width
+        j += y.width
+    }
+    (a.len() - i).cmp(b.len() - j)
+}
+
+/// `a` and `b` start at the first code point that differs.
+priv fn order_at_difference(a: [u8], b: [u8], digits: bool, nonzero: bool) -> Ordering {
+    let x = rune_at(a, 0).code
+    let y = rune_at(b, 0).code
+    let x_letter = is_letter(x)
+    let y_letter = is_letter(y)
+    if x_letter && y_letter { return x.cmp(y) }
+    if x_letter || y_letter { return if x_letter == digits { .Less } else { .Greater } }
+    let start: i64 = if (x == '0' || y == '0') && nonzero { 1 } else { 0 }
+    let m = read_run(a, start)
+    let n = read_run(b, start)
+    if m.value != n.value { return m.value.cmp(n.value) }
+    if m.count != n.count { return m.count.cmp(n.count) }
+    x.cmp(y)
+}

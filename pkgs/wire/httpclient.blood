@@ -1,0 +1,882 @@
+/// The HTTP client: `http.Client` over `http.Transport` with the collector's middlewares. Requests
+/// run on the calling thread; HTTP/2 connections are read by the pool's I/O thread.
+namespace wire
+
+pub struct HttpRequest {
+    pub method: str = "POST",
+    pub url: str,
+    pub headers: Vec<Header> = [],
+    pub body: [u8],
+    pub timeout_ns: i64 = 0,
+}
+
+pub struct HttpResponse {
+    pub status: u32, pub proto: str, pub headers: HeaderList, pub body: std.bytes.Bytes, pub body_error: str,
+}
+
+pub fn HttpResponse.new() -> HttpResponse {
+    HttpResponse { status: 0, proto: "", headers: HeaderList.new(), body: std.bytes.Bytes.new(), body_error: "" }
+}
+
+pub fn HttpResponse.retry_after(r: HttpResponse) -> Option<str> {
+    match r.headers.bytes("Retry-After") { .Some(v) => if v.len() > 0 { .Some(owned(v)) } else { .None }, .None => .None }
+}
+
+/// A pooled HTTP client. Any number of threads may use one through `share`.
+pub linear struct HttpClient { priv core: std.sync.Shared<HttpCore> }
+
+// ---- configuration ----
+
+priv fn http_coding(name: str) -> Option<Coding> {
+    match name {
+        "gzip" => .Some(.Gzip), "zlib" | "deflate" => .Some(.Zlib), "snappy" => .Some(.SnappyBlock), "x-snappy-framed" => .Some(.SnappyFramed),
+        "zstd" => .Some(.Zstd), "lz4" => .Some(.Lz4), _ => .None,
+    }
+}
+
+pub fn HttpClientConfig.validate(c: HttpClientConfig) -> Option<str> {
+    if c.compression.is_empty() || c.compression == "none" { return .None }
+    let n = c.compression_level
+    match c.compression {
+        "gzip" | "zlib" | "deflate" => if n >= -2 && n <= 9 { return .None },
+        "zstd" => return .None,
+        _ => {},
+    }
+    if n != 0 { return .Some("unsupported parameters {Level:$n} for compression type ${quote(c.compression)}") }
+    .None
+}
+
+pub fn HttpClient.open(cfg: HttpClientConfig) -> HttpClient needs { Host } fails { Error } {
+    quiet_pipes()
+    let coding: Option<Coding> = .None
+    if !cfg.compression.is_empty() && cfg.compression != "none" {
+        coding = http_coding(cfg.compression)
+        if coding is .None { fail config_error("unsupported compression type ${quote(cfg.compression)}") }
+    }
+    let h2 = cfg.force_attempt_http2 || cfg.http2_read_idle_timeout > 0
+    let alpn: [u8] = if h2 { b"\x02h2\x08http/1.1" } else { b"" }
+    let tls: Vec<ClientTls> = Vec.new()
+    if client_tls_open(cfg.tls, alpn.to_vec())? is .Some(t) { tls.push(t) }
+    let proxy: Option<Url> = .None
+    if !cfg.proxy_url.is_empty() {
+        proxy = try { .Some(parse_url(cfg.proxy_url, true)?) } catch { Error { kind, text } => { for t in tls { Ossl.ctx_free(t.ctx) }; fail Error { kind, text } } }
+    }
+    let q: Queue = Queue.open() catch { std.os.Errno { code } => {
+        for t in tls { Ossl.ctx_free(t.ctx) }
+        fail Error { kind: .Io, text: sys_error_text(code) }
+    } }
+    let host: str = ""
+    let headers: Vec<Header> = Vec.new()
+    for h in cfg.headers {
+        let name = canonical_name(h.name)
+        if name == "Host" && !h.value.is_empty() { host = h.value.clone() }
+        headers.push(Header { name, value: h.value.clone() })
+    }
+    let per_host: u64 = 2
+    let idle_ns: i64 = 0
+    let reuse = false
+    if cfg.keepalive is .Some(k) {
+        reuse = k.max_idle_conns_per_host >= 0
+        if k.max_idle_conns_per_host > 0 { per_host = k.max_idle_conns_per_host.to_u64() }
+        idle_ns = k.idle_conn_timeout
+    }
+    let core = std.sync.Shared.new(HttpCore {
+        cfg: cfg.clone(), headers: move headers, host: move host, coding, proxy: move proxy, rules: proxy_rules(), h2, reuse, idle_ns, per_host,
+        tls: std.sync.Mutex.new(move tls),
+        pool: std.sync.Mutex.new(HttpPool { hosts: Vec.new_linear(), idle: [], newborn: Vec.new_linear(), waiting: 0, next_id: 0, closed: false, wake_at: 0 }),
+        gate: std.sync.Semaphore.new(0), q, jar: std.sync.Mutex.new(jar_new()), scratch: std.sync.Mutex.new(Vec.new<Scratch>()),
+        work: std.sync.Mutex.new(Vec.new<Work>()), handles: std.sync.Atomic.new<u32>(1), threads: std.sync.Mutex.new(Vec.new_linear<std.sys.Thread<()>>()),
+    })
+    let io = std.sys.Thread.spawn(core.share()) { move a =>
+        std.sync.Shared.with(a) { c => http_io(c) }
+        http_release(move a)
+    }
+    let ok = match move io {
+        .Ok(t) => {
+            let own = Vec.new_linear<std.sys.Thread<()>>()
+            own.push_linear(move t)
+            std.sync.Shared.with(core) { c => std.sync.Mutex.with(c.threads) { mut v => std.mem.swap(mut v, mut own) } }
+            Vec.drain_with(move own) { move x => std.sys.Thread.join(move x) }
+            true
+        },
+        .Err(e) => { http_release(move e.arg); false },
+    }
+    if !ok {
+        http_release(move core)
+        fail Error { kind: .Io, text: "cannot start a thread" }
+    }
+    HttpClient { core: move core }
+}
+
+priv fn http_release(move core: std.sync.Shared<HttpCore>) needs { Sys, Ossl } {
+    std.sync.Shared.release_with(move core) { move c =>
+        let HttpCore { tls, pool, threads, scratch, work, jar, q, .. } = move c
+        for t in std.sync.Mutex.into_inner(move tls) { Ossl.ctx_free(t.ctx) }
+        let HttpPool { hosts, idle, newborn, .. } = std.sync.Mutex.into_inner(move pool)
+        for i in idle { sock_close(i.conn.sock) }
+        Vec.drain_with(move newborn) { move b => let H2Conn { link, .. } = move b; link_release(move link) }
+        Vec.drain_with(move hosts) { move h =>
+            let HostSlot { links, .. } = move h
+            Vec.drain_with(move links) { move b => let H2Conn { link, .. } = move b; link_release(move link) }
+        }
+        Vec.drain_with(std.sync.Mutex.into_inner(move threads)) { move t => std.sys.Thread.join(move t) }
+        let _ = std.sync.Mutex.into_inner(move scratch)
+        let _ = std.sync.Mutex.into_inner(move work)
+        let _ = std.sync.Mutex.into_inner(move jar)
+        Queue.close(q)
+    }
+}
+
+pub fn HttpClient.share(c: HttpClient) -> HttpClient {
+    std.sync.Shared.with(c.core) { k => let _ = k.handles.fetch_add(1, .AcqRel); () }
+    HttpClient { core: c.core.share() }
+}
+
+/// Gives a handle back. The last one closes every connection.
+pub fn HttpClient.close(move c: HttpClient) needs { Host } {
+    let HttpClient { core } = move c
+    let last = std.sync.Shared.with(core) { k => k.handles.fetch_sub(1, .AcqRel) == 1 }
+    if last {
+        let threads = std.sync.Shared.with(core) { k =>
+            std.sync.Mutex.with(k.pool) { mut p => p.closed = true; pool_ring(mut p, k.gate) }
+            Waker.wake(Queue.waker(k.q))
+            std.sync.Mutex.with(k.threads) { mut v => std.mem.replace(mut v, Vec.new_linear<std.sys.Thread<()>>()) }
+        }
+        Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+    }
+    http_release(move core)
+}
+
+// ---- requests ----
+
+/// Performs a request, follows redirects and reads the whole answer into `out`.
+pub fn HttpClient.send(c: HttpClient, req: HttpRequest, mut out: HttpResponse) needs { Host } fails { Error } {
+    let bad: Option<Error> = std.sync.Shared.with(c.core) { k => http_send(k, req, mut out) }
+    if bad is .Some(e) { fail Error { kind: e.kind, text: e.text.clone() } }
+}
+
+/// One request of a redirect chain. `body` is false once a redirect dropped it.
+priv struct Hop { method: str, url: Url, headers: HeaderList, host: str, body: bool }
+
+/// When to give up, and whose limit that is.
+@derive(Copy)
+priv struct Limits { at: u64, client: u64 }
+
+priv fn url_error(method: str, shown: str, e: Error, l: Limits) -> Error {
+    let op: str = if method.is_empty() { "Get" } else { "${method[0..1]}${std.text.ascii_lower_str(method[1..method.len()].clone())}" }
+    let late = now_ns() >= l.client
+    Error { kind: e.kind, text: "$op ${quote(shown)}: ${e.text}${if late { " (Client.Timeout exceeded while awaiting headers)" } else { "" }}" }
+}
+
+priv fn http_send(c: HttpCore, req: HttpRequest, mut out: HttpResponse) -> Option<Error> needs { Sys, Ossl } {
+    let begin = now_ns()
+    let own = if req.timeout_ns > 0 { after(begin, req.timeout_ns) } else { NEVER }
+    let client = if c.cfg.timeout > 0 { after(begin, c.cfg.timeout) } else { NEVER }
+    // The caller's own earlier deadline hides the client's.
+    let limits = Limits { at: std.num.min(own, client), client: if client < own { client } else { NEVER } }
+    let method = if req.method.is_empty() { "GET" } else { req.method.clone() }
+    if !is_token(method) { return .Some(config_error("net/http: invalid method ${quote(method)}")) }
+    let url: Result<Url, Error> = try { .Ok(parse_url(req.url, false)?) } catch { Error { kind, text } => .Err(Error { kind, text }) }
+    let first: Url = match url { .Ok(u) => u, .Err(e) => return .Some(e) }
+    if first.host.ends_with(":") { first.host = first.host[0..first.host.len() - 1].clone() }
+    let hop = Hop { method: method.clone(), url: first.clone(), headers: HeaderList.new(), host: "", body: true }
+    for h in req.headers { let _ = hop.headers.add_canonical(h.name, h.value) }
+    let last = first.clone()
+    let strip = false
+    let hops: u64 = 1
+    let sent_body = true
+    let nothing: [u8] = b""
+    loop {
+        if http_round(c, hop, if hop.body { req.body } else { nothing }, limits, mut out) is .Some(e) {
+            return .Some(url_error(method, url_text(hop.url, true), e, limits))
+        }
+        if c.cfg.cookies && out.headers.has("Set-Cookie") {
+            std.sync.Mutex.with(c.jar) { mut j => jar_store(mut j, hop.url, out.headers, Sys.unix_time(0)) }
+        }
+        let next: str = match out.status {
+            301 | 302 | 303 => { sent_body = false; if hop.method == "GET" || hop.method == "HEAD" { hop.method.clone() } else { "GET" } },
+            307 | 308 => hop.method.clone(),
+            _ => return .None,
+        }
+        let loc: str = (out.headers.get("Location") ?? "").to_owned()
+        if loc.is_empty() { return .None }
+        last = hop.url.clone()
+        let to: Result<Url, Error> = try { .Ok(url_resolve(last, parse_url(loc, false)?)) } catch { Error { kind, text } => .Err(Error { kind, text }) }
+        let u: Url = match to {
+            .Ok(u) => u,
+            .Err(e) => return .Some(url_error(method, url_text(last, true), Error { kind: .Protocol, text: "failed to parse Location header ${quote(loc)}: ${e.text}" }, limits)),
+        }
+        if !strip && first.host != u.host && !may_keep_secrets(first, u) { strip = true }
+        let fresh = Hop { method: next, url: u, headers: HeaderList.new(), host: "", body: sent_body }
+        for h in req.headers {
+            let name = canonical_name(h.name)
+            if strip && (name == "Authorization" || name == "Www-Authenticate" || name == "Cookie" || name == "Cookie2" || name == "Proxy-Authorization" || name == "Proxy-Authenticate") { continue }
+            if !sent_body && (name == "Content-Encoding" || name == "Content-Language" || name == "Content-Location" || name == "Content-Type" || name == "Content-Length") { continue }
+            fresh.headers.add(name, h.value)
+        }
+        if !(last.scheme == "https" && fresh.url.scheme == "http") && !fresh.headers.has("Referer") {
+            let from = last.clone()
+            from.has_user = false
+            fresh.headers.add("Referer", url_text(from, false))
+        }
+        if hops >= 10 { return .Some(url_error(method, loc, Error { kind: .Protocol, text: "stopped after 10 redirects" }, limits)) }
+        hops += 1
+        hop = move fresh
+        continue
+    }
+}
+
+/// `shouldCopyHeaderOnRedirect`: the same host or one below it.
+priv fn may_keep_secrets(from: Url, to: Url) -> bool {
+    let (a, _) = url_host_port(from)
+    let (b, _) = url_host_port(to)
+    let host = std.text.ascii_lower_str(a)
+    let dest = std.text.ascii_lower_str(b)
+    if host == dest { return true }
+    if dest.contains(":") || dest.contains("%") { return false }
+    dot_suffix(dest, host)
+}
+
+/// The headers and body one hop puts on the wire, after the collector's middlewares.
+priv struct Outbound {
+    method: str, uri: str, host: str, scheme: str, headers: HeaderList, route: Route, gzip: bool, packed: bool, length: u64, replay: bool,
+    /// The `Host` to send cannot be written.
+    foul: bool,
+}
+
+/// One trip through the middlewares and the transport. The answer goes to `out`.
+priv fn http_round(c: HttpCore, hop: Hop, body: [u8], limits: Limits, mut out: HttpResponse) -> Option<Error> needs { Sys, Ossl } {
+    let h = HeaderList.new()
+    h.copy_from(hop.headers)
+    if c.cfg.cookies {
+        let v = std.sync.Mutex.with(c.jar) { mut j => jar_header(mut j, hop.url, Sys.unix_time(0)) }
+        if !v.is_empty() {
+            let old: str = (h.get("Cookie") ?? "").to_owned()
+            h.set("Cookie", if old.is_empty() { v } else { "$old; $v" })
+        }
+    }
+    if hop.url.has_user && !h.has("Authorization") { h.add("Authorization", basic_auth(hop.url)) }
+    let w = work_take(c)
+    let packed = false
+    if c.coding is .Some(coding) {
+        if (h.get("Content-Encoding") ?? "") == "" {
+            let s = scratch_take(c.scratch)
+            w.packed.clear()
+            encode_body(coding, c.cfg.compression_level, body, mut s, mut w.packed)
+            scratch_give(c.scratch, move s)
+            h.add("Content-Encoding", c.cfg.compression)
+            packed = true
+        }
+    }
+    for x in c.headers { h.set(x.name, x.value) }
+    let bad = http_transport(c, hop, h, body, packed, limits, mut w, mut out)
+    work_give(c, move w)
+    bad
+}
+
+priv fn work_take(c: HttpCore) -> Work {
+    let got = std.sync.Mutex.with(c.work) { mut v => v.try_pop() }
+    match move got {
+        .Some(w) => w,
+        .None => Work { rx: std.bytes.Bytes.zeroed(steps_of(c.cfg.read_buffer_size, 0, 16).read), tx: std.bytes.Bytes.new(), acc: std.bytes.Bytes.new(), packed: [], raw: [] },
+    }
+}
+
+priv fn work_give(c: HttpCore, move w: Work) {
+    if w.packed.cap() > 8 * 1_048_576 { w.packed = [] }
+    if w.raw.cap() > 8 * 1_048_576 { w.raw = [] }
+    std.sync.Mutex.with(c.work) { mut v => if v.len() < 32 { v.push(move w) } }
+}
+
+/// `Transport.roundTrip`.
+priv fn http_transport(c: HttpCore, hop: Hop, h: HeaderList, body: [u8], packed: bool, limits: Limits, mut w: Work, mut out: HttpResponse) -> Option<Error> needs { Sys, Ossl } {
+    let scheme = hop.url.scheme
+    if scheme != "http" && scheme != "https" { return .Some(config_error("unsupported protocol scheme ${quote(scheme)}")) }
+    for i in 0..h.len() {
+        let name = h.name(i).to_owned()
+        if !is_token(name) { return .Some(config_error("net/http: invalid header field name ${quote(name)}")) }
+        if !valid_header_value(h.value(i)) { return .Some(config_error("net/http: invalid header field value for ${quote(name)}")) }
+    }
+    if hop.url.host.is_empty() { return .Some(config_error("http: no Host in request URL")) }
+    let routed: Result<Route, Error> = try { .Ok(http_route(c, hop.url)?) } catch { Error { kind, text } => .Err(Error { kind, text }) }
+    let route: Route = match routed { .Ok(r) => r, .Err(e) => return .Some(e) }
+    let host = if c.host.is_empty() { hop.url.host.clone() } else { c.host.clone() }
+    let hb: [u8] = host
+    let clean = true
+    for x in hb { if !(std.text.is_ascii_alnum(x) || std.bytes.find_byte("!$%&'()*+,-.:;=[]_~@", 0, 20, x) < 20) { clean = false } }
+    if !clean {
+        if route.absolute { return .Some(config_error("http: invalid Host header")) }
+        host = ""
+    }
+    // An IPv6 zone means nothing to the server.
+    if host.starts_with("[") {
+        let b: [u8] = host
+        let zone = b.find_byte(0, b.len(), '%')
+        let shut = b.find_byte(0, b.len(), ']')
+        if zone < shut && shut < b.len() { host = "${host[0..zone]}${host[shut..b.len()]}" }
+    }
+    let plain = request_uri(hop.url)
+    let o = Outbound {
+        method: hop.method.clone(), uri: if route.absolute { "$scheme://$host$plain" } else { plain }, host, scheme: scheme.clone(), headers: HeaderList.new(),
+        gzip: (h.get("Accept-Encoding") ?? "") == "" && (h.get("Range") ?? "") == "" && hop.method != "HEAD",
+        foul: !clean, packed, length: if packed { w.packed.len() } else { body.len() }, route: move route,
+        replay: hop.method == "GET" || hop.method == "HEAD" || hop.method == "OPTIONS" || hop.method == "TRACE" || h.has("Idempotency-Key") || h.has("X-Idempotency-Key"),
+    }
+    o.headers.copy_from(h)
+    let packed_body = std.mem.replace(mut w.packed, [])
+    let bad = if packed { http_attempts(c, o, packed_body, limits, mut w, mut out) } else { http_attempts(c, o, body, limits, mut w, mut out) }
+    w.packed = move packed_body
+    bad
+}
+
+@derive(Copy, Eq)
+priv enum RoundEnd { Done, Failed, Again, Refused }
+
+priv fn http_attempts(c: HttpCore, o: Outbound, body: [u8], limits: Limits, mut w: Work, mut out: HttpResponse) -> Option<Error> needs { Sys, Ossl } {
+    let refused: u32 = 0
+    loop {
+        let got = http_conn(c, o.route, limits.at)
+        let Got { link, conn, error, .. } = move got
+        if error is .Some(e) { discard_link(move link); return .Some(e) }
+        let bad: Option<Error> = .None
+        let end: RoundEnd = .Again
+        if conn is .Some(x) { end = h1_round(c, x, o, body, limits, mut w, mut out, mut bad) }
+        if move link is .Some(l) {
+            end = std.sync.Shared.with(l) { k => h2_round(c, k, o, body, limits, mut w, mut out, mut bad) }
+            link_release(move l)
+        }
+        match end {
+            .Done => return .None,
+            .Failed => return bad,
+            .Again => {},
+            .Refused => {
+                // The first retry is immediate, later ones back off; Go gives up after seven.
+                if refused >= 7 { return bad }
+                if refused > 0 {
+                    let wait = (1_000_000_000u64 << (refused - 1)) + 50_000_000
+                    if now_ns() + wait >= limits.at { let _ = std.sync.Semaphore.new(0).acquire_timeout(1, std.time.Duration { ns: limits.at.saturating_sub(now_ns()).to_i64() }); return .Some(late_error()) }
+                    let _ = std.sync.Semaphore.new(0).acquire_timeout(1, std.time.Duration { ns: wait.to_i64() })
+                }
+                refused += 1
+            },
+        }
+        continue
+    }
+}
+
+/// What the body may grow to before reading stops, and whether that is an error.
+priv fn body_cap(c: HttpCore) -> (u64, bool) {
+    if c.cfg.response_body is .Some(b) { if b.max_size > 0 { return (b.max_size.to_u64(), b.max_size_handler == "error") } }
+    (std.u64.MAX - 1, false)
+}
+
+/// How much of a gzip body to read so that what comes out of it can pass `cap`.
+priv fn packed_cap(cap: u64) -> u64 { std.num.min<u64>(cap.saturating_add(cap / 8).saturating_add(65_536), std.u64.MAX - 1) }
+
+priv fn is_packed(o: Outbound, head: HeaderList) -> bool { o.gzip && same_fold(head.get("Content-Encoding") ?? "", "gzip") }
+
+/// Decodes a gzip body as far as it goes, up to a byte past `cap`. Returns what stopped it.
+priv fn unpack(raw: [u8], cap: u64, trouble: str, mut s: Scratch, mut out: Vec<u8>) -> str {
+    if raw.len() == 0 { return trouble.clone() }
+    let short: str = if trouble.is_empty() { "unexpected EOF" } else { trouble.clone() }
+    let at: u64 = 0
+    if gzip_head(raw, mut at) is .Some(text) { return if text == "unexpected EOF" { short } else { text } }
+    let d = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX })
+    try {
+        // The header is read already; the decoder gets a plain one instead.
+        let _ = d.push_bounded(b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff", 1, mut out)?
+        let rest = raw[at..raw.len()]
+        while out.len() <= cap {
+            let (_, made) = d.push_bounded(rest, cap.saturating_add(1) - out.len(), mut out)?
+            rest = raw[0..0]
+            if made == 0 { break }
+        }
+        while out.len() <= cap && !d.is_finished() { let _ = d.finish_bounded(cap.saturating_add(1) - out.len(), mut out)? }
+        // The decoder overlooks a few stray bytes after the last member, which Go takes for the start
+        // of another. With the checksum of everything at the very end there are none.
+        if d.is_finished() && raw.len() >= 8 {
+            let tail = raw.len() - 8
+            let made: [u8] = out
+            if std.bytes.load_u32_le(raw, tail + 4).to_u64() != made.len() & 0xffff_ffff || std.bytes.load_u32_le(raw, tail) != std.hash.crc32_from(0, made) { return gzip_verdict(raw, cap, trouble, mut s) }
+        }
+        trouble.clone()
+    } catch {
+        _ => gzip_verdict(raw, cap, trouble, mut s),
+    }
+}
+
+/// What Go says about a body that is not simply one sound gzip member.
+priv fn gzip_verdict(raw: [u8], cap: u64, trouble: str, mut s: Scratch) -> str {
+    let waste: Vec<u8> = []
+    match decode_gzip(raw, cap, mut s, mut waste) {
+        .Ok | .TooLarge => trouble.clone(),
+        .Open { text } | .Read { text } => if text == "unexpected EOF" && !trouble.is_empty() { trouble.clone() } else { text },
+    }
+}
+
+/// Moves a finished answer into `out`. `raw` holds the body as received, or a little more of it
+/// than may be kept. `bodied`: the head promised a body.
+priv fn http_fill(c: HttpCore, o: Outbound, status: u32, proto: str, head: HeaderList, bodied: bool, mut raw: Vec<u8>, trouble: str, mut out: HttpResponse) {
+    out.status = status
+    out.proto = proto.clone()
+    out.headers.clear()
+    out.headers.copy_from(head)
+    out.body_error = trouble.clone()
+    let (cap, strict) = body_cap(c)
+    let body = std.bytes.Bytes.into_vec(std.mem.replace(mut out.body, std.bytes.Bytes.new()))
+    body.clear()
+    if bodied && is_packed(o, head) {
+        out.headers.remove("Content-Encoding")
+        out.headers.remove("Content-Length")
+        let s = scratch_take(c.scratch)
+        out.body_error = unpack(raw, cap, trouble, mut s, mut body)
+        scratch_give(c.scratch, move s)
+    } else { std.mem.swap(mut body, mut raw) }
+    if body.len() > cap {
+        body.truncate(cap)
+        out.body_error = if strict { "http: response body too large, limit is $cap bytes" } else { "" }
+    }
+    out.body = std.bytes.Bytes.from_vec(move body)
+}
+
+// ---- HTTP/1.1 ----
+
+priv fn header_skipped(name: [u8]) -> bool {
+    std.bytes.eq(name, "Host") || std.bytes.eq(name, "User-Agent") || std.bytes.eq(name, "Content-Length") || std.bytes.eq(name, "Transfer-Encoding") || std.bytes.eq(name, "Trailer")
+}
+
+/// Header names in the order Go writes them.
+priv fn sorted_names(h: HeaderList) -> Vec<str> {
+    let keys: Vec<str> = []
+    for i in 0..h.len() { keys.push(h.name(i).to_owned()) }
+    keys.sort()
+    keys.dedup()
+    keys
+}
+
+/// `Request.write` up to the body.
+priv fn put_request(mut tx: std.bytes.Bytes, c: HttpCore, o: Outbound) {
+    tx.push_str("${o.method} ${o.uri} HTTP/1.1\r\nHost: ${o.host}\r\n")
+    let agent: str = if o.headers.find("User-Agent", 0) is .Some(i) { owned(o.headers.value(i)) } else { "Go-http-client/1.1" }
+    if !agent.is_empty() { put_field(mut tx, "User-Agent", agent) }
+    if o.length > 0 || o.method == "POST" || o.method == "PUT" || o.method == "PATCH" { tx.push_str("Content-Length: ${o.length}\r\n") }
+    for k in sorted_names(o.headers) {
+        if header_skipped(k) { continue }
+        let at: u64 = 0
+        while o.headers.find(k, at) is .Some(i) { put_field(mut tx, k, o.headers.value(i)); at = i + 1 }
+    }
+    if o.gzip { tx.push_str("Accept-Encoding: gzip\r\n") }
+    if c.cfg.keepalive is .None && !has_token(o.headers.get("Connection") ?? "", "close") { tx.push_str("Connection: close\r\n") }
+    if o.route.absolute { if o.route.proxy is .Some(p) { if p.has_user { tx.push_str("Proxy-Authorization: ${basic_auth(p)}\r\n") } } }
+    tx.push_str("\r\n")
+}
+
+priv const HEAD_LIMIT: u64 = 1_048_576
+priv const BROKEN: str = "net/http: HTTP/1.x transport connection broken: "
+
+/// One request on an HTTP/1.1 connection. `.Again` asks for another connection.
+priv fn h1_round(c: HttpCore, x: Conn1, o: Outbound, body: [u8], limits: Limits, mut w: Work, mut out: HttpResponse, mut bad: Option<Error>) -> RoundEnd needs { Sys, Ossl } {
+    let s = x.sock
+    w.tx.clear()
+    w.acc.clear()
+    w.raw.clear()
+    put_request(mut w.tx, c, o)
+    // Small bodies go out in one piece with the head.
+    let steps = steps_of(c.cfg.read_buffer_size, c.cfg.write_buffer_size, 16)
+    let joined = body.len() <= 32_768
+    if joined { w.tx.push_bytes(body) }
+    let head_len = w.tx.len()
+    let total = head_len + (if joined { 0 } else { body.len() })
+    let sent: u64 = 0
+    let (cap, _) = body_cap(c)
+    let resp = resp_new()
+    let chunks = chunks_new()
+    let got_head = false
+    let informal: u64 = 0
+    let ended = false
+    let failure: Option<Error> = .None
+    let wfault = ""
+    let done = false
+    let trouble = ""
+    let any = false
+    // Input may be left inside the TLS session, where `poll` does not see it.
+    let more = false
+    loop {
+        while sent < total && wfault.is_empty() {
+            let r = if sent < head_len { sock_send(s, first_of(w.tx.view_range(sent, head_len), steps.write)) } else { sock_send(s, first_of(body[sent - head_len..body.len()], steps.write)) }
+            match r {
+                .Moved { n } => sent += n,
+                .Blocked => break,
+                .Ended => wfault = "EOF",
+                .Failed { code } => wfault = io_error_to(s, code, "write", x.peer),
+            }
+        }
+        if if more { now_ns() >= limits.at } else { !wait_io(s.fd, sent < total && wfault.is_empty(), limits.at) } {
+            failure = .Some(late_error())
+            break
+        }
+        // Everything the socket has now.
+        let rounds: u64 = 0
+        more = true
+        while rounds < 8 {
+            rounds += 1
+            match sock_recv(s, mut w.rx.slice_mut(0, steps.read)) {
+                .Moved { n } => {
+                    any = true
+                    if got_head && !resp.chunked && w.acc.is_empty() {
+                        h1_take(resp, w.rx.view_range(0, n), cap, mut w.raw, mut done, mut trouble)
+                    } else { w.acc.push_bytes(w.rx.view_range(0, n)) }
+                    if s.ssl is .None && n < steps.read { more = false; break }
+                },
+                .Blocked => { more = false; break },
+                .Ended => { ended = true; break },
+                .Failed { code } => {
+                    failure = .Some(Error { kind: .Io, text: io_error_to(s, code, "read", x.peer) })
+                    break
+                },
+            }
+        }
+        while !got_head && (w.acc.len() > 0 || ended) && (any || ended) {
+            if !any { break }
+            let at: u64 = 0
+            match read_response_head(w.acc.view_of(), mut at, ended || failure is .Some(_), o.method, mut resp) {
+                .More => {
+                    if informal + w.acc.len() >= HEAD_LIMIT { failure = .Some(Error { kind: .Protocol, text: "${BROKEN}net/http: server response headers exceeded ${HEAD_LIMIT} bytes; aborted" }) }
+                    break
+                },
+                .Bad { text } => {
+                    let own: str = match failure { .Some(e) => if text == "unexpected EOF" { e.text.clone() } else { text }, .None => text }
+                    if informal + w.acc.len() >= HEAD_LIMIT { own = "net/http: server response headers exceeded ${HEAD_LIMIT} bytes; aborted" }
+                    failure = .Some(Error { kind: .Protocol, text: "$BROKEN$own" })
+                    break
+                },
+                .Ready => {
+                    w.acc.consume(at)
+                    if resp.status >= 100 && resp.status <= 199 && resp.status != 101 {
+                        informal += at
+                        if informal >= HEAD_LIMIT { failure = .Some(Error { kind: .Protocol, text: "${BROKEN}net/http: server response headers exceeded ${HEAD_LIMIT} bytes; aborted" }); break }
+                        continue
+                    }
+                    if informal + at > HEAD_LIMIT { failure = .Some(Error { kind: .Protocol, text: "${BROKEN}net/http: server response headers exceeded ${HEAD_LIMIT} bytes; aborted" }); break }
+                    got_head = true
+                    if is_packed(o, resp.headers) { cap = packed_cap(cap) }
+                    if resp.length == 0 { done = true }
+                },
+            }
+            break
+        }
+        if got_head && !done && w.acc.len() > 0 {
+            if resp.chunked {
+                let at: u64 = 0
+                if read_chunks(mut chunks, w.acc.view_of(), mut at, mut w.raw, cap) is .Some(text) { trouble = text.clone(); done = true }
+                w.acc.consume(at)
+                if chunks.phase == .Done || w.raw.len() > cap { done = true }
+            } else {
+                let had = std.mem.replace(mut w.acc, std.bytes.Bytes.new())
+                h1_take(resp, had.view_of(), cap, mut w.raw, mut done, mut trouble)
+                had.clear()
+                w.acc = move had
+            }
+        }
+        if done || ended || failure is .Some(_) { break }
+        if !wfault.is_empty() {
+            // The answer may have been under way before the write failed.
+            if !wait_io(s.fd, false, std.num.min<u64>(limits.at, now_ns() + 50_000_000)) {
+                failure = .Some(Error { kind: .Io, text: "$BROKEN$wfault" })
+                break
+            }
+        }
+        continue
+    }
+    if got_head {
+        if !done {
+            if failure is .Some(e) { trouble = e.text.clone() } else if resp.length == -1 && !resp.chunked { done = true } else {
+                trouble = if resp.chunked && chunks.phase == .Trailer { trailer_cut(w.acc.len()) } else { "unexpected EOF" }
+            }
+            if failure is .Some(e) { if e.kind == .Timeout && now_ns() >= limits.client { trouble = "$LATE (Client.Timeout or context cancellation while reading body)" } }
+        }
+        let whole = if resp.chunked { chunks.phase == .Done } else { resp.length >= 0 && w.raw.len() == resp.length.to_u64() }
+        let keep = !resp.close && whole && trouble.is_empty() && sent == total && w.acc.is_empty() && !ended && resp.status > 199 && w.raw.len() <= cap && c.reuse
+        if keep { conn_keep(c, x) } else { conn_close(c, x) }
+        http_fill(c, o, resp.status, resp.proto, resp.headers, resp.length != 0, mut w.raw, trouble, mut out)
+        return .Done
+    }
+    conn_close(c, x)
+    if failure is .Some(e) { if e.kind == .Timeout { bad = .Some(e.clone()); return .Failed } }
+    if x.reused && sent == 0 { return .Again }
+    let clean = !any && (ended || failure is .Some(_)) 
+    if x.reused && o.replay && clean { return .Again }
+    if failure is .None { failure = .Some(Error { kind: .Io, text: if any { "${BROKEN}unexpected EOF" } else if !wfault.is_empty() { "$BROKEN$wfault" } else { "EOF" } }) }
+    bad = failure
+    .Failed
+}
+
+/// Body bytes of an answer whose length is announced or that ends with the connection.
+priv fn h1_take(r: RespHead, b: [u8], cap: u64, mut raw: Vec<u8>, mut done: bool, mut trouble: str) {
+    let want = b.len()
+    if r.length >= 0 {
+        let left = r.length.to_u64() - std.num.min<u64>(r.length.to_u64(), raw.len())
+        if want >= left { want = left; done = true }
+    }
+    let room = (cap + 1).saturating_sub(raw.len())
+    if want > room { want = room; done = true }
+    raw.push_bytes(b[0..want])
+}
+
+/// Waits until `fd` can be read, or written when `write`. False when `deadline` passes first.
+priv fn wait_io(fd: i32, write: bool, deadline: u64) -> bool needs { Sys } {
+    loop {
+        let now = now_ns()
+        if now >= deadline { break false }
+        let left = std.num.min<u64>((deadline - now) / 1_000_000 + 1, 60_000)
+        let p: [PollFd; 1] = [PollFd { fd, events: if write { 5 } else { 1 }, revents: 0 }]
+        let n = Sys.poll(mut p, 1, left.to_i32()) catch { _ => 0 }
+        if n > 0 { break true }
+        continue
+    }
+}
+
+// ---- HTTP/2 ----
+
+/// `httpcommon.EncodeHeaders`: calls `emit` with every field of the request.
+priv fn h2_fields(o: Outbound, emit: ([u8], [u8], bool) -> ()) {
+    emit(":authority", o.host, true)
+    emit(":method", o.method, true)
+    emit(":path", o.uri, true)
+    emit(":scheme", o.scheme, true)
+    let agent = false
+    for k in sorted_names(o.headers) {
+        let name = std.text.ascii_lower_str(k)
+        match name {
+            "host" | "content-length" | "connection" | "proxy-connection" | "transfer-encoding" | "upgrade" | "keep-alive" => continue,
+            _ => {},
+        }
+        let at: u64 = 0
+        while o.headers.find(k, at) is .Some(i) {
+            at = i + 1
+            let v = o.headers.value(i)
+            if name == "user-agent" {
+                if agent { continue }
+                agent = true
+                if v.len() == 0 { continue }
+            }
+            if name == "cookie" {
+                let from: u64 = 0
+                loop {
+                    let to = v.find_byte(from, v.len(), ';')
+                    if to == v.len() { break }
+                    emit(name, v[from..to], false)
+                    from = to + 1
+                    while from < v.len() && v[from] == ' ' { from += 1 }
+                }
+                if from < v.len() { emit(name, v[from..v.len()], false) }
+                continue
+            }
+            emit(name, v, name != "authorization")
+        }
+    }
+    if o.length > 0 || o.method == "POST" || o.method == "PUT" || o.method == "PATCH" {
+        let n = "${o.length}"
+        emit("content-length", n, false)
+    }
+    if o.gzip { emit("accept-encoding", "gzip", true) }
+    if !agent { emit("user-agent", "Go-http-client/2.0", true) }
+}
+
+/// `checkConnHeaders`.
+priv fn h2_fault(o: Outbound) -> str {
+    for name in ["Upgrade", "Transfer-Encoding", "Connection"] {
+        let n = o.headers.count(name)
+        let v: [u8] = o.headers.bytes(name) ?? b""
+        if n == 0 || (v.len() == 0 && (n == 1 || name == "Upgrade")) { continue }
+        let fine = match name {
+            "Upgrade" => std.bytes.eq(v, "chunked"),
+            "Transfer-Encoding" => n == 1 && std.bytes.eq(v, "chunked"),
+            _ => n == 1 && (same_fold(v, "close") || same_fold(v, "keep-alive")),
+        }
+        if !fine { return "http2: invalid $name request header: ${quote_values(o.headers, name)}" }
+    }
+    ""
+}
+
+/// One request as a stream of an HTTP/2 connection.
+priv fn h2_round(c: HttpCore, l: Link, o: Outbound, body: [u8], limits: Limits, mut w: Work, mut out: HttpResponse, mut bad: Option<Error>) -> RoundEnd needs { Sys, Ossl } {
+    let fault = h2_fault(o)
+    if !fault.is_empty() { bad = .Some(config_error(fault)); return .Failed }
+    if o.foul { bad = .Some(config_error("http2: invalid Host header")); return .Failed }
+    // A TLS proxy that chose HTTP/2 is of no use for a plain target.
+    if o.scheme == "http" { bad = .Some(config_error("http2: unencrypted HTTP/2 not enabled")); return .Failed }
+    let (cap, _) = body_cap(c)
+    if o.gzip { cap = packed_cap(cap) }
+    let opened = std.sync.Mutex.with(l.st) { mut st => h2_send(mut st, c, o, body, cap) }
+    let Opened { end, slot, mine, rouse, bell, .. } = move opened
+    if move bell is .Some(b) {
+        if mine { link_flush(l) }
+        if rouse { Waker.wake(l.waker) }
+        let r = std.sync.Shared.with(b) { k => h2_wait(c, l, o, slot, body, limits, k, mut w, mut out, mut bad) }
+        std.sync.Shared.release(move b)
+        return r
+    }
+    if end == .TooLong { bad = .Some(config_error("http2: request header list larger than peer's advertised limit")); return .Failed }
+    .Again
+}
+
+priv fn h2_send(mut st: LinkSt, c: HttpCore, o: Outbound, body: [u8], cap: u64) -> Opened {
+    if (st.phase != .Open && st.phase != .Opening) || !call_fits(st) { return not_opened(.Gone, 0) }
+    if st.peer_list != std.u64.MAX {
+        let size: u64 = 0
+        h2_fields(o) { name, value, _ => size += name.len() + value.len() + 32 }
+        if size > st.peer_list { return not_opened(.TooLong, st.peer_list) }
+    }
+    let slot = call_open(mut st, cap)
+    st.calls[slot].head_only = o.method == "HEAD"
+    let rouse = st.dormant
+    // Without keep-alive a connection serves one request.
+    if c.cfg.keepalive is .None || st.next_id > 0x5fff_ffff { st.phase = .Draining; rouse = true }
+    let start = open_headers(mut st.tx)
+    hpack_begin(mut st.enc, mut st.tx)
+    h2_fields(o) { name, value, index => hpack_put(mut st.enc, mut st.tx, name, value, index) }
+    seal_headers(mut st.tx, start, st.calls[slot].id, o.length == 0, FRAME_MAX)
+    if o.length == 0 { st.calls[slot].sent_all = true } else { put_body(mut st, slot, b"", body) }
+    let mine = claim_flush(mut st)
+    Opened { end: .Sent, slot, max: 0, mine, rouse, bell: .Some(st.bells[slot].share()) }
+}
+
+priv fn h2_wait(c: HttpCore, l: Link, o: Outbound, slot: u64, body: [u8], limits: Limits, bell: std.sync.Semaphore, mut w: Work, mut out: HttpResponse, mut bad: Option<Error>) -> RoundEnd needs { Sys, Ossl } {
+    loop {
+        let _ = sleep_on(bell, limits.at)
+        let late = now_ns() >= limits.at
+        let mine = false
+        let rouse = false
+        let over = false
+        let timed = false
+        let again = false
+        let failed = false
+        let got_head = false
+        let bodied = true
+        let status: u32 = 0
+        let text = ""
+        let taken: std.bytes.Bytes = std.bytes.Bytes.new()
+        let head = HeaderList.new()
+        std.sync.Mutex.with(l.st) { mut st =>
+            let done = st.calls[slot].done
+            if done || late {
+                over = true
+                if !done { timed = true; call_abort(mut st, slot, H2_CANCEL, 0, LATE, l.gate) }
+                again = st.calls[slot].unprocessed
+                failed = st.calls[slot].failed
+                text = st.calls[slot].text.clone()
+                got_head = st.calls[slot].got_head
+                status = st.calls[slot].status
+                bodied = !st.calls[slot].bare
+                if got_head { fields_to_canonical(st.calls[slot].head, mut head) }
+                if done && !failed && !st.calls[slot].sent_all { put_rst(mut st.tx, st.calls[slot].id, H2_NO_ERROR) }
+                std.mem.swap(mut st.calls[slot].body, mut taken)
+                call_free(mut st, slot)
+            } else if !st.calls[slot].sent_all { put_body(mut st, slot, b"", body) }
+            rouse = st.phase == .Draining && st.live == 0
+            mine = claim_flush(mut st)
+        }
+        if mine { link_flush(l) }
+        if rouse { Waker.wake(l.waker) }
+        if !over { continue }
+        if !got_head {
+            bad = .Some(if timed { late_error() } else { Error { kind: .Protocol, text } })
+            return if again { .Refused } else { .Failed }
+        }
+        if timed && now_ns() >= limits.client { text = "$LATE (Client.Timeout or context cancellation while reading body)" }
+        w.raw = std.bytes.Bytes.into_vec(move taken)
+        http_fill(c, o, status, "HTTP/2.0", head, bodied, mut w.raw, text, mut out)
+        return .Done
+    }
+}
+
+priv fn fields_to_canonical(f: FieldBuf, mut out: HeaderList) {
+    for i in 0..f.items.len() {
+        let name = field_name(f, i)
+        if name.len() > 0 && name[0] == ':' { continue }
+        if std.bytes.eq(name, "trailer") { continue }
+        let _ = out.add_canonical(name, field_value(f, i))
+    }
+}
+
+priv fn h2_refuse(mut st: LinkSt, s: u64, cause: str, gate: std.sync.Semaphore) {
+    let id = st.calls[s].id
+    call_abort(mut st, s, H2_PROTOCOL, 0, if cause.is_empty() { "stream error: stream ID $id; PROTOCOL_ERROR" } else { "stream error: stream ID $id; PROTOCOL_ERROR; $cause" }, gate)
+}
+
+/// A header block for stream slot `s`. True when it breaks the connection.
+priv fn http_on_head(mut st: LinkSt, s: u64, mut f: FrameIn, end: bool, gate: std.sync.Semaphore) -> bool {
+    if st.calls[s].got_head {
+        // Trailers.
+        if !end { return true }
+        for i in 0..f.fields.items.len() { let n = field_name(f.fields, i); if n.len() > 0 && n[0] == ':' { return true } }
+        http_end(mut st, s, gate)
+        return false
+    }
+    if f.fields.truncated { h2_refuse(mut st, s, "http2: response header list larger than advertised limit", gate); return false }
+    let status: Option<Vec<u8>> = .None
+    let length: i64 = -1
+    let lengths: u64 = 0
+    for i in 0..f.fields.items.len() {
+        let name = field_name(f.fields, i)
+        if std.bytes.eq(name, ":status") { status = .Some(field_value(f.fields, i).to_vec()) }
+        if std.bytes.eq(name, "content-length") {
+            lengths += 1
+            if parse_decimal(field_value(f.fields, i)) is .Some(n) { if n <= 0x7fff_ffff_ffff_ffff { length = n.to_i64() } }
+        }
+    }
+    let text: Vec<u8> = status ?? []
+    if text.is_empty() { h2_refuse(mut st, s, "malformed response from server: missing status pseudo header", gate); return false }
+    let code: i64 = std.text.parse_i64(owned(text)) catch { _ => {
+        h2_refuse(mut st, s, "malformed response from server: malformed non-numeric status pseudo header", gate)
+        return false
+    } }
+    if code >= 100 && code <= 199 {
+        if end { h2_refuse(mut st, s, "1xx informational response with END_STREAM flag", gate); return false }
+        st.calls[s].unread += f.fields.size
+        if st.calls[s].unread > 1_048_896 { h2_refuse(mut st, s, "header list too large", gate) }
+        return false
+    }
+    st.calls[s].got_head = true
+    st.calls[s].status = std.num.max<i64>(code, 0).to_u32()
+    st.calls[s].sized = if lengths == 1 { length } else { -1 }
+    std.mem.swap(mut st.calls[s].head, mut f.fields)
+    st.calls[s].bare = end || st.calls[s].head_only
+    if end || st.calls[s].head_only { http_end(mut st, s, gate) }
+    false
+}
+
+/// The server has said everything.
+priv fn http_end(mut st: LinkSt, s: u64, gate: std.sync.Semaphore) {
+    let sized = st.calls[s].sized
+    if !st.calls[s].head_only && sized > st.calls[s].body.len().to_i64() { call_fail(mut st, s, 0, "unexpected EOF", gate); return }
+    call_done(mut st, s, gate)
+}
+
+priv fn http_on_data(mut st: LinkSt, s: u64, data: [u8], end: bool, gate: std.sync.Semaphore) {
+    if !st.calls[s].got_head || (st.calls[s].head_only && data.len() > 0) { h2_refuse(mut st, s, "", gate); return }
+    let have = st.calls[s].body.len()
+    let sized = st.calls[s].sized
+    if sized >= 0 && have + data.len() > sized.to_u64() {
+        st.calls[s].body.push_bytes(data[0..sized.to_u64() - have])
+        call_abort(mut st, s, H2_CANCEL, 0, "net/http: server replied with more than declared Content-Length; truncated", gate)
+        return
+    }
+    st.calls[s].body.push_bytes(data)
+    if st.calls[s].body.len() > st.calls[s].limit {
+        // More than will be kept: the caller stops reading here.
+        put_rst(mut st.tx, st.calls[s].id, H2_CANCEL)
+        st.calls[s].sent_all = true
+        call_done(mut st, s, gate)
+        return
+    }
+    if end { http_end(mut st, s, gate) }
+}
+
+priv fn http_on_reset(mut st: LinkSt, s: u64, code: u32, gate: std.sync.Semaphore) {
+    let id = st.calls[s].id
+    if code == H2_PROTOCOL { st.phase = .Draining }
+    if code == H2_REFUSED || code == H2_PROTOCOL { st.calls[s].unprocessed = true }
+    call_fail(mut st, s, 0, "stream error: stream ID $id; ${h2_code_name(code)}; received from peer", gate)
+}

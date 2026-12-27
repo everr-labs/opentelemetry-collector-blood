@@ -1,0 +1,372 @@
+/// Implicit typing of plain scalars, and the number and timestamp readers behind it.
+namespace yamlv4
+
+/// A tag in short form; `Other` is any tag without a rule of its own.
+@derive(Copy, Eq)
+priv enum Tag { None, Bang, Null, Bool, Str, Int, Float, Timestamp, Seq, Map, Binary, Merge, Other }
+
+priv fn tag_name(t: Tag) -> str {
+    match t {
+        .None | .Other => ""
+        .Bang => "!"
+        .Null => "!!null"
+        .Bool => "!!bool"
+        .Str => "!!str"
+        .Int => "!!int"
+        .Float => "!!float"
+        .Timestamp => "!!timestamp"
+        .Seq => "!!seq"
+        .Map => "!!map"
+        .Binary => "!!binary"
+        .Merge => "!!merge"
+    }
+}
+
+/// Reads a tag as it stands on an event, long or short.
+priv fn parse_tag(t: [u8]) -> Tag {
+    let long: str = "tag:yaml.org,2002:"
+    if t.len() == 0 { return .None }
+    let name = t
+    if std.bytes.starts_with(t, long) {
+        name = t[long.len()..t.len()]
+    } else if std.bytes.starts_with(t, "!!") {
+        name = t[2..t.len()]
+    } else {
+        return if t.len() == 1 && t[0] == '!' { .Bang } else { .Other }
+    }
+    let known: [Tag; 10] = [.Null, .Bool, .Str, .Int, .Float, .Timestamp, .Seq, .Map, .Binary, .Merge]
+    for k in known {
+        let s = tag_name(k)
+        if std.bytes.eq(s[2..s.len()], name) { return k }
+    }
+    .Other
+}
+
+/// What a scalar's text means, without the text itself.
+@derive(Copy)
+priv enum Meaning {
+    Null
+    Bool(bool)
+    Int(i64)
+    Uint(u64)
+    Float(f64)
+    Time(Timestamp)
+    Str
+    Merge
+}
+
+priv fn meaning_tag(m: Meaning) -> Tag {
+    match m {
+        .Null => .Null
+        .Bool(_) => .Bool
+        .Int(_) | .Uint(_) => .Int
+        .Float(_) => .Float
+        .Time(_) => .Timestamp
+        .Str => .Str
+        .Merge => .Merge
+    }
+}
+
+/// The meaning of a plain scalar. `timestamps` is off when an explicit tag rules them out.
+priv fn plain_meaning(s: [u8], timestamps: bool) -> Meaning {
+    if s.len() == 0 { return .Null }
+    match s[0] {
+        '+' | '-' | '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => number_meaning(s, timestamps)
+        '.' => {
+            if is_any(s, ".nan", ".NaN", ".NAN") { return .Float(std.f64.NAN) }
+            if is_any(s, ".inf", ".Inf", ".INF") { return .Float(std.f64.INFINITY) }
+            if dotted_float(s) is .Some(f) { .Float(f) } else { .Str }
+        }
+        '~' => if s.len() == 1 { .Null } else { .Str }
+        'n' | 'N' => if is_any(s, "null", "Null", "NULL") { .Null } else { .Str }
+        't' | 'T' => if is_any(s, "true", "True", "TRUE") { .Bool(true) } else { .Str }
+        'f' | 'F' => if is_any(s, "false", "False", "FALSE") { .Bool(false) } else { .Str }
+        '<' => if s.len() == 2 && s[1] == '<' { .Merge } else { .Str }
+        _ => .Str
+    }
+}
+
+priv fn is_any(s: [u8], a: str, b: str, c: str) -> bool {
+    std.bytes.eq(s, a) || std.bytes.eq(s, b) || std.bytes.eq(s, c)
+}
+
+priv fn number_meaning(s: [u8], timestamps: bool) -> Meaning {
+    if s[0] == '-' || s[0] == '+' {
+        let rest = s[1..s.len()]
+        if is_any(rest, ".inf", ".Inf", ".INF") {
+            return .Float(if s[0] == '-' { 0.0 - std.f64.INFINITY } else { std.f64.INFINITY })
+        }
+        if s[0] == '-' && (std.bytes.eq(rest, "0") || std.bytes.eq(rest, "0.0")) {
+            return .Float(std.f64.from_bits(0x8000_0000_0000_0000))
+        }
+    } else if timestamps {
+        if parse_timestamp(s) is .Some(t) { return .Time(t) }
+    }
+    if has_byte(s, '_') {
+        let plain: Vec<u8> = Vec.with_capacity(s.len())
+        for c in s {
+            if c != '_' { plain.push(c) }
+        }
+        return digits_meaning(plain)
+    }
+    digits_meaning(s)
+}
+
+priv fn has_byte(s: [u8], b: u8) -> bool {
+    for c in s {
+        if c == b { return true }
+    }
+    false
+}
+
+priv fn digits_meaning(s: [u8]) -> Meaning {
+    let negative = s.len() > 0 && s[0] == '-'
+    let signed = negative || s.len() > 0 && s[0] == '+'
+    let digits = if signed { s[1..s.len()] } else { s }
+    if parse_uint(digits) is .Some(n) {
+        if !negative && n < 1 << 63 { return .Int(n.to_i64()) }
+        if negative && n <= 1 << 63 { return .Int(0i64.wrapping_sub(n.to_i64())) }
+        if !negative { return .Uint(n) }
+    }
+    if is_yaml_float(s) {
+        if finite_float(s) is .Some(f) { return .Float(f) }
+    }
+    .Str
+}
+
+/// `strconv.ParseUint(s, 0, 64)` for text without underscores.
+priv fn parse_uint(s: [u8]) -> Option<u64> {
+    if s.len() == 0 { return .None }
+    let base: u64 = 10
+    let at: u64 = 0
+    if s[0] == '0' {
+        base = 8
+        at = 1
+        if s.len() >= 3 {
+            match s[1] | 0x20 {
+                'b' => { base = 2; at = 2 }
+                'o' => at = 2
+                'x' => { base = 16; at = 2 }
+                _ => ()
+            }
+        }
+    }
+    let n: u64 = 0
+    for i in at..s.len() {
+        let c = s[i]
+        let d: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if (c | 0x20) >= 'a' && (c | 0x20) <= 'z' {
+            ((c | 0x20) - 'a').to_u64() + 10
+        } else {
+            99
+        }
+        if d >= base { return .None }
+        if n > (std.u64.MAX - d) / base { return .None }
+        n = n * base + d
+    }
+    .Some(n)
+}
+
+/// `^[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?$`
+priv fn is_yaml_float(s: [u8]) -> bool {
+    let n = s.len()
+    let i: u64 = 0
+    if i < n && (s[i] == '-' || s[i] == '+') { i += 1 }
+    let whole = digit_run(s, i)
+    let digits = whole - i
+    i = whole
+    if i < n && s[i] == '.' {
+        let end = digit_run(s, i + 1)
+        if digits == 0 && end == i + 1 { return false }
+        i = end
+    } else if digits == 0 {
+        return false
+    }
+    if i < n && (s[i] | 0x20) == 'e' {
+        i += 1
+        if i < n && (s[i] == '-' || s[i] == '+') { i += 1 }
+        let end = digit_run(s, i)
+        if end == i { return false }
+        i = end
+    }
+    i == n
+}
+
+/// Where the run of digits starting at `from` ends.
+priv fn digit_run(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i < s.len() && is_digit(s[i]) { i += 1 }
+    i
+}
+
+/// `strconv.ParseFloat` for text that starts with a dot. Underscores may separate digits.
+priv fn dotted_float(s: [u8]) -> Option<f64> {
+    let plain: Vec<u8> = Vec.with_capacity(s.len())
+    let after_digit = false
+    for i in 0..s.len() {
+        let c = s[i]
+        if c == '_' {
+            if !after_digit || i + 1 == s.len() || !is_digit(s[i + 1]) && s[i + 1] != '_' { return .None }
+            after_digit = false
+        } else {
+            after_digit = is_digit(c)
+            plain.push(c)
+        }
+    }
+    if !is_yaml_float(plain) { return .None }
+    finite_float(plain)
+}
+
+priv fn finite_float(s: [u8]) -> Option<f64> {
+    if s.len() > KEPT_DIGITS { long_float(s) } else { nearest_float(s) }
+}
+
+/// Go refuses numbers beyond the float range instead of rounding them to infinity.
+priv fn nearest_float(s: [u8]) -> Option<f64> {
+    let f = (try std.num.parse_f64_bytes(s)).ok()?
+    if f.is_finite() { .Some(f) } else { .None }
+}
+
+// ---- Timestamps
+
+priv const DAY: i64 = 86400
+
+priv fn is_leap(year: i64) -> bool { year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) }
+
+priv fn days_in(month: i64, year: i64) -> i64 {
+    match month {
+        2 => if is_leap(year) { 29 } else { 28 }
+        4 | 6 | 9 | 11 => 30
+        _ => 31
+    }
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b < 0 { q - 1 } else { q }
+}
+
+/// Days from 1970-01-01 to a Gregorian date.
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = floor_div(y, 400)
+    let yoe = y - era * 400
+    let mp = (month + 9) % 12
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+@derive(Copy)
+priv struct Civil { year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64 }
+
+/// The calendar reading of a timestamp in its own zone.
+priv fn civil(t: Timestamp) -> Civil {
+    let local = t.sec.saturating_add(t.offset.to_i64())
+    let days = floor_div(local, DAY)
+    let rest = local - days * DAY
+    let z = days + 719468
+    let era = floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    Civil {
+        year
+        month
+        day: doy - (153 * mp + 2) / 5 + 1
+        hour: rest / 3600
+        minute: rest / 60 % 60
+        second: rest % 60
+    }
+}
+
+/// A reader over timestamp text; `ok` turns false at the first mismatch.
+priv struct Fields {
+    s: [u8]
+    at: u64 = 0
+    ok: bool = true
+}
+
+priv fn Fields.peek(f: Fields) -> u8 { if f.at < f.s.len() { f.s[f.at] } else { 0 } }
+
+priv fn Fields.expect(mut f: Fields, c: u8) {
+    if f.at < f.s.len() && f.s[f.at] == c { f.at += 1 } else { f.ok = false }
+}
+
+/// One or two digits, two when `fixed`, no greater than `max`.
+priv fn Fields.number(mut f: Fields, fixed: bool, max: i64) -> i64 {
+    let end = std.num.min(digit_run(f.s, f.at), f.at + 2)
+    let n = end - f.at
+    if n == 0 || fixed && n != 2 {
+        f.ok = false
+        return 0
+    }
+    let v: i64 = 0
+    for i in f.at..end { v = v * 10 + (f.s[i] - '0').to_i64() }
+    f.at = end
+    if v > max { f.ok = false }
+    v
+}
+
+/// The timestamp formats the resolver accepts, read as Go's `time.Parse` reads them.
+priv fn parse_timestamp(s: [u8]) -> Option<Timestamp> {
+    if digit_run(s, 0) != 4 || s.len() < 5 || s[4] != '-' { return .None }
+    let year: i64 = 0
+    for i in 0..4 { year = year * 10 + (s[i] - '0').to_i64() }
+    let f = Fields { s, at: 5 }
+    let month = f.number(false, 12)
+    f.expect('-')
+    let day = f.number(false, 99)
+    if !f.ok || month < 1 || day < 1 || day > days_in(month, year) { return .None }
+    let out = Timestamp { sec: days_from_civil(year, month, day) * DAY }
+    if f.at == s.len() { return .Some(out) }
+
+    let zoned = f.peek() == 'T' || f.peek() == 't'
+    if zoned {
+        f.at += 1
+    } else {
+        if f.peek() != ' ' { return .None }
+        while f.peek() == ' ' { f.at += 1 }
+    }
+    let hour = f.number(false, 23)
+    f.expect(':')
+    let minute = f.number(false, 59)
+    f.expect(':')
+    let second = f.number(false, 59)
+    if !f.ok { return .None }
+    out.sec += hour * 3600 + minute * 60 + second
+    if f.peek() == '.' || f.peek() == ',' {
+        let end = digit_run(s, f.at + 1)
+        if end > f.at + 1 {
+            let nsec: u32 = 0
+            for k in 1..10 {
+                let i = f.at + k
+                nsec = nsec * 10 + (if i < end { (s[i] - '0').to_u32() } else { 0 })
+            }
+            out.nsec = nsec
+            f.at = end
+        }
+    }
+    if zoned {
+        if f.peek() == 'Z' {
+            f.at += 1
+        } else {
+            let sign = f.peek()
+            if sign != '+' && sign != '-' { return .None }
+            f.at += 1
+            let hours = f.number(true, 24)
+            f.expect(':')
+            let minutes = f.number(true, 60)
+            let offset = (hours * 60 + minutes) * 60
+            if sign == '-' { offset = -offset }
+            out.sec -= offset
+            out.offset = offset.to_i32()
+            out.zone = if offset == 0 { .Local } else { .Fixed }
+        }
+    }
+    if f.ok && f.at == s.len() { .Some(out) } else { .None }
+}

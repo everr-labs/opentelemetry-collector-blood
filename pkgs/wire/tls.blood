@@ -1,0 +1,722 @@
+/// `configtls` on top of OpenSSL: settings, certificate loading and reloading, sessions, and Go's
+/// error texts.
+namespace wire
+
+priv const TLS12: i64 = 0x0303
+priv const TLS13: i64 = 0x0304
+
+priv fn tls_version_number(v: str) -> Option<i64> {
+    match v { "1.0" => .Some(0x0301), "1.1" => .Some(0x0302), "1.2" => .Some(TLS12), "1.3" => .Some(TLS13), _ => .None }
+}
+
+@derive(Copy)
+priv struct VersionRange { min: i64, max: i64 }
+
+priv fn tls_versions(c: TlsConfig) -> VersionRange fails { Error } {
+    let r = VersionRange { min: TLS12, max: 0 }
+    if !c.min_version.is_empty() {
+        let .Some(v) = tls_version_number(c.min_version) else {
+            fail config_error("invalid TLS min_version: unsupported TLS version: ${quote(c.min_version)}")
+        }
+        r.min = v
+    }
+    if !c.max_version.is_empty() {
+        let .Some(v) = tls_version_number(c.max_version) else {
+            fail config_error("invalid TLS max_version: unsupported TLS version: ${quote(c.max_version)}")
+        }
+        r.max = v
+    }
+    r
+}
+
+priv fn config_error(move text: str) -> Error { Error { kind: .Config, text } }
+
+priv fn has_cert(c: TlsConfig) -> bool { !c.cert_file.is_empty() || !c.cert_pem.is_empty() }
+priv fn has_key(c: TlsConfig) -> bool { !c.key_file.is_empty() || !c.key_pem.is_empty() }
+priv fn has_ca(c: TlsConfig) -> bool { !c.ca_file.is_empty() || !c.ca_pem.is_empty() }
+
+pub fn TlsConfig.validate(c: TlsConfig) -> Option<str> {
+    if !c.ca_file.is_empty() && !c.ca_pem.is_empty() {
+        return .Some("provide either a CA file or the PEM-encoded string, but not both")
+    }
+    if !c.cert_file.is_empty() && !c.cert_pem.is_empty() {
+        return .Some("provide either certificate file or PEM, but not both")
+    }
+    if !c.key_file.is_empty() && !c.key_pem.is_empty() { return .Some("provide either key file or PEM, but not both") }
+    if has_cert(c) != has_key(c) {
+        return .Some("TLS configuration must include both certificate and key (CertFile/CertPem and KeyFile/KeyPem)")
+    }
+    let r = tls_versions(c) catch { Error { text, .. } => return .Some(text.clone()) }
+    if r.max < r.min && r.max != 0 {
+        return .Some("invalid TLS configuration: min_version cannot be greater than max_version")
+    }
+    .None
+}
+
+pub fn TlsServerConfig.validate(c: TlsServerConfig) -> Option<str> {
+    if !has_cert(c.common) && !has_key(c.common) {
+        return .Some("TLS configuration must include both certificate and key for server connections")
+    }
+    if has_ca(c.common) && c.client_ca_file.is_empty() {
+        return .Some("since v0.167.0, ca_file/ca_pem are not used by server connections; set client_ca_file to verify client certificates. Previous behavior was unintended; temporarily revert to the old behavior by disabling the pkg.configtls.ValidateServerCAFile feature gate")
+    }
+    c.common.validate()
+}
+
+// ---- cipher suites and groups ----
+
+priv struct Suite { go: str, openssl: str, insecure: bool }
+
+/// Go's own preference order (`cipherSuitesPreferenceOrder`), which it uses whatever the
+/// configured order is.
+priv const SUITES: [Suite; 22] = [
+    Suite { go: "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256", openssl: "ECDHE-ECDSA-AES128-GCM-SHA256", insecure: false },
+    Suite { go: "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", openssl: "ECDHE-RSA-AES128-GCM-SHA256", insecure: false },
+    Suite { go: "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384", openssl: "ECDHE-ECDSA-AES256-GCM-SHA384", insecure: false },
+    Suite { go: "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384", openssl: "ECDHE-RSA-AES256-GCM-SHA384", insecure: false },
+    Suite { go: "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256", openssl: "ECDHE-ECDSA-CHACHA20-POLY1305", insecure: false },
+    Suite { go: "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256", openssl: "ECDHE-RSA-CHACHA20-POLY1305", insecure: false },
+    Suite { go: "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA", openssl: "ECDHE-ECDSA-AES128-SHA", insecure: false },
+    Suite { go: "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA", openssl: "ECDHE-RSA-AES128-SHA", insecure: false },
+    Suite { go: "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA", openssl: "ECDHE-ECDSA-AES256-SHA", insecure: false },
+    Suite { go: "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA", openssl: "ECDHE-RSA-AES256-SHA", insecure: false },
+    Suite { go: "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256", openssl: "ECDHE-ECDSA-AES128-SHA256", insecure: true },
+    Suite { go: "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256", openssl: "ECDHE-RSA-AES128-SHA256", insecure: true },
+    Suite { go: "TLS_RSA_WITH_AES_128_GCM_SHA256", openssl: "AES128-GCM-SHA256", insecure: true },
+    Suite { go: "TLS_RSA_WITH_AES_256_GCM_SHA384", openssl: "AES256-GCM-SHA384", insecure: true },
+    Suite { go: "TLS_RSA_WITH_AES_128_CBC_SHA", openssl: "AES128-SHA", insecure: true },
+    Suite { go: "TLS_RSA_WITH_AES_256_CBC_SHA", openssl: "AES256-SHA", insecure: true },
+    Suite { go: "TLS_RSA_WITH_AES_128_CBC_SHA256", openssl: "AES128-SHA256", insecure: true },
+    Suite { go: "TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA", openssl: "ECDHE-RSA-DES-CBC3-SHA", insecure: true },
+    Suite { go: "TLS_RSA_WITH_3DES_EDE_CBC_SHA", openssl: "DES-CBC3-SHA", insecure: true },
+    Suite { go: "TLS_ECDHE_ECDSA_WITH_RC4_128_SHA", openssl: "ECDHE-ECDSA-RC4-SHA", insecure: true },
+    Suite { go: "TLS_ECDHE_RSA_WITH_RC4_128_SHA", openssl: "ECDHE-RSA-RC4-SHA", insecure: true },
+    Suite { go: "TLS_RSA_WITH_RC4_128_SHA", openssl: "RC4-SHA", insecure: true },
+]
+
+priv fn is_tls13_suite(name: str) -> bool {
+    name == "TLS_AES_128_GCM_SHA256" || name == "TLS_AES_256_GCM_SHA384" || name == "TLS_CHACHA20_POLY1305_SHA256"
+}
+
+/// The OpenSSL list for the configured suites. Empty when only TLS 1.3 suites are named. grpc-go's
+/// defaults (`aead`) leave out the CBC suites that HTTP/2 forbids.
+priv fn cipher_list(c: TlsConfig, aead: bool) -> str fails { Error } {
+    let bad: Vec<str> = Vec.new()
+    for want in c.cipher_suites {
+        let known = is_tls13_suite(want)
+        for s in SUITES { if want == s.go && (!s.insecure || c.include_insecure_cipher_suites) { known = true } }
+        if !known { bad.push("invalid TLS cipher suite: ${quote(want)}") }
+    }
+    if !bad.is_empty() { fail config_error(join_text(bad, "\n")) }
+    let out: str = ""
+    for s in SUITES {
+        let on = c.cipher_suites.is_empty() && !s.insecure && !(aead && s.go.ends_with("_CBC_SHA"))
+        for want in c.cipher_suites { if want == s.go { on = true } }
+        if !on { continue }
+        if !out.is_empty() { out.push(":") }
+        out.push(s.openssl)
+    }
+    out
+}
+
+/// Go ignores the order of `CurvePreferences`; so does this.
+priv fn group_list(c: TlsConfig) -> str fails { Error } {
+    let names: [str; 5] = ["X25519MLKEM768", "X25519", "P256", "P384", "P521"]
+    let native: [str; 5] = ["X25519MLKEM768", "X25519", "P-256", "P-384", "P-521"]
+    for want in c.curve_preferences {
+        let known = false
+        for n in names { if n == want { known = true } }
+        if !known {
+            fail config_error("invalid curve type: $want. Expected values are [CurveP256 CurveP384 CurveP521 X25519 X25519MLKEM768]")
+        }
+    }
+    let out: str = ""
+    for i: u64 in 0..5 {
+        let on = c.curve_preferences.is_empty()
+        for want in c.curve_preferences { if want == names[i] { on = true } }
+        if !on { continue }
+        if !out.is_empty() { out.push(":") }
+        out.push(native[i])
+    }
+    out
+}
+
+// ---- loading ----
+
+priv struct Pems { cert: Vec<u8>, key: Vec<u8> }
+
+/// `Config.loadCertificate`, up to the key-pair check.
+priv fn load_pems(c: TlsConfig) -> Pems needs { Sys } fails { Error } {
+    if has_cert(c) != has_key(c) { fail config_error("for auth via TLS, provide both certificate and key, or neither") }
+    if !c.cert_file.is_empty() && !c.cert_pem.is_empty() {
+        fail config_error("for auth via TLS, provide either a certificate or the PEM-encoded string, but not both")
+    }
+    if !c.key_file.is_empty() && !c.key_pem.is_empty() {
+        fail config_error("for auth via TLS, provide either a key or the PEM-encoded string, but not both")
+    }
+    let cert: Vec<u8> = if c.cert_file.is_empty() { std.bytes.of_str(c.cert_pem) } else { read_file(c.cert_file)? }
+    let key: Vec<u8> = if c.key_file.is_empty() { std.bytes.of_str(c.key_pem) } else { read_file(c.key_file)? }
+    if c.tpm { fail config_error("failed to load private key from TPM: TPM is not supported on this platform") }
+    Pems { cert: move cert, key: move key }
+}
+
+priv fn pem_types(pem: [u8]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let at: u64 = 0
+    while at < pem.len() {
+        let hit = pem.find(at, pem.len(), "-----BEGIN ")
+        if hit == pem.len() { break }
+        let from = hit + 11
+        let to = pem.find(from, pem.len(), "-----")
+        if to == pem.len() { break }
+        out.push(owned(pem[from..to]))
+        at = to + 5
+    }
+    out
+}
+
+/// Puts a certificate chain and key into `ctx`, with the failure texts of `tls.X509KeyPair`.
+priv fn use_key_pair(ctx: SslCtx, p: Pems) needs { Ossl } fails { Error } {
+    let types = pem_types(p.cert)
+    if types.is_empty() { fail config_error("tls: failed to find any PEM data in certificate input") }
+    let found = false
+    for t in types { if t == "CERTIFICATE" { found = true } }
+    if !found {
+        if types.len() == 1 && types[0].ends_with("PRIVATE KEY") {
+            fail config_error("tls: failed to find certificate PEM data in certificate input, but did find a private key; PEM inputs may have been switched")
+        }
+        fail config_error("tls: failed to find \"CERTIFICATE\" PEM block in certificate input after skipping PEM blocks of the following types: [${join_text(types, " ")}]")
+    }
+    Ossl.err_clear()
+    let first = true
+    let bad = false
+    if Ossl.bio_from(p.cert, p.cert.len().to_i32()) is .Some(bio) {
+        while Ossl.read_x509(bio, 0, 0, 0) is .Some(x) {
+            if first {
+                if Ossl.ctx_use_certificate(ctx, x) != 1 { bad = true }
+                Ossl.x509_free(x)
+            } else if Ossl.ctx_ctrl(ctx, 89, 0, x.raw) != 1 {
+                Ossl.x509_free(x)
+            }
+            first = false
+        }
+        let _ = Ossl.bio_free(bio)
+    }
+    if first || bad {
+        Ossl.err_clear()
+        fail config_error("x509: malformed certificate")
+    }
+    let key_types = pem_types(p.key)
+    if key_types.is_empty() { fail config_error("tls: failed to find any PEM data in key input") }
+    let has = false
+    for t in key_types { if t.ends_with("PRIVATE KEY") { has = true } }
+    if !has {
+        if key_types.len() == 1 && key_types[0] == "CERTIFICATE" {
+            fail config_error("tls: found a certificate rather than a key in the PEM for the private key")
+        }
+        fail config_error("tls: failed to find PEM block with type ending in \"PRIVATE KEY\" in key input after skipping PEM blocks of the following types: [${join_text(key_types, " ")}]")
+    }
+    let key: Option<EvpKey> = .None
+    if Ossl.bio_from(p.key, p.key.len().to_i32()) is .Some(bio) {
+        key = Ossl.read_key(bio, 0, 0, 0)
+        let _ = Ossl.bio_free(bio)
+    }
+    let .Some(k) = key else {
+        Ossl.err_clear()
+        fail config_error("tls: failed to parse private key")
+    }
+    let other_type = false
+    if Ossl.ctx_get_certificate(ctx) is .Some(x) {
+        if Ossl.x509_get_pubkey(x) is .Some(pk) { other_type = Ossl.key_id(pk) != Ossl.key_id(k); Ossl.key_free(pk) }
+    }
+    let used = Ossl.ctx_use_key(ctx, k) == 1 && Ossl.ctx_check_key(ctx) == 1
+    Ossl.key_free(k)
+    Ossl.err_clear()
+    if other_type { fail config_error("tls: private key type does not match public key type") }
+    if !used { fail config_error("tls: private key does not match public key") }
+}
+
+/// Adds every certificate of a PEM bundle to the trust store. False when there is none.
+priv fn add_roots(ctx: SslCtx, pem: [u8], as_client_ca: bool) -> bool needs { Ossl } {
+    let any = false
+    if Ossl.bio_from(pem, pem.len().to_i32()) is .Some(bio) {
+        while Ossl.read_x509(bio, 0, 0, 0) is .Some(x) {
+            let _ = Ossl.store_add(Ossl.ctx_store(ctx), x)
+            if as_client_ca { let _ = Ossl.ctx_add_client_ca(ctx, x) }
+            Ossl.x509_free(x)
+            any = true
+        }
+        let _ = Ossl.bio_free(bio)
+    }
+    Ossl.err_clear()
+    any
+}
+
+priv fn add_system_roots(ctx: SslCtx) needs { Ossl } {
+    let _ = Ossl.ctx_default_roots(ctx)
+    if DARWIN { let _ = Ossl.store_load_file(Ossl.ctx_store(ctx), c_text("/etc/ssl/cert.pem")) }
+    Ossl.err_clear()
+}
+
+priv struct Settings { versions: VersionRange, ciphers: str, groups: str }
+
+priv fn tls_settings(c: TlsConfig, aead: bool) -> Settings fails { Error } {
+    let versions = tls_versions(c)?
+    let ciphers = cipher_list(c, aead)?
+    Settings { versions, ciphers: move ciphers, groups: group_list(c)? }
+}
+
+priv fn new_context(server: bool, s: Settings) -> SslCtx needs { Ossl } fails { Error } {
+    let .Some(ctx) = Ossl.ctx_new(if server { Ossl.server_method() } else { Ossl.client_method() }) else {
+        fail Error { kind: .Tls, text: "tls: out of memory" }
+    }
+    // Go has no notion of a security level; it applies its own rules.
+    Ossl.ctx_set_security_level(ctx, 0)
+    let min = if s.ciphers.is_empty() { std.num.max(s.versions.min, TLS13) } else { s.versions.min }
+    let _ = Ossl.ctx_ctrl(ctx, 123, min, 0)
+    let _ = Ossl.ctx_ctrl(ctx, 124, s.versions.max, 0)
+    if !s.ciphers.is_empty() { let _ = Ossl.ctx_set_cipher_list(ctx, c_text(s.ciphers)) }
+    let _ = Ossl.ctx_set_ciphersuites(ctx, c_text("TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256"))
+    let _ = Ossl.ctx_ctrl_text(ctx, 92, 0, c_text(s.groups))
+    // Partial writes, moving buffers, idle buffers released.
+    let _ = Ossl.ctx_ctrl(ctx, 33, 0x13, 0)
+    // Server cipher order but ChaCha20 for clients that lead with it, no compression, no
+    // renegotiation, a missing close_notify is an EOF.
+    let _ = Ossl.ctx_set_options(ctx, (1u64 << 22) | (1u64 << 21) | (1u64 << 17) | (1u64 << 30) | (1u64 << 7))
+    let _ = Ossl.store_set_flags(Ossl.ctx_store(ctx), 0x80000)
+    Ossl.err_clear()
+    ctx
+}
+
+// ---- server side ----
+
+/// The server's context and what is needed to rebuild it when files change.
+priv struct ServerTls {
+    cfg: TlsServerConfig, settings: Settings, alpn: u64,
+    ctx: SslCtx, pems: Pems, ca: Vec<u8>,
+    next_reload: u64, next_ca_check: u64,
+}
+
+priv fn server_tls_open(cfg: TlsServerConfig, alpn: u64) -> ServerTls needs { Sys, Ossl } fails { Error } {
+    try {
+        if !cfg.common.ca_file.is_empty() && !cfg.common.ca_pem.is_empty() {
+            fail config_error("failed to load CA CertPool: provide either a CA file or the PEM-encoded string, but not both")
+        }
+        check_ca(cfg.common)?
+        let pems = load_pems(cfg.common) catch {
+            Error { text, .. } => fail config_error("failed to load TLS cert and key: $text")
+        }
+        let settings = tls_settings(cfg.common, alpn == ALPN_H2)?
+        // Go's per-connection config for a reloaded CA pool leaves out suites and curves.
+        if cfg.client_ca_file_reload && !cfg.client_ca_file.is_empty() {
+            let plain = tls_settings(TlsConfig {}, false)?
+            settings.ciphers = plain.ciphers.clone()
+            settings.groups = plain.groups.clone()
+        }
+        let ca: Vec<u8> = Vec.new()
+        if !cfg.client_ca_file.is_empty() { ca = load_client_ca(cfg)? }
+        let ctx = build_server_context(settings, pems, ca, alpn)?
+        let now = now_ns()
+        ServerTls {
+            cfg: cfg.clone(), settings: move settings, alpn, ctx, pems: move pems, ca: move ca,
+            next_reload: after(now, cfg.common.reload_interval), next_ca_check: now + 1_000_000_000,
+        }
+    } catch {
+        Error { kind, text } => fail Error {
+            kind, text: if text.starts_with("failed to load client CA") { text.clone() } else { "failed to load TLS config: $text" },
+        }
+    }
+}
+
+/// Loads everything a gRPC server would load, to find out what fails.
+pub fn TlsServerConfig.check(c: TlsServerConfig) needs { Host } fails { Error } {
+    let t = server_tls_open(c, ALPN_H2)?
+    Ossl.ctx_free(t.ctx)
+}
+
+/// A server parses `ca_file` even though it does not use it.
+priv fn check_ca(c: TlsConfig) needs { Sys } fails { Error } {
+    if !c.ca_file.is_empty() {
+        let pem = read_file(c.ca_file) catch {
+            Error { text, .. } => fail config_error("failed to load CA CertPool File: failed to load cert ${c.ca_file}: $text")
+        }
+        if pem_types(pem).is_empty() { fail config_error("failed to load CA CertPool File: failed to parse cert") }
+    }
+    if !c.ca_pem.is_empty() && pem_types(std.bytes.of_str(c.ca_pem)).is_empty() {
+        fail config_error("failed to load CA CertPool PEM: failed to parse cert")
+    }
+}
+
+priv fn load_client_ca(cfg: TlsServerConfig) -> Vec<u8> needs { Sys, Ossl } fails { Error } {
+    let path: view str = cfg.client_ca_file
+    let pem = read_file(path) catch {
+        Error { text, .. } => fail config_error("failed to load client CA CertPool: failed to load CA $path: $text")
+    }
+    if pem_types(pem).is_empty() { fail config_error("failed to load client CA CertPool: failed to parse CA $path") }
+    pem
+}
+
+priv fn build_server_context(s: Settings, p: Pems, ca: Vec<u8>, alpn: u64) -> SslCtx needs { Ossl } fails { Error } {
+    let ctx = new_context(true, s)?
+    try { use_key_pair(ctx, p)? } catch {
+        Error { text, .. } => {
+            Ossl.ctx_free(ctx)
+            fail config_error("failed to load TLS cert and key: failed to load TLS cert and key PEMs: $text")
+        }
+    }
+    Ossl.ctx_set_alpn_select(ctx, Ossl.alpn_select_ptr(), alpn)
+    if !ca.is_empty() {
+        if !add_roots(ctx, ca, true) {
+            Ossl.ctx_free(ctx)
+            fail config_error("failed to load client CA CertPool: failed to parse CA")
+        }
+        Ossl.ctx_set_verify(ctx, 3, .Some(Ossl.verify_client_ptr()))
+    }
+    ctx
+}
+
+/// Starts a session for an accepted socket, reloading files that are due. `.None` means the
+/// handshake has to fail, as it does when Go's `GetCertificate` returns an error.
+priv fn server_tls_session(mut t: ServerTls, fd: i32) -> Option<Ssl> needs { Sys, Ossl } {
+    let now = now_ns()
+    if t.cfg.client_ca_file_reload && !t.cfg.client_ca_file.is_empty() && now >= t.next_ca_check {
+        t.next_ca_check = now + SECOND.to_u64()
+        // A broken file leaves the old pool in place.
+        try {
+            let fresh = load_client_ca(t.cfg)?
+            if !std.bytes.eq(fresh, t.ca) {
+                let ctx = build_server_context(t.settings, t.pems, fresh, t.alpn)?
+                Ossl.ctx_free(t.ctx)
+                t.ctx = ctx
+                t.ca = move fresh
+            }
+        } catch { Error { .. } => () }
+    }
+    let files = !t.cfg.common.cert_file.is_empty() || !t.cfg.common.key_file.is_empty()
+    if t.cfg.common.reload_interval != 0 && files && now > t.next_reload {
+        try {
+            let pems = load_pems(t.cfg.common)?
+            if !std.bytes.eq(pems.cert, t.pems.cert) || !std.bytes.eq(pems.key, t.pems.key) {
+                let ctx = build_server_context(t.settings, pems, t.ca, t.alpn)?
+                Ossl.ctx_free(t.ctx)
+                t.ctx = ctx
+                t.pems = move pems
+            }
+            t.next_reload = after(now, t.cfg.common.reload_interval)
+        } catch { Error { .. } => return .None }
+    }
+    let .Some(ssl) = Ossl.ssl_new(t.ctx) else { return .None }
+    let _ = Ossl.ssl_set_fd(ssl, fd)
+    Ossl.ssl_accept_state(ssl)
+    .Some(ssl)
+}
+
+/// A fatal `internal_error` alert record, what a Go server sends when it has no certificate.
+priv const ALERT_INTERNAL: [u8; 7] = [0x15, 3, 1, 0, 2, 2, 80]
+
+// ---- client side ----
+
+priv struct ClientTls {
+    cfg: TlsClientConfig, settings: Settings, alpn: Vec<u8>, ctx: SslCtx, pems: Pems, next_reload: u64,
+}
+
+/// `.None` when the configuration means plain text (`insecure` without a CA).
+priv fn client_tls_open(cfg: TlsClientConfig, alpn: Vec<u8>) -> Option<ClientTls> needs { Sys, Ossl } fails { Error } {
+    if cfg.insecure && !has_ca(cfg.common) { return .None }
+    try {
+        let c: view TlsConfig = cfg.common
+        if !c.ca_file.is_empty() && !c.ca_pem.is_empty() {
+            fail config_error("failed to load CA CertPool: provide either a CA file or the PEM-encoded string, but not both")
+        }
+        check_ca(c)?
+        let pems = Pems { cert: [], key: [] }
+        if has_cert(c) || has_key(c) {
+            pems = load_pems(c) catch { Error { text, .. } => fail config_error("failed to load TLS cert and key: $text") }
+        }
+        let settings = tls_settings(c, alpn.len() == 3)?
+        let ctx = build_client_context(cfg, settings, pems, alpn)?
+        Option.Some(ClientTls {
+            cfg: cfg.clone(), settings: move settings, alpn: alpn.clone(), ctx, pems: move pems,
+            next_reload: after(now_ns(), c.reload_interval),
+        })
+    } catch { Error { kind, text } => fail Error { kind, text: "failed to load TLS config: $text" } }
+}
+
+priv fn build_client_context(cfg: TlsClientConfig, s: Settings, p: Pems, alpn: Vec<u8>) -> SslCtx needs { Sys, Ossl } fails { Error } {
+    let ctx = new_context(false, s)?
+    if !p.cert.is_empty() {
+        try { use_key_pair(ctx, p)? } catch {
+            Error { text, .. } => {
+                Ossl.ctx_free(ctx)
+                fail config_error("failed to load TLS cert and key: failed to load TLS cert and key PEMs: $text")
+            }
+        }
+    }
+    let ca: Vec<u8> = std.bytes.of_str(cfg.common.ca_pem)
+    if !cfg.common.ca_file.is_empty() { ca = read_file(cfg.common.ca_file) catch { Error { .. } => Vec.new() } }
+    if ca.is_empty() || cfg.common.include_system_ca_certs_pool { add_system_roots(ctx) }
+    if !ca.is_empty() { let _ = add_roots(ctx, ca, false) }
+    if alpn.len() > 0 { let _ = Ossl.ctx_set_alpn(ctx, alpn, alpn.len().to_u32()) }
+    Ossl.ctx_set_verify(ctx, if cfg.insecure_skip_verify { 0 } else { 1 }, .Some(Ossl.verify_reject_ptr()))
+    ctx
+}
+
+/// The name a client checks the certificate against and sends as SNI.
+priv fn tls_server_name(cfg: TlsClientConfig, host: str) -> str {
+    if cfg.server_name_override.is_empty() { host.clone() } else { cfg.server_name_override.clone() }
+}
+
+/// A session on `fd`, or inside the session `over`, which it then owns.
+priv fn client_tls_session(mut t: ClientTls, fd: i32, over: Option<Ssl>, name: str) -> Ssl needs { Sys, Ossl } fails { Error } {
+    let c: view TlsConfig = t.cfg.common
+    let files = !c.cert_file.is_empty() || !c.key_file.is_empty()
+    if c.reload_interval != 0 && files && now_ns() > t.next_reload {
+        let pems = load_pems(c) catch { Error { text, .. } => fail Error { kind: .Tls, text: "failed to load TLS cert and key: $text" } }
+        let ctx = build_client_context(t.cfg, t.settings, pems, t.alpn) catch { Error { text, .. } => fail Error { kind: .Tls, text: text.clone() } }
+        Ossl.ctx_free(t.ctx)
+        t.ctx = ctx
+        t.next_reload = after(now_ns(), t.cfg.common.reload_interval)
+    }
+    let .Some(ssl) = Ossl.ssl_new(t.ctx) else { fail Error { kind: .Tls, text: "tls: out of memory" } }
+    if over is .Some(outer) {
+        let .Some(b) = Ossl.bio_new(Ossl.bio_over_ssl()) else { Ossl.ssl_free(ssl); fail Error { kind: .Tls, text: "tls: out of memory" } }
+        let _ = Ossl.bio_ctrl_ssl(b, 109, 1, outer)
+        Ossl.ssl_set_bio(ssl, b, b)
+    } else { let _ = Ossl.ssl_set_fd(ssl, fd) }
+    Ossl.ssl_connect_state(ssl)
+    let bare = name.clone()
+    if name.starts_with("[") && name.ends_with("]") { bare = name[1..name.len() - 1].clone() }
+    let is_ip = try { let _ = std.sys.IpAddr.parse(bare)?; true } catch { std.Malformed { .. } => false }
+    let param = Ossl.ssl_param(ssl)
+    if is_ip {
+        let _ = Ossl.param_set_ip(param, c_text(bare))
+    } else if !bare.is_empty() {
+        let sni = bare.trim_matches(".")
+        let _ = Ossl.ssl_ctrl_text(ssl, 55, 0, c_text(sni))
+        // Go never matches the common name and has no partial wildcards.
+        Ossl.param_set_hostflags(param, 0x24)
+        let _ = Ossl.param_set_host(param, sni, sni.len())
+    }
+    ssl
+}
+
+// ---- sessions ----
+
+/// A stream socket, plain or TLS.
+@derive(Copy)
+priv struct Sock { fd: i32, ssl: Option<Ssl> }
+
+@derive(Copy)
+priv enum Shake { Done, WantRead, WantWrite, Failed { code: i32 } }
+
+/// Failure codes: positive are errno, `TLS_ALERT + n` a received alert, `TLS_REASON + n` one of
+/// OpenSSL's own reasons, `ERR_EOF` a clean end.
+priv const TLS_ALERT: i32 = 0x10000
+priv const TLS_REASON: i32 = 0x20000
+priv const ERR_EOF: i32 = 0x40000
+
+priv fn errno_now() -> i32 needs { Ossl, Sys } {
+    let b: [u8; 4] = [0; 4]
+    let at = if std.os.target() is .MacOs { Sys.errno_darwin() } else if std.os.target() is .Linux { Sys.errno_linux() } else { 0 }
+    if at == 0 { return 0 }
+    Sys.peek(mut b, at, 4)
+    std.bytes.load_u32_le(b, 0).to_i32()
+}
+
+priv fn ssl_failure(ssl: Ssl, ret: i32) -> Shake needs { Ossl, Sys } {
+    let errno = errno_now()
+    match Ossl.ssl_error(ssl, ret) {
+        2 => .WantRead,
+        3 => .WantWrite,
+        6 => .Failed { code: ERR_EOF },
+        5 => .Failed { code: if errno == 0 { ERR_EOF } else { errno } },
+        _ => {
+            let code = Ossl.err_get()
+            Ossl.err_clear()
+            let reason = (code & 0x7f_ffff).to_i32()
+            if reason == 294 || code == 0 { return .Failed { code: ERR_EOF } }
+            if reason >= 1000 && reason < 1256 { return .Failed { code: TLS_ALERT + reason - 1000 } }
+            .Failed { code: TLS_REASON + (reason & 0xffff) }
+        }
+    }
+}
+
+priv fn tls_handshake(ssl: Ssl) -> Shake needs { Ossl, Sys } {
+    Ossl.err_clear()
+    let r = Ossl.ssl_handshake(ssl)
+    if r == 1 { .Done } else { ssl_failure(ssl, r) }
+}
+
+@inline
+priv fn sock_recv(s: Sock, mut buf: [u8]) -> Flow needs { Ossl, Sys } {
+    let .Some(ssl) = s.ssl else { return sock_read(s.fd, mut buf) }
+    Ossl.err_clear()
+    let n = std.num.min<u64>(buf.len(), 0x4000_0000).to_i32()
+    let r = Ossl.ssl_read(ssl, mut buf, n)
+    if r > 0 { return .Moved { n: r.to_u64() } }
+    match ssl_failure(ssl, r) {
+        .Failed { code } => if code == ERR_EOF { .Ended } else { .Failed { code } },
+        _ => .Blocked,
+    }
+}
+
+@inline
+priv fn sock_send(s: Sock, buf: [u8]) -> Flow needs { Ossl, Sys } {
+    let .Some(ssl) = s.ssl else { return sock_write(s.fd, buf) }
+    Ossl.err_clear()
+    let n = std.num.min<u64>(buf.len(), 0x4000_0000).to_i32()
+    let r = Ossl.ssl_write(ssl, buf, n)
+    if r > 0 { return .Moved { n: r.to_u64() } }
+    match ssl_failure(ssl, r) {
+        .Failed { code } => .Failed { code: if code == ERR_EOF { 32 } else { code } },
+        _ => .Blocked,
+    }
+}
+
+priv fn sock_close(s: Sock) needs { Ossl, Sys } {
+    if s.ssl is .Some(ssl) {
+        Ossl.err_clear()
+        let _ = Ossl.ssl_shutdown(ssl)
+        Ossl.err_clear()
+        Ossl.ssl_free(ssl)
+    }
+    let _ = Sys.close(s.fd)
+}
+
+priv fn alert_text(n: i32) -> str {
+    match n {
+        0 => "close notify", 10 => "unexpected message", 20 => "bad record MAC", 21 => "decryption failed",
+        22 => "record overflow", 30 => "decompression failure", 40 => "handshake failure",
+        42 => "bad certificate", 43 => "unsupported certificate", 44 => "revoked certificate",
+        45 => "expired certificate", 46 => "unknown certificate", 47 => "illegal parameter",
+        48 => "unknown certificate authority", 49 => "access denied", 50 => "error decoding message",
+        51 => "error decrypting message", 60 => "export restriction", 70 => "protocol version not supported",
+        71 => "insufficient security level", 80 => "internal error", 86 => "inappropriate fallback",
+        90 => "user canceled", 100 => "no renegotiation", 109 => "missing extension",
+        110 => "unsupported extension", 111 => "certificate unobtainable", 112 => "unrecognized name",
+        113 => "bad certificate status response", 114 => "bad certificate hash value",
+        115 => "unknown PSK identity", 116 => "certificate required", 120 => "no application protocol",
+        121 => "encrypted client hello required",
+        _ => "alert($n)",
+    }
+}
+
+/// The Go text for a failed read or write on `s`.
+priv fn io_error_text(s: Sock, code: i32, op: str) -> str needs { Sys } { io_error_to(s, code, op, "") }
+
+/// The same for a connection known to lead to `peer`, which the kernel forgets after a reset.
+priv fn io_error_to(s: Sock, code: i32, op: str, peer: str) -> str needs { Sys } {
+    if code == ERR_EOF { return "EOF" }
+    if code >= TLS_REASON { return tls_reason_text(code - TLS_REASON) }
+    if code >= TLS_ALERT { return "remote error: tls: ${alert_text(code - TLS_ALERT)}" }
+    let from = local_addr(s.fd)
+    let to = remote_addr(s.fd)
+    let shown = if peer.is_empty() { to.text } else { peer.clone() }
+    let route = if from.network == "unix" || shown.is_empty() { "->$shown" } else { "${from.text}->$shown" }
+    "$op ${from.network} $route: $op: ${sys_error_text(code)}"
+}
+
+priv fn tls_reason_text(reason: i32) -> str {
+    match reason {
+        267 | 156 | 155 | 443 | 198 | 244 => "tls: first record does not look like a TLS handshake",
+        258 | 191 => "tls: no supported versions satisfy MinVersion and MaxVersion",
+        199 => "tls: client didn't provide a certificate",
+        193 => "tls: no cipher suite supported by both client and server",
+        281 | 119 => "local error: tls: bad record MAC",
+        _ => "tls: handshake failure",
+    }
+}
+
+/// The error of a server handshake with the client at `peer`, `tls.Conn.HandshakeContext`'s wording.
+priv fn server_shake_text(s: Sock, code: i32, peer: str) -> str needs { Sys, Ossl } {
+    let .Some(ssl) = s.ssl else { return io_error_to(s, code, "read", peer) }
+    if code == TLS_REASON + 134 {
+        if Ossl.ssl_kept(ssl, 0) is .Some(x) {
+            let now = Sys.unix_time(0)
+            let der = cert_der(x)
+            Ossl.x509_free(x)
+            return "tls: failed to verify certificate: ${verify_client_text(der, now, zone_offset(now))}"
+        }
+        return "tls: failed to verify certificate: x509: certificate signed by unknown authority"
+    }
+    if code == TLS_REASON + 258 {
+        // A client that can do 1.3 lists its versions. Others say the newest and mean all below.
+        let newest = Ossl.ssl_client_version(ssl)
+        let offered: Vec<str> = []
+        let known: [(i32, str); 3] = [(0x0303, "303"), (0x0302, "302"), (0x0301, "301")]
+        for v in known { if v.0 <= newest { offered.push(v.1.clone()) } }
+        return "tls: client offered only unsupported versions: [${join_text(offered, " ")}]"
+    }
+    io_error_to(s, code, "read", peer)
+}
+
+/// The error of a client handshake, `tls.Conn.HandshakeContext`'s wording.
+priv fn client_shake_text(s: Sock, code: i32, name: str, peer: str) -> str needs { Sys, Ossl } {
+    if code == TLS_REASON + 134 {
+        if s.ssl is .Some(ssl) {
+            if Ossl.ssl_peer_chain(ssl) is .Some(chain) {
+                if Ossl.stack_value(chain, 0) is .Some(x) {
+                    let now = Sys.unix_time(0)
+                    return "tls: failed to verify certificate: ${verify_text(cert_der(x), name, now, zone_offset(now))}"
+                }
+            }
+        }
+        return "tls: failed to verify certificate: x509: certificate signed by unknown authority"
+    }
+    io_error_to(s, code, "read", peer)
+}
+
+priv fn zone_offset(unix: i64) -> i64 needs { Sys } {
+    let tm = CTm { fields: [0; 10], gmtoff: 0, zone: 0 }
+    let _ = Sys.localtime_r(CTime { secs: unix }, mut tm)
+    tm.gmtoff
+}
+
+priv fn cert_der(x: X509) -> Vec<u8> needs { Sys, Ossl } {
+    let out = CPtr { p: 0 }
+    let n = Ossl.x509_der(x, mut out)
+    if n <= 0 || out.p == 0 { return [] }
+    let der: Vec<u8> = Vec.zeroed_u8(n.to_u64())
+    Sys.peek(mut der, out.p, n.to_u64())
+    Ossl.mem_free(out.p, c_text(""), 0)
+    der
+}
+
+/// `true` when the handshake settled on h2.
+priv fn negotiated(ssl: Ssl) -> str needs { Sys, Ossl } {
+    let p = CPtr { p: 0 }
+    let n = CLen { n: 0 }
+    Ossl.ssl_alpn(ssl, mut p, mut n)
+    if p.p == 0 || n.n == 0 || n.n > 255 { return "" }
+    let b: Vec<u8> = Vec.zeroed_u8(n.n.to_u64())
+    Sys.peek(mut b, p.p, n.n.to_u64())
+    owned(b)
+}
+
+priv fn tls_info(ssl: Ssl, with_leaf: bool) -> TlsInfo needs { Sys, Ossl } {
+    let info = TlsInfo {
+        version: match Ossl.ssl_version(ssl) { 0x0304 => "TLS 1.3", 0x0303 => "TLS 1.2", 0x0302 => "TLS 1.1", 0x0301 => "TLS 1.0", _ => "" },
+        cipher: "", server_name: "", alpn: negotiated(ssl), subject: "", common_name: "", dns_names: [], leaf_der: [],
+    }
+    if Ossl.ssl_cipher(ssl) is .Some(c) { info.cipher = Ossl.cipher_name(c).to_str() catch { std.Malformed { .. } => "" } }
+    if Ossl.ssl_server_name(ssl, 0) is .Some(n) { info.server_name = n.to_str() catch { std.Malformed { .. } => "" } }
+    if with_leaf {
+        if Ossl.ssl_peer_cert(ssl) is .Some(x) {
+            info.leaf_der = cert_der(x)
+            Ossl.x509_free(x)
+            if parse_cert(info.leaf_der) is .Some(c) {
+                info.subject = c.subject.clone()
+                info.common_name = c.common_name.clone()
+                info.dns_names = c.dns_names.clone()
+            }
+        }
+    }
+    info
+}
+
+@derive(Eq, Show)
+pub struct TlsInfo {
+    pub version: str, pub cipher: str, pub server_name: str, pub alpn: str,
+    pub subject: str, pub common_name: str, pub dns_names: Vec<str>,
+    pub leaf_der: Vec<u8>,
+}

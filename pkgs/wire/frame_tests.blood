@@ -1,0 +1,88 @@
+namespace wire
+
+test "id map keeps every live id through churn" {
+    let m = id_map()
+    let live: Vec<u32> = Vec.new()
+    let seed: u64 = 3
+    let next: u32 = 1
+    for _ in 0..50_000u64 {
+        seed = std.hash.mix64(seed)
+        if live.len() < 200 && seed % 3 != 0 {
+            id_put(mut m, next, (next % 977).to_u64())
+            live.push(next)
+            next += 2
+        } else if live.len() > 0 {
+            let id = live.swap_remove(seed % live.len())?
+            id_drop(mut m, id)
+            assert id_find(m, id) is .None
+        }
+    }
+    assert m.len == live.len()
+    for id in live { assert id_find(m, id) == Option.Some((id % 977).to_u64()) }
+}
+
+test "frame reader never traps on garbage" {
+    let seed: u64 = 99
+    for _ in 0..20_000u64 {
+        let f = frame_in(4096, false)
+        let b: Vec<u8> = Vec.new()
+        for _ in 0..4u64 {
+            seed = std.hash.mix64(seed)
+            let len = seed % 12
+            b.push_u24_be(len.to_u32())
+            b.push(((seed >> 8) % 11).to_u8())
+            b.push(((seed >> 16) & 0x2d).to_u8())
+            b.push_u32_be(((seed >> 24) % 4).to_u32())
+            for i in 0..len { b.push(((seed >> ((i % 8) * 7)) & 0xff).to_u8()) }
+        }
+        let at: u64 = 0
+        loop {
+            match next_frame(mut f, b, mut at) { .More | .ConnError { .. } => break, _ => continue }
+        }
+    }
+}
+
+test "long header blocks split and join" {
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let e = hpack_encoder()
+    let start = open_headers(mut tx)
+    hpack_put(mut e, mut tx, ":status", "200", true)
+    let big = std.text.repeat("abc", 20_000)
+    hpack_put(mut e, mut tx, "x-big", big, true)
+    seal_headers(mut tx, start, 5, true, 16_384)
+    let f = frame_in(1_000_000, false)
+    let at: u64 = 0
+    let ok = false
+    loop {
+        match next_frame(mut f, tx.view_of(), mut at) {
+            .Skip => continue,
+            .Headers { stream, end_stream } => { ok = stream == 5 && end_stream; break },
+            _ => break,
+        }
+    }
+    assert ok
+    assert std.bytes.eq(field_value(f.fields, 1), big)
+}
+
+test "a header block may be cut anywhere between frames" {
+    let e = hpack_encoder()
+    let block: std.bytes.Bytes = std.bytes.Bytes.new()
+    hpack_begin(mut e, mut block)
+    hpack_put(mut e, mut block, ":method", "POST", true)
+    hpack_put(mut e, mut block, "x-long", std.text.repeat("ab", 90), true)
+    hpack_put(mut e, mut block, "x-last", "z", false)
+    for cut in 0..block.len() + 1 {
+        let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+        put_head(mut tx, cut, F_HEADERS, 1, 3)
+        tx.push_bytes(block.view_range(0, cut))
+        put_head(mut tx, block.len() - cut, F_CONTINUATION, 4, 3)
+        tx.push_bytes(block.view_range(cut, block.len()))
+        let f = frame_in(4096, false)
+        let at: u64 = 0
+        assert next_frame(mut f, tx.view_of(), mut at) is .Skip
+        assert next_frame(mut f, tx.view_of(), mut at) is .Headers { stream: 3, end_stream: true }
+        assert at == tx.len()
+        assert f.fields.items.len() == 3
+        assert std.bytes.eq(field_value(f.fields, 2), "z")
+    }
+}

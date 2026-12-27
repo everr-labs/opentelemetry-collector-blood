@@ -1,0 +1,158 @@
+/// The zPages' view of the collector's own spans: how many run, and samples of those that ended.
+namespace otelcol.run
+
+/// A ring of the last spans that arrived at least a second apart.
+priv struct Shelf { next: i64, held: Vec<Span>, at: u64 }
+
+/// Samples of the spans of one name: by how long they took, and those that failed.
+pub struct Samples { priv quick: Vec<Shelf>, priv bad: Shelf }
+
+const SHELF: u64 = 10
+const STEPS: [i64; 8] = [10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000, 10_000_000_000, 100_000_000_000]
+
+fn new_shelf() -> Shelf { Shelf { next: std.i64.MIN, held: [], at: 0 } }
+
+fn Shelf.keep(mut b: Shelf, s: Span) {
+    if s.end < b.next { return }
+    b.next = s.end + 1_000_000_000
+    if b.held.len() < SHELF { b.held.push(s.clone()) } else { b.held[b.at] = s.clone() }
+    b.at = (b.at + 1) % SHELF
+}
+
+fn Samples.keep(mut all: Samples, s: Span) {
+    if s.error.is_some() {
+        all.bad.keep(s)
+        return
+    }
+    let took = std.num.max(s.end - s.begin, 0)
+    let i: u64 = 0
+    while i < STEPS.len() && took >= STEPS[i] { i += 1 }
+    all.quick[i].keep(s)
+}
+
+fn Tracing.keep_sample(t: Tracing, s: Span) {
+    t.board.with { mut all =>
+        if !all.modify(s.name, { mut x => x.keep(s) }) {
+            let x = Samples { quick: [new_shelf() for _ in 0..STEPS.len() + 1], bad: new_shelf() }
+            x.keep(s)
+            all.insert(s.name.clone(), move x)
+        }
+    }
+}
+
+const STEP_NAMES: [str; 9] = ["0s", "10µs", "100µs", "1ms", "10ms", "100ms", "1s", "10s", "1m40s"]
+
+/// The page: a table of all names, and the spans of one when the query asks for them.
+fn World.tracez_page(w: World, query: str, mut out: std.bytes.Bytes) needs { Host } {
+    let t: view Tracing = w.tracing[0]
+    out.push_str("<!DOCTYPE html>\n<html lang=\"en\"><head>\n    <meta charset=\"utf-8\">\n    <title>Trace Spans</title>\n    <link rel=\"shortcut icon\" href=\"https://opentelemetry.io/favicons/favicon.ico\"/>\n    <link rel=\"stylesheet\" href=\"https://fonts.googleapis.com/icon?family=Material+Icons\">\n    <link rel=\"stylesheet\" href=\"https://cdnjs.cloudflare.com/ajax/libs/material-design-lite/1.3.0/material.indigo-pink.min.css\">\n    <script defer src=\"https://cdnjs.cloudflare.com/ajax/libs/material-design-lite/1.3.0/material.min.js\"></script>\n</head>\n<body>\n<h1>Trace Spans</h1>\n")
+    out.push_str("<table style=\"border-spacing: 0\">\n    <tr>\n        <td colspan=1 align=left><b>Span Name</b></td>\n        $GAP<td colspan=1 align=\"center\"><b>Running</b></td>\n        $GAP\n        <td colspan=9 align=\"center\"><b>Latency Samples</b></td>\n        $GAP\n        <td colspan=1 align=\"center\"><b>Error Samples</b></td>\n    </tr>\n    <tr>\n        <td colspan=1></td>\n        $GAP\n        <td colspan=1></td>\n        $GAP\n    ")
+    for n in STEP_NAMES { out.push_str("<th colspan=1 align=\"center\"><b>[&gt;$n]</b></th>") }
+    out.push_str("\n        $GAP\n        <td colspan=1></td>\n    </tr>\n\n\n")
+    let rows: Vec<(str, u64, Vec<u64>, u64)> = t.board.with { mut all =>
+        let list: Vec<(str, u64, Vec<u64>, u64)> = []
+        all.for_each { name, x => list.push((name.clone(), 0u64, [b.held.len() for b in x.quick], x.bad.held.len())) }
+        list
+    }
+    let live = t.live.with { mut all => [s.name.clone() for s in all.values_view()] }
+    for name in live {
+        let found = rows.find_index({ r => r.0 == name })
+        if found is .Some(i) { rows[i].1 += 1 } else { rows.push((name.clone(), 1, [], 0)) }
+    }
+    rows.sort_by({ a, b => a.0.cmp(b.0) })
+    for i in 0..rows.len() {
+        let (name, active, quick, bad) = rows[i].clone()
+        let link = "tracez?zspanname=${escape_query(name)}&ztype="
+        out.push_str(if i % 2 == 0 { "<tr style=\"background: #eee\">" } else { "<tr>" })
+        out.push_str("<td>${escape_page(name)}</td>$GAP<td align=\"center\"><a href=\"${link}0\">$active</a></td>$GAP")
+        for k in 0..quick.len() { out.push_str("<td align=\"center\"><a href=\"${link}1&zlatencybucket=$k\">${quick[k]}</a></td>") }
+        out.push_str("$GAP<td align=\"center\"><a href=\"${link}2&zlatencybucket=0\">$bad</td></tr>\n")
+    }
+    out.push_str("</table>\n")
+    let name = query_value(query, "zspanname")
+    if name != "" { w.tracez_spans(name, query, mut out) }
+    out.push_str("</body>\n</html>\n")
+}
+
+fn World.tracez_spans(w: World, name: str, query: str, mut out: std.bytes.Bytes) needs { Host } {
+    let t: view Tracing = w.tracing[0]
+    let kind = query_value(query, "ztype")
+    let step = query_value(query, "zlatencybucket").parse_u64() ?? 0
+    let list: Vec<Span> = if kind == "1" || kind == "2" {
+        t.board.with { mut all =>
+            let held: Vec<Span> = []
+            if all.get_view(name) is .Some(x) { held = if kind == "2" { x.bad.held.clone() } else if step < x.quick.len() { x.quick[step].held.clone() } else { [] } }
+            held
+        }
+    } else {
+        t.live.with { mut all => [s.clone() for s in all.values_view() if s.name == name] }
+    }
+    out.push_str("<p><b>Span Name: ${escape_page(name)} </b></p>\n<p>${list.len()} Requests</p>\n<pre>\nWhen                       Elapsed (sec)\n----------------------------------------\n")
+    for s in list { span_rows(s, mut out) }
+    out.push_str("</pre>\n<br>\n<p><b style=\"color:blue;\">TraceId</b> means sampled request.\n    <b style=\"color:black;\">TraceId</b> means not sampled request.</p>\n")
+}
+
+fn pad_left(s: str, width: u64) -> str {
+    let out = ""
+    for _ in s.len()..width { out.push(" ") }
+    out.push(s)
+    out
+}
+
+/// `2006/01/02-15:04:05.000000`.
+fn page_time(ns: i64) -> str needs { Host } {
+    let full = go_time(ns)
+    let micros = pad_zeros((ns % 1_000_000_000 / 1000).to_u64())
+    "${otelcol.conf.cut(full, 0, 4)}/${otelcol.conf.cut(full, 5, 7)}/${otelcol.conf.cut(full, 8, 10)}-${otelcol.conf.cut(full, 11, 19)}.$micros"
+}
+
+fn pad_zeros(n: u64) -> str { std.text.replace(pad_left("$n", 6), " ", "0") }
+
+/// Seconds with microseconds, as the page lines them up.
+fn page_elapsed(ns: i64) -> str {
+    let u = ns / 1000
+    if u >= 0 && u < 1_000_000 { return "     .${pad_left("$u", 6)}" }
+    if u < -9_999_999_999 || u > 99_999_999_999 { return "${pad_left("${u / 1_000_000}", 11)}s" }
+    let part = u % 1_000_000
+    "${pad_left("${u / 1_000_000}", 5)}.${pad_zeros((if part < 0 { 0 - part } else { part }).to_u64())}"
+}
+
+fn page_row(mut out: std.bytes.Bytes, when: str, took: str, what: str) {
+    let text = if what.len() > 1024 { otelcol.conf.cut(what, 0, what.floor_char_boundary(1024)) } else { what.clone() }
+    out.push_str("${pad_left(when, 26)} ${pad_left(took, 12)} ${escape_page(text)}")
+}
+
+fn page_attributes(list: [(str, str)]) -> str {
+    let all: Vec<(str, str)> = [a.clone() for a in list]
+    all.sort_by({ a, b => a.0.cmp(b.0) })
+    "Attributes:{${std.text.join([("${a.0}=${if a.1.starts_with("\"") { unquote_json(a.1) } else { a.1.clone() }}") for a in all], ", ")}}"
+}
+
+fn span_rows(s: Span, mut out: std.bytes.Bytes) needs { Host } {
+    let start = page_time(s.begin)
+    page_row(mut out, start, if s.end == 0 { "            " } else { page_elapsed(s.end - s.begin) }, "")
+    out.push_str("trace_id: <b style=\"color:blue\">${s.at.trace_hex()}</b> span_id: ${hex_of(s.at.span, 16)}")
+    if s.parent.is_set() { out.push_str(" parent_span_id: ${hex_of(s.parent.span, 16)}") }
+    out.push_str("\n")
+    page_row(mut out, "", "", "Status{Code=${if s.error.is_some() { "Error" } else { "Unset" }}, description=${otelcol.conf.quote(s.error ?? "")}}")
+    out.push_str("\n")
+    if s.attrs.len() > 0 {
+        page_row(mut out, "", "", page_attributes(s.attrs))
+        out.push_str("\n")
+    }
+    let last = s.begin
+    let day = otelcol.conf.cut(start, 0, 10)
+    for m in s.moments {
+        let when = page_time(m.at)
+        if otelcol.conf.cut(when, 0, 10) == day { when = "           ${otelcol.conf.cut(when, 11, when.len())}" } else { day = otelcol.conf.cut(when, 0, 10) }
+        page_row(mut out, when, page_elapsed(m.at - last), if m.attrs.len() == 0 { m.name.clone() } else { "${m.name}  ${page_attributes(m.attrs)}" })
+        out.push_str("\n")
+        last = m.at
+    }
+}
+
+test "times line up as on Go's page" {
+    assert page_elapsed(81_000) == "     .    81"
+    assert page_elapsed(1_500_000_000) == "    1.500000"
+    assert page_elapsed(-1_500_000_000) == "   -1.500000"
+}

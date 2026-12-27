@@ -1,0 +1,211 @@
+/// HTTP/1 responses, read as `http.ReadResponse` reads them, with its error texts.
+namespace wire
+
+priv struct RespHead {
+    proto: str, status: u32,
+    /// The status line after the protocol, such as "404 Not Found".
+    line: str,
+    headers: HeaderList,
+    /// Body bytes announced; -1 when chunked or until the connection ends.
+    length: i64, chunked: bool, close: bool,
+}
+
+priv fn resp_new() -> RespHead {
+    RespHead { proto: "", status: 0, line: "", headers: HeaderList.new(), length: 0, chunked: false, close: false }
+}
+
+priv enum RespRead { More, Ready, Bad { text: str } }
+
+/// Reads the head at `at` and moves `at` past it. `ended`: no more input follows. `method` is the
+/// request's.
+priv fn read_response_head(b: [u8], mut at: u64, ended: bool, method: str, mut h: RespHead) -> RespRead {
+    let eol = line_end(b, at)
+    if eol == b.len() {
+        if !ended { return .More }
+        if at == b.len() { return .Bad { text: "unexpected EOF" } }
+    }
+    let line = if eol < b.len() { strip_cr(b[at..eol]) } else { b[at..eol] }
+    let sp = line.find_byte(0, line.len(), ' ')
+    if sp == line.len() { return .Bad { text: "malformed HTTP response ${quote(line)}" } }
+    let from = sp
+    while from < line.len() && line[from] == ' ' { from += 1 }
+    let rest = line[from..line.len()]
+    let code = rest[0..rest.find_byte(0, rest.len(), ' ')]
+    let digits = code.len() == 3
+    for i in 0..code.len() { if !std.text.is_ascii_digit(code[i]) && !(i == 0 && code[0] == '+') { digits = false } }
+    if !digits { return .Bad { text: "malformed HTTP status code ${quote(code)}" } }
+    let proto = line[0..sp]
+    let ok = proto.len() == 8 && std.bytes.starts_with(proto, "HTTP/") && proto[6] == '.' && std.text.is_ascii_digit(proto[5]) && std.text.is_ascii_digit(proto[7])
+    if !ok { return .Bad { text: "malformed HTTP version ${quote(proto)}" } }
+    let begin = std.num.min<u64>(eol + 1, b.len())
+    let end = head_end(b, begin)
+    if end == 0 && !ended { return .More }
+    h.proto = owned(proto)
+    h.line = owned(rest)
+    h.status = 0
+    for c in code { if c != '+' { h.status = h.status * 10 + (c - '0').to_u32() } }
+    h.headers.clear()
+    if read_mime(b[begin..if end == 0 { b.len() } else { end }], mut h.headers) is .Some(text) { return .Bad { text } }
+    if end == 0 { return .Bad { text: "unexpected EOF" } }
+    at = end
+    response_framing(mut h, method, proto[5], proto[7])
+}
+
+/// `textproto.Reader.ReadMIMEHeader` over the lines of `b`. Returns the error, if any.
+priv fn read_mime(b: [u8], mut out: HeaderList) -> Option<str> {
+    if b.len() == 0 { return .None }
+    if b[0] == ' ' || b[0] == '\t' { return .Some("malformed MIME header initial line: ${owned(strip_cr(b[0..line_end(b, 0)]))}") }
+    let at: u64 = 0
+    while at < b.len() {
+        let e = line_end(b, at)
+        // An input that ends inside a line keeps its last CR.
+        let line = if e < b.len() { strip_cr(b[at..e]) } else { b[at..e] }
+        at = std.num.min<u64>(e + 1, b.len())
+        if line.len() == 0 { break }
+        let colon = line.find_byte(0, line.len(), ':')
+        if colon == line.len() { return .Some("malformed MIME header: missing colon: ${quote(line)}") }
+        let whole = trim_blank(line).to_vec()
+        unfold(b, mut at, b.len(), mut whole)
+        let all: [u8] = whole
+        // A line that starts with its colon keeps no name.
+        let cut = all.find_byte(0, all.len(), ':')
+        if mime_fault(all, cut) is .Some(text) { return .Some(text) }
+        let _ = out.add_canonical(all[0..cut], trim_start(all[cut + 1..all.len()]))
+    }
+    .None
+}
+
+/// What is wrong with a header line whose name ends at `cut`. Go shows a name it accepted in its
+/// canonical form.
+priv fn mime_fault(line: [u8], cut: u64) -> Option<str> {
+    if !mime_key(line[0..cut]) { return .Some("malformed MIME header line: ${owned(line)}") }
+    if valid_header_value(line[cut + 1..line.len()]) { return .None }
+    let name = owned(line[0..cut])
+    .Some("malformed MIME header line: ${if name.contains(" ") { name } else { canonical_name(name) }}${owned(line[cut..line.len()])}")
+}
+
+/// Every value of `name` as Go's `%q` shows a list of strings.
+priv fn quote_values(h: HeaderList, name: str) -> str {
+    let out: str = "["
+    let at: u64 = 0
+    while h.find(name, at) is .Some(i) {
+        if at > 0 { out.push(" ") }
+        out.push(quote(h.value(i)))
+        at = i + 1
+    }
+    out.push("]")
+    out
+}
+
+/// `fixTrailer`: drops the announcement of trailers. Returns the error for one that may not be sent.
+priv fn take_trailer_names(mut h: HeaderList) -> Option<str> {
+    let at: u64 = 0
+    while h.find("Trailer", at) is .Some(i) {
+        for p in std.text.split_views(owned(h.value(i)), ",") {
+            let k = canonical_name(p.trim())
+            if k == "Transfer-Encoding" || k == "Trailer" || k == "Content-Length" { return .Some("bad trailer key ${quote(k)}") }
+        }
+        at = i + 1
+    }
+    if at > 0 { h.remove("Trailer") }
+    .None
+}
+
+/// `readTransfer` for a response.
+priv fn response_framing(mut h: RespHead, method: str, major: u8, minor: u8) -> RespRead {
+    let modern = major > '1' || (major == '1' && minor >= '1')
+    let has_close = false
+    let has_keep = false
+    let at: u64 = 0
+    while h.headers.find("Connection", at) is .Some(i) {
+        if list_contains_token(h.headers.value(i), "close") { has_close = true }
+        if list_contains_token(h.headers.value(i), "keep-alive") { has_keep = true }
+        at = i + 1
+    }
+    h.close = major < '1' || has_close || (major == '1' && minor == '0' && !has_keep)
+    if has_close && modern { h.headers.remove("Connection") }
+    if h.headers.find("Pragma", 0) is .Some(i) {
+        if std.bytes.eq(h.headers.value(i), "no-cache") && !h.headers.has("Cache-Control") { let _ = h.headers.add_canonical("Cache-Control", "no-cache") }
+    }
+    h.chunked = false
+    if h.headers.has("Transfer-Encoding") {
+        let first: [u8] = h.headers.bytes("Transfer-Encoding") ?? b""
+        let odd = if h.headers.count("Transfer-Encoding") != 1 { "too many transfer encodings: ${quote_values(h.headers, "Transfer-Encoding")}" }
+            else if !same_fold(first, "chunked") { "unsupported transfer encoding: ${quote(first)}" } else { "" }
+        h.headers.remove("Transfer-Encoding")
+        if modern {
+            if !odd.is_empty() { return .Bad { text: odd } }
+            h.chunked = true
+        }
+    }
+    let announced: i64 = -1
+    if h.headers.find("Content-Length", 0) is .Some(first) {
+        let value = trim_blank(h.headers.value(first)).to_vec()
+        let differ = false
+        at = first + 1
+        while h.headers.find("Content-Length", at) is .Some(i) {
+            if !std.bytes.eq(trim_blank(h.headers.value(i)), value) { differ = true }
+            at = i + 1
+        }
+        if differ { return .Bad { text: "http: message cannot contain multiple Content-Length headers; got ${quote_values(h.headers, "Content-Length")}" } }
+        if at > first + 1 { h.headers.remove("Content-Length"); let _ = h.headers.add_canonical("Content-Length", value) }
+        if value.is_empty() { return .Bad { text: "invalid empty Content-Length \"\"" } }
+        let n = parse_decimal(value) ?? std.u64.MAX
+        if n > 0x7fff_ffff_ffff_ffff { return .Bad { text: "bad Content-Length ${quote(value)}" } }
+        announced = n.to_i64()
+    }
+    let none = method == "HEAD" || !body_allowed(h.status)
+    if none { h.length = 0 } else if h.chunked {
+        h.headers.remove("Content-Length")
+        h.length = -1
+    } else { h.length = announced }
+    if h.chunked { if take_trailer_names(mut h.headers) is .Some(text) { return .Bad { text } } }
+    if none { h.chunked = false }
+    if h.length == -1 && !h.chunked { h.close = true }
+    .Ready
+}
+
+// ---- the CONNECT answer of a proxy, for gRPC ----
+
+/// What `httputil.DumpResponse` makes of a refusal that is complete, or `.None` while its body is
+/// still coming.
+priv fn dump_response(h: RespHead, body: [u8], ended: bool) -> Option<str> {
+    let shown: Vec<u8> = Vec.new()
+    if h.chunked {
+        let c = chunks_new()
+        let at: u64 = 0
+        if read_chunks(mut c, body, mut at, mut shown, std.u64.MAX - 1) is .Some(_) { return .Some("") }
+        if c.phase != .Done { return if ended { .Some("") } else { .None } }
+    } else if h.length > 0 {
+        if body.len() < h.length.to_u64() { return if ended { .Some("") } else { .None } }
+        shown.push_bytes(body[0..h.length.to_u64()])
+    } else if h.length < 0 {
+        if !ended { return .None }
+        shown.push_bytes(body)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("${h.proto} ${h.line}\r\n")
+    let has_close = false
+    if h.headers.get("Connection") is .Some(v) { has_close = has_token(v, "close") }
+    if h.close && !has_close { out.push_str("Connection: close\r\n") }
+    if h.chunked { out.push_str("Transfer-Encoding: chunked\r\n") } else if h.length > 0 { out.push_str("Content-Length: ${h.length}\r\n") }
+    let keys: Vec<str> = []
+    for i in 0..h.headers.len() {
+        let k = h.headers.name(i).to_owned()
+        if k == "Content-Length" || k == "Transfer-Encoding" || k == "Trailer" { continue }
+        keys.push(move k)
+    }
+    keys.sort()
+    keys.dedup()
+    for k in keys {
+        let at: u64 = 0
+        while h.headers.find(k, at) is .Some(i) { put_field(mut out, k, h.headers.value(i)); at = i + 1 }
+    }
+    if h.length == 0 && body_allowed(h.status) { out.push_str("Content-Length: 0\r\n") }
+    out.push_str("\r\n")
+    if h.chunked {
+        if shown.len() > 0 { out.push_str("${std.text.fmt_hex_u64(shown.len(), 1)}\r\n"); out.push_bytes(shown); out.push_str("\r\n") }
+        out.push_str("0\r\n\r\n")
+    } else { out.push_bytes(shown) }
+    .Some(owned(out.view_of()))
+}

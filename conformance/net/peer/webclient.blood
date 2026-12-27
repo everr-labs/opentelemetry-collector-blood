@@ -1,0 +1,136 @@
+/// The HTTP client half of the peer, with the command language of `client.blood`.
+namespace peer
+
+priv fn http_client_config(a: Args) -> wire.HttpClientConfig {
+    let k: Option<wire.HttpKeepaliveClientConfig> = .Some(wire.HttpKeepaliveClientConfig {
+        idle_conn_timeout: millis(a, "idle_timeout", 90_000_000_000), max_idle_conns: num(a, "max_idle", 100), max_idle_conns_per_host: num(a, "max_idle_per_host", 0),
+    })
+    if on(a, "no_keepalive") { k = .None }
+    let limit: Option<wire.ResponseBodyConfig> = .None
+    if num(a, "max_body", -1) >= 0 { limit = .Some(wire.ResponseBodyConfig { max_size: num(a, "max_body", 0), max_size_handler: if on(a, "strict_body") { "error" } else { "truncate" } }) }
+    wire.HttpClientConfig {
+        endpoint: arg(a, "endpoint"), proxy_url: arg(a, "proxy_url"), tls: client_tls(a), timeout: millis(a, "client_timeout", 0),
+        headers: headers_of(a, "header"), compression: arg(a, "compression"), compression_level: num(a, "level", 0),
+        max_conns_per_host: num(a, "max_conns", 0), response_body: limit,
+        http2_read_idle_timeout: millis(a, "read_idle", 0), http2_ping_timeout: millis(a, "ping_timeout", 0),
+        cookies: on(a, "cookies"), force_attempt_http2: !on(a, "no_http2"), keepalive: k,
+        read_buffer_size: num(a, "read_buffer", 0), write_buffer_size: num(a, "write_buffer", 0),
+    }
+}
+
+priv fn http_one(c: wire.HttpClient, base: str, a: Args, body: [u8], mut r: wire.HttpResponse) -> (str, str) needs { wire.Host } {
+    let url = arg(a, "url")
+    let q = wire.HttpRequest {
+        method: if args_of(a, "method").is_empty() { "POST" } else { arg(a, "method") }, url: if url.starts_with("/") || url.is_empty() { "$base$url" } else { url },
+        headers: headers_of(a, "h"), body, timeout_ns: millis(a, "timeout", 0),
+    }
+    if !arg(a, "do").is_empty() { q.headers.push(wire.Header { name: "x-do", value: arg(a, "do") }) }
+    let start = std.perf.now_ns()
+    let bad: Option<wire.Error> = try { wire.HttpClient.send(c, q, mut r)?; .None } catch { wire.Error { kind, text } => .Some(wire.Error { kind, text }) }
+    let ms = (std.perf.now_ns() - start) / 1_000_000
+    if bad is .Some(e) { return ("R err=${std.enc.hex_str(std.bytes.of_str(e.text))} ms=$ms", "error ${e.text}") }
+    let same = std.bytes.eq(r.body.view_of(), body)
+    let short = "${r.status} ${r.body_error}${if !same && arg(a, "do").is_empty() { "wrong body" } else { "" }}"
+    ("R status=${r.status} proto=${r.proto} berr=${std.enc.hex_str(std.bytes.of_str(r.body_error))} retry=${wire.HttpResponse.retry_after(r) ?? "none"} h=${list_hex(r.headers)} ms=$ms ${body_text(r.body.view_of())}", short)
+}
+
+priv fn http_many(c: wire.HttpClient, base: str, a: Args) -> str needs { wire.Host } {
+    let threads = num(a, "threads", 1).to_u64()
+    let hands = Vec.new_linear<std.sys.Thread<Vec<str>>>()
+    for _ in 0..threads {
+        let hand = std.sys.Thread.spawn((c.share(), base.clone(), a.clone())) { move x =>
+            let (c, base, a) = move x
+            let seen: Vec<str> = Vec.new()
+            let r = wire.HttpResponse.new()
+            let body = request_body(a)
+            for _ in 0..num(a, "n", 1) {
+                let (_, short) = http_one(c, base, a, body, mut r)
+                seen.push(short)
+            }
+            wire.HttpClient.close(move c)
+            seen
+        }
+        match move hand {
+            .Ok(t) => hands.push_linear(move t),
+            .Err(e) => { let (c, _, _) = move e.arg; wire.HttpClient.close(move c) },
+        }
+    }
+    let all: Vec<str> = Vec.new()
+    Vec.drain_with(move hands) { move t => for s in std.sys.Thread.join(move t) { all.push(s.clone()) } }
+    count_text(all)
+}
+
+priv fn http_bench(c: wire.HttpClient, base: str, a: Args) -> str needs { wire.Host } {
+    let (threads, end) = bench_time(a)
+    let hands = Vec.new_linear<std.sys.Thread<u64>>()
+    for _ in 0..threads {
+        let hand = std.sys.Thread.spawn((c.share(), request_body(a), "$base/v1/x", end)) { move x =>
+            let (c, body, url, end) = move x
+            let r = wire.HttpResponse.new()
+            let q = wire.HttpRequest { url, body, headers: [wire.Header { name: "Content-Type", value: "application/x-protobuf" }] }
+            let n: u64 = 0
+            while std.perf.now_ns() < end {
+                let ok = try { wire.HttpClient.send(c, q, mut r)?; r.status == 200 && r.body.len() == body.len() } catch { wire.Error { .. } => false }
+                if ok { n += 1 }
+            }
+            wire.HttpClient.close(move c)
+            n
+        }
+        match move hand {
+            .Ok(t) => hands.push_linear(move t),
+            .Err(e) => { let (c, _, _, _) = move e.arg; wire.HttpClient.close(move c) },
+        }
+    }
+    let total: u64 = 0
+    Vec.drain_with(move hands) { move t => total += std.sys.Thread.join(move t) }
+    "B $total"
+}
+
+priv fn run_http_client(a: Args) -> u8 needs { wire.Host, std.sys.Stdio } {
+    let cfg = http_client_config(a)
+    if cfg.validate() is .Some(why) { say("INVALID ${std.enc.hex_str(std.bytes.of_str(why))}"); return 0 }
+    let opened: Result<wire.HttpClient, wire.Error> = try { .Ok(wire.HttpClient.open(cfg)?) } catch { wire.Error { kind, text } => .Err(wire.Error { kind, text }) }
+    match move opened {
+        .Err(e) => { say("ERROR ${std.enc.hex_str(std.bytes.of_str(e.text))}"); 0 },
+        .Ok(c) => { say("READY"); http_commands(move c, arg(a, "endpoint")); 0 },
+    }
+}
+
+priv fn http_commands(move c: wire.HttpClient, base: str) needs { wire.Host, std.sys.Stdio } {
+    let pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    let r = wire.HttpResponse.new()
+    let running = Vec.new_linear<std.sys.Thread<str>>()
+    loop {
+        let .Some(line) = read_line(mut pending) else { break }
+        let (verb, a) = command(line)
+        match verb {
+            "call" => { let body = request_body(a); let (s, _) = http_one(c, base, a, body, mut r); say(s) },
+            "go" => {
+                let hand = std.sys.Thread.spawn((c.share(), base.clone(), a)) { move x =>
+                    let (c, base, a) = move x
+                    let r = wire.HttpResponse.new()
+                    let body = request_body(a)
+                    let (s, _) = http_one(c, base, a, body, mut r)
+                    wire.HttpClient.close(move c)
+                    s
+                }
+                match move hand {
+                    .Ok(t) => running.push_linear(move t),
+                    .Err(e) => { let (c, _, _) = move e.arg; wire.HttpClient.close(move c) },
+                }
+            },
+            "join" => {
+                let done = std.mem.replace(mut running, Vec.new_linear<std.sys.Thread<str>>())
+                Vec.drain_with(move done) { move t => say(std.sys.Thread.join(move t)) }
+                say("JOINED")
+            },
+            "many" => say(http_many(c, base, a)),
+            "bench" => say(http_bench(c, base, a)),
+            "close" => break,
+            _ => say("UNKNOWN $verb"),
+        }
+    }
+    Vec.drain_with(move running) { move t => let _ = std.sys.Thread.join(move t); () }
+    wire.HttpClient.close(move c)
+    say("CLOSED")
+}

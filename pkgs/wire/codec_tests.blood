@@ -1,0 +1,154 @@
+namespace wire
+
+priv fn outcome(d: Decoded) -> str {
+    match d { .Ok => "ok", .TooLarge => "too large", .Open { text } => "open $text", .Read { text } => "read $text" }
+}
+
+test "every coding round trips, bounds its output and survives damage" {
+    let s = scratch_new()
+    let src: Vec<u8> = Vec.new()
+    let seed: u64 = 7
+    for i in 0..60_000u64 {
+        if i % 9 == 0 { seed = std.hash.mix64(seed) }
+        src.push((if i % 3 == 0 { seed & 0x3f } else { i & 0x1f }).to_u8())
+    }
+    let all: [Coding; 7] = [.Gzip, .Zlib, .SnappyAuto, .SnappyFramed, .SnappyBlock, .Zstd, .Lz4]
+    for c in all {
+        for level: i64 in -2..12 {
+            let packed: Vec<u8> = Vec.new()
+            encode_body(c, level, src, mut s, mut packed)
+            let back: Vec<u8> = Vec.new()
+            assert outcome(decode_body(c, packed, 60_000, mut s, mut back)) == "ok"
+            assert std.bytes.eq(back, src)
+            back.clear()
+            let small = outcome(decode_body(c, packed, 59_999, mut s, mut back))
+            assert small == "too large" || small.contains("exceeds max request body size")
+        }
+        let packed: Vec<u8> = Vec.new()
+        encode_body(c, 0, src, mut s, mut packed)
+        for i in 0..400u64 {
+            let bad = packed.clone()
+            seed = std.hash.mix64(seed + i)
+            let at = seed % bad.len()
+            bad.set(at, bad[at] ^ (1u8 << (seed % 8).to_u8()))?
+            if i % 4 == 0 { bad.truncate(at) }
+            let back: Vec<u8> = Vec.new()
+            let _ = decode_body(c, bad, 100_000, mut s, mut back)
+        }
+    }
+    let back: Vec<u8> = Vec.new()
+    assert outcome(decode_body(.Gzip, "", 10, mut s, mut back)) == "open EOF"
+    assert outcome(decode_body(.Gzip, "not gzip data", 10, mut s, mut back)) == "open gzip: invalid header"
+    assert outcome(decode_body(.Zlib, "xx", 10, mut s, mut back)) == "open zlib: invalid header"
+    assert outcome(decode_body(.Zstd, "hello world", 10, mut s, mut back)) == "read invalid input: magic number mismatch"
+}
+
+test "damage shows in the start of a body once the decoder has come to it" {
+    let s = scratch_new()
+    let src: Vec<u8> = Vec.new()
+    let seed: u64 = 11
+    // Enough for blocks of 128 KiB in the first three quarters.
+    for _ in 0..25_000u64 { seed = std.hash.mix64(seed); src.push_u64_le(seed) }
+    for c in [Coding.Gzip, Coding.Zlib, Coding.SnappyFramed, Coding.Zstd, Coding.Lz4] {
+        let packed: Vec<u8> = []
+        encode_body(c, 0, src, mut s, mut packed)
+        assert !fails_within(c, packed[0..packed.len() * 3 / 4], 1_000_000, mut s)
+        assert fails_within(c, packed[0..packed.len() * 3 / 4], 1000, mut s)
+        packed[1] = packed[1] ^ 0x55
+        assert fails_within(c, packed[0..packed.len() * 3 / 4], 1_000_000, mut s)
+    }
+}
+
+test "binary headers decode as leniently as in Go" {
+    let good: Vec<(str, str)> = [("", ""), ("AQI", "0102"), ("AQI=", "0102"), ("AQ==", "01"), ("AR", "01"), ("AQID", "010203"), ("AQIDBA", "01020304")]
+    for (text, hex) in good {
+        match decode_bin_header(std.bytes.of_str(text)) { .Ok(v) => assert std.enc.hex_str(v) == hex, .Err(at) => assert at == 999 }
+    }
+    let bad: Vec<(str, u64)> = [("A", 0), ("AQIDB", 4), ("A===", 1), ("AQ=x", 2), ("AQ==AQID", 4), ("AQI=AQID", 4), ("AQI!", 3), ("AQ=", 2), ("!!!", 0)]
+    for (text, want) in bad {
+        match decode_bin_header(std.bytes.of_str(text)) { .Ok(_) => assert text == "refused", .Err(at) => assert at == want }
+    }
+}
+
+test "text from bytes has one mark for every stray byte" {
+    assert owned(b"a\xc3\xa9b") == "a\u{e9}b"
+    assert owned(b"s\xf3\x8b\xa0x") == "s\u{fffd}\u{fffd}\u{fffd}x"
+    assert owned(b"\xff\xe2\x82") == "\u{fffd}\u{fffd}\u{fffd}"
+}
+
+test "chunk sizes are read as strictly as in Go" {
+    let good: Vec<(str, u64)> = [("5\r\nhello\r\n0\r\n\r\n", 5), ("5;a=b\r\nhello\r\n0\r\n\r\n", 5), ("05 \t\r\nhello\r\n0\r\n\r\n", 5)]
+    for (text, n) in good {
+        let c = chunks_new()
+        let at: u64 = 0
+        let out: Vec<u8> = []
+        assert read_chunks(mut c, std.bytes.of_str(text), mut at, mut out, 100) is .None
+        assert c.phase == .Done && out.len() == n
+    }
+    let bad: Vec<str> = ["5 ;a=b\r\nhello\r\n", "5\nhello\r\n", " 5\r\nhello\r\n", "+5\r\nhello\r\n", "0x5\r\nhello\r\n", "5\r\nhelloo\r\n", "\r\n", "11111111111111111\r\n", "5\r;\r\nhello\r\n"]
+    for text in bad {
+        let c = chunks_new()
+        let at: u64 = 0
+        let out: Vec<u8> = []
+        assert read_chunks(mut c, std.bytes.of_str(text), mut at, mut out, 100) is .Some(_)
+    }
+}
+
+test "the first empty line ends the trailers" {
+    let cases: Vec<(str, str)> = [("0\r\n\r\nGET", "GET"), ("0\r\nX: 1\r\n\r\nGET", "GET"), ("0\r\n\n0\r\nX: 1\r\n\r\n", "0\r\nX: 1\r\n\r\n"), ("0\r\nX: 1\n\nGET\r\n\r\n", "GET\r\n\r\n")]
+    for (text, rest) in cases {
+        let c = chunks_new()
+        let at: u64 = 0
+        let out: Vec<u8> = []
+        let b = std.bytes.of_str(text)
+        assert read_chunks(mut c, b, mut at, mut out, 100) is .None
+        assert c.phase == .Done
+        assert std.bytes.eq(b[at..b.len()], rest)
+    }
+}
+
+test "huffman codes alone fit any input" {
+    let s = scratch_new()
+    let seed: u64 = 3
+    for len in [0u64, 1, 2, 3, 100, 65_534, 65_535, 65_536, 200_000] {
+        for kind in 0..5u64 {
+            let src: Vec<u8> = Vec.new()
+            for i in 0..len {
+                seed = std.hash.mix64(seed + i)
+                src.push(match kind {
+                    0 => 7u8,
+                    1 => (seed & 0xff).to_u8(),
+                    2 => (seed & 1).to_u8(),
+                    // Counts like powers of two, for which a code without a limit gets too long.
+                    3 => (seed.trailing_zeros() + (seed >> 63) * 128).to_u8(),
+                    _ => (i % 251).to_u8(),
+                })
+            }
+            for c in [Coding.Gzip, Coding.Zlib] {
+                let packed: Vec<u8> = Vec.new()
+                encode_body(c, -2, src, mut s, mut packed)
+                assert packed.len() <= len + 5 * (len / 65_535 + 1) + 18
+                let back: Vec<u8> = Vec.new()
+                assert outcome(decode_body(c, packed, len + 1, mut s, mut back)) == "ok"
+                assert std.bytes.eq(back, src)
+            }
+        }
+    }
+}
+
+test "every zstd level makes less than the one before" {
+    let s = scratch_new()
+    let src: Vec<u8> = Vec.new()
+    let seed: u64 = 11
+    while src.len() < 300_000 {
+        seed = std.hash.mix64(seed)
+        src.push_str("GET /api/v1/item/${seed % 5000} from 10.0.${(seed >> 20) % 200}.${(seed >> 40) % 200}\n")
+    }
+    let last = src.len()
+    for level: i64 in [1i64, 3, 6, 10] {
+        let packed: Vec<u8> = Vec.new()
+        encode_body(.Zstd, level, src, mut s, mut packed)
+        assert packed.len() < last
+        last = packed.len()
+    }
+}

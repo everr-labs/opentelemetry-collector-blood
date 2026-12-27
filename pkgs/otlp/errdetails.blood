@@ -1,0 +1,486 @@
+/// google.protobuf.Any details of the google.rpc error types: checking them the way protobuf-go
+/// parses them and printing them as its JSON and text encoders do.
+namespace otlp
+
+priv struct RpcField {
+    msg: u32
+    num: u64
+    kind: u32
+    child: u32
+    name: str
+    json: str
+}
+
+priv const R_STR: u32 = 1
+priv const R_INT: u32 = 2
+/// An int64 that is present even when it is 0.
+priv const R_OPT_INT: u32 = 3
+priv const R_MSG: u32 = 4
+priv const R_STRS: u32 = 5
+priv const R_MSGS: u32 = 6
+/// A map from string to string.
+priv const R_MAP: u32 = 7
+
+priv const RPC_NONE: u32 = 0
+priv const RPC_STATUS: u32 = 1
+priv const RPC_DURATION: u32 = 2
+priv const RPC_ENTRY: u32 = 3
+priv const RPC_LOCALIZED: u32 = 4
+priv const RPC_QUOTA: u32 = 5
+priv const RPC_PRECONDITION: u32 = 6
+priv const RPC_FIELD: u32 = 7
+priv const RPC_LINK: u32 = 8
+priv const RPC_ERROR_INFO: u32 = 9
+priv const RPC_RETRY_INFO: u32 = 10
+priv const RPC_DEBUG_INFO: u32 = 11
+priv const RPC_QUOTA_FAILURE: u32 = 12
+priv const RPC_PRECONDITION_FAILURE: u32 = 13
+priv const RPC_BAD_REQUEST: u32 = 14
+priv const RPC_REQUEST_INFO: u32 = 15
+priv const RPC_RESOURCE_INFO: u32 = 16
+priv const RPC_HELP: u32 = 17
+
+/// The fields of each message, in order.
+priv const RPC_FIELDS: [RpcField; 39] = [
+    RpcField { msg: RPC_DURATION, num: 1, kind: R_INT, child: 0, name: "seconds", json: "seconds" },
+    RpcField { msg: RPC_DURATION, num: 2, kind: R_INT, child: 0, name: "nanos", json: "nanos" },
+    RpcField { msg: RPC_ENTRY, num: 1, kind: R_STR, child: 0, name: "key", json: "key" },
+    RpcField { msg: RPC_ENTRY, num: 2, kind: R_STR, child: 0, name: "value", json: "value" },
+    RpcField { msg: RPC_LOCALIZED, num: 1, kind: R_STR, child: 0, name: "locale", json: "locale" },
+    RpcField { msg: RPC_LOCALIZED, num: 2, kind: R_STR, child: 0, name: "message", json: "message" },
+    RpcField { msg: RPC_QUOTA, num: 1, kind: R_STR, child: 0, name: "subject", json: "subject" },
+    RpcField { msg: RPC_QUOTA, num: 2, kind: R_STR, child: 0, name: "description", json: "description" },
+    RpcField { msg: RPC_QUOTA, num: 3, kind: R_STR, child: 0, name: "api_service", json: "apiService" },
+    RpcField { msg: RPC_QUOTA, num: 4, kind: R_STR, child: 0, name: "quota_metric", json: "quotaMetric" },
+    RpcField { msg: RPC_QUOTA, num: 5, kind: R_STR, child: 0, name: "quota_id", json: "quotaId" },
+    RpcField { msg: RPC_QUOTA, num: 6, kind: R_MAP, child: RPC_ENTRY, name: "quota_dimensions", json: "quotaDimensions" },
+    RpcField { msg: RPC_QUOTA, num: 7, kind: R_INT, child: 0, name: "quota_value", json: "quotaValue" },
+    RpcField { msg: RPC_QUOTA, num: 8, kind: R_OPT_INT, child: 0, name: "future_quota_value", json: "futureQuotaValue" },
+    RpcField { msg: RPC_PRECONDITION, num: 1, kind: R_STR, child: 0, name: "type", json: "type" },
+    RpcField { msg: RPC_PRECONDITION, num: 2, kind: R_STR, child: 0, name: "subject", json: "subject" },
+    RpcField { msg: RPC_PRECONDITION, num: 3, kind: R_STR, child: 0, name: "description", json: "description" },
+    RpcField { msg: RPC_FIELD, num: 1, kind: R_STR, child: 0, name: "field", json: "field" },
+    RpcField { msg: RPC_FIELD, num: 2, kind: R_STR, child: 0, name: "description", json: "description" },
+    RpcField { msg: RPC_FIELD, num: 3, kind: R_STR, child: 0, name: "reason", json: "reason" },
+    RpcField { msg: RPC_FIELD, num: 4, kind: R_MSG, child: RPC_LOCALIZED, name: "localized_message", json: "localizedMessage" },
+    RpcField { msg: RPC_LINK, num: 1, kind: R_STR, child: 0, name: "description", json: "description" },
+    RpcField { msg: RPC_LINK, num: 2, kind: R_STR, child: 0, name: "url", json: "url" },
+    RpcField { msg: RPC_ERROR_INFO, num: 1, kind: R_STR, child: 0, name: "reason", json: "reason" },
+    RpcField { msg: RPC_ERROR_INFO, num: 2, kind: R_STR, child: 0, name: "domain", json: "domain" },
+    RpcField { msg: RPC_ERROR_INFO, num: 3, kind: R_MAP, child: RPC_ENTRY, name: "metadata", json: "metadata" },
+    RpcField { msg: RPC_RETRY_INFO, num: 1, kind: R_MSG, child: RPC_DURATION, name: "retry_delay", json: "retryDelay" },
+    RpcField { msg: RPC_DEBUG_INFO, num: 1, kind: R_STRS, child: 0, name: "stack_entries", json: "stackEntries" },
+    RpcField { msg: RPC_DEBUG_INFO, num: 2, kind: R_STR, child: 0, name: "detail", json: "detail" },
+    RpcField { msg: RPC_QUOTA_FAILURE, num: 1, kind: R_MSGS, child: RPC_QUOTA, name: "violations", json: "violations" },
+    RpcField { msg: RPC_PRECONDITION_FAILURE, num: 1, kind: R_MSGS, child: RPC_PRECONDITION, name: "violations", json: "violations" },
+    RpcField { msg: RPC_BAD_REQUEST, num: 1, kind: R_MSGS, child: RPC_FIELD, name: "field_violations", json: "fieldViolations" },
+    RpcField { msg: RPC_REQUEST_INFO, num: 1, kind: R_STR, child: 0, name: "request_id", json: "requestId" },
+    RpcField { msg: RPC_REQUEST_INFO, num: 2, kind: R_STR, child: 0, name: "serving_data", json: "servingData" },
+    RpcField { msg: RPC_RESOURCE_INFO, num: 1, kind: R_STR, child: 0, name: "resource_type", json: "resourceType" },
+    RpcField { msg: RPC_RESOURCE_INFO, num: 2, kind: R_STR, child: 0, name: "resource_name", json: "resourceName" },
+    RpcField { msg: RPC_RESOURCE_INFO, num: 3, kind: R_STR, child: 0, name: "owner", json: "owner" },
+    RpcField { msg: RPC_RESOURCE_INFO, num: 4, kind: R_STR, child: 0, name: "description", json: "description" },
+    RpcField { msg: RPC_HELP, num: 1, kind: R_MSGS, child: RPC_LINK, name: "links", json: "links" },
+]
+
+/// The message of the types a detail can have, by the name after the last slash of its type URL.
+priv fn rpc_type(url: str) -> u32 {
+    let from: u64 = 0
+    for i in 0..url.len() { if url.byte(i) == '/' { from = i + 1 } }
+    let name = url[from..url.len()]
+    match name {
+        "google.rpc.Status" => RPC_STATUS,
+        "google.rpc.LocalizedMessage" => RPC_LOCALIZED,
+        "google.rpc.QuotaFailure.Violation" => RPC_QUOTA,
+        "google.rpc.PreconditionFailure.Violation" => RPC_PRECONDITION,
+        "google.rpc.BadRequest.FieldViolation" => RPC_FIELD,
+        "google.rpc.Help.Link" => RPC_LINK,
+        "google.rpc.ErrorInfo" => RPC_ERROR_INFO,
+        "google.rpc.RetryInfo" => RPC_RETRY_INFO,
+        "google.rpc.DebugInfo" => RPC_DEBUG_INFO,
+        "google.rpc.QuotaFailure" => RPC_QUOTA_FAILURE,
+        "google.rpc.PreconditionFailure" => RPC_PRECONDITION_FAILURE,
+        "google.rpc.BadRequest" => RPC_BAD_REQUEST,
+        "google.rpc.RequestInfo" => RPC_REQUEST_INFO,
+        "google.rpc.ResourceInfo" => RPC_RESOURCE_INFO,
+        "google.rpc.Help" => RPC_HELP,
+        _ => RPC_NONE,
+    }
+}
+
+/// One field on the wire. `at..next` is the payload of a length-delimited field and the value of any
+/// other. `next` is 0 for bytes that protobuf-go cannot parse.
+@derive(Copy)
+priv struct RpcItem {
+    num: u64
+    wire: u64
+    at: u64
+    next: u64
+}
+
+priv const BAD_ITEM: RpcItem = RpcItem { num: 0, wire: 0, at: 0, next: 0 }
+
+/// The number of open groups protobuf-go allows in an unknown field.
+priv const GROUP_LIMIT: u64 = 10001
+
+/// A varint as protowire.ConsumeVarint reads it: at most ten bytes and 64 bits.
+priv fn rpc_var(data: [u8], pos: u64, end: u64) -> Var {
+    let v: u64 = 0
+    let i = pos
+    while i < end && i < pos + 10 {
+        let b = data[i].to_u64()
+        if i == pos + 9 && b > 1 { return Var { v: 0, pos: 0 } }
+        v |= (b & 127) << (7 * (i - pos))
+        i += 1
+        if b < 128 { return Var { v, pos: i } }
+    }
+    Var { v: 0, pos: 0 }
+}
+
+/// The end of a field value of wire type `wire`, or 0. Groups are not handled here.
+priv fn rpc_value(data: [u8], wire: u64, pos: u64, end: u64) -> RpcItem {
+    if wire == 1 || wire == 5 {
+        let size: u64 = if wire == 1 { 8 } else { 4 }
+        return if end - pos < size { BAD_ITEM } else { RpcItem { num: 0, wire, at: pos, next: pos + size } }
+    }
+    if wire != 0 && wire != 2 { return BAD_ITEM }
+    let n = rpc_var(data, pos, end)
+    if n.pos == 0 { return BAD_ITEM }
+    if wire == 0 { return RpcItem { num: 0, wire, at: pos, next: n.pos } }
+    if n.v > end - n.pos { return BAD_ITEM }
+    RpcItem { num: 0, wire, at: n.pos, next: n.pos + n.v }
+}
+
+priv fn rpc_group(data: [u8], num: u64, from: u64, end: u64) -> u64 {
+    let open: Vec<u64> = [num]
+    let pos = from
+    while open.len() > 0 {
+        let t = rpc_var(data, pos, end)
+        let n = t.v >> 3
+        if t.pos == 0 || n == 0 || n > 0x7fff_ffff { return 0 }
+        pos = t.pos
+        let wire = t.v & 7
+        if wire == 4 {
+            if open[open.len() - 1] != n { return 0 }
+            let _ = open.pop() ?? 0
+        } else if wire == 3 {
+            if open.len() >= GROUP_LIMIT { return 0 }
+            open.push(n)
+        } else {
+            let x = rpc_value(data, wire, pos, end)
+            if x.next == 0 { return 0 }
+            pos = x.next
+        }
+    }
+    pos
+}
+
+priv fn rpc_item(data: [u8], pos: u64, end: u64) -> RpcItem {
+    let t = rpc_var(data, pos, end)
+    let num = t.v >> 3
+    if t.pos == 0 || num == 0 || num > 0x1fff_ffff { return BAD_ITEM }
+    let wire = t.v & 7
+    if wire == 3 { return RpcItem { num, wire, at: t.pos, next: rpc_group(data, num, t.pos, end) } }
+    let x = rpc_value(data, wire, t.pos, end)
+    x.num = num
+    x
+}
+
+priv fn is_utf8(data: [u8]) -> bool {
+    let i: u64 = 0
+    while i < data.len() {
+        if data[i] < 0x80 {
+            i += 1
+        } else {
+            let width = std.bytes.utf8_step(data, i) ?? 0
+            if width == 0 { return false }
+            i += width
+        }
+    }
+    true
+}
+
+/// The row of a field, or the number of rows.
+priv fn rpc_row(msg: u32, item: RpcItem) -> u64 {
+    for i in 0..RPC_FIELDS.len() {
+        let f = RPC_FIELDS[i]
+        if f.msg == msg && f.num == item.num {
+            let wire: u64 = if f.kind == R_INT || f.kind == R_OPT_INT { 0 } else { 2 }
+            return if item.wire == wire { i } else { RPC_FIELDS.len() }
+        }
+    }
+    RPC_FIELDS.len()
+}
+
+/// Whether protobuf-go parses `data` as message `msg`. The types nest at most three deep.
+priv fn rpc_valid(data: [u8], msg: u32) -> bool {
+    let pos: u64 = 0
+    while pos < data.len() {
+        let x = rpc_item(data, pos, data.len())
+        if x.next == 0 { return false }
+        let row = rpc_row(msg, x)
+        if row < RPC_FIELDS.len() {
+            let kind = RPC_FIELDS[row].kind
+            let value = data[x.at..x.next]
+            if (kind == R_STR || kind == R_STRS) && !is_utf8(value) { return false }
+            if kind >= R_MSG && kind != R_STRS && !rpc_valid(value, RPC_FIELDS[row].child) { return false }
+        }
+        pos = x.next
+    }
+    true
+}
+
+/// The last value of a singular number, as the 64 bits of its varint.
+priv fn rpc_int(data: [u8], msg: u32, num: u64) -> Option<u64> {
+    let out: Option<u64> = .None
+    let pos: u64 = 0
+    while pos < data.len() {
+        let x = rpc_item(data, pos, data.len())
+        if x.next == 0 { return out }
+        if x.num == num && x.wire == 0 { out = .Some(rpc_var(data, x.at, x.next).v) }
+        pos = x.next
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Range {
+    start: u64
+    end: u64
+}
+
+/// The payloads of field `num`. A message field that is not repeated is their concatenation.
+priv fn rpc_payloads(data: [u8], num: u64) -> Vec<Range> {
+    let out: Vec<Range> = []
+    let pos: u64 = 0
+    while pos < data.len() {
+        let x = rpc_item(data, pos, data.len())
+        if x.next == 0 { return move out }
+        if x.num == num && x.wire == 2 { out.push(Range { start: x.at, end: x.next }) }
+        pos = x.next
+    }
+    out
+}
+
+priv fn rpc_joined(data: [u8], num: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for s in rpc_payloads(data, num) { out.push_bytes(data[s.start..s.end]) }
+    out.into_vec()
+}
+
+/// protojson's or prototext's single-line output. In half of all builds protobuf-go adds a space after
+/// JSON commas and doubles the one between text fields, to keep people from relying on the bytes. This
+/// always does, like the collector build the conformance tests ran against.
+priv struct RpcText {
+    b: std.bytes.Bytes
+    json: bool
+    more: bool
+}
+
+pub fn RpcText.name(mut t: RpcText, name: str, json: str) {
+    RpcText.next(mut t)
+    if t.json {
+        push_proto_json_string(mut t.b, std.bytes.of_str(json))
+    } else {
+        t.b.push_str(name)
+    }
+    t.b.push_byte(':')
+    t.more = false
+}
+
+/// The separator before a name or a list element.
+pub fn RpcText.next(mut t: RpcText) {
+    if t.more { t.b.push_str(if t.json { ", " } else { "  " }) }
+    t.more = true
+}
+
+pub fn RpcText.open(mut t: RpcText, b: u8) {
+    t.b.push_byte(b)
+    t.more = false
+}
+
+pub fn RpcText.close(mut t: RpcText, b: u8) {
+    t.b.push_byte(b)
+    t.more = true
+}
+
+pub fn RpcText.string(mut t: RpcText, s: [u8]) {
+    if t.json { push_proto_json_string(mut t.b, s) } else { push_proto_text_string(mut t.b, s) }
+    t.more = true
+}
+
+/// Writes the fields of a checked message. False means protojson has no form for a value.
+pub fn RpcText.fields(mut t: RpcText, data: [u8], msg: u32) -> bool {
+    for i in 0..RPC_FIELDS.len() {
+        let f = RPC_FIELDS[i]
+        if f.msg != msg { continue }
+        if f.kind == R_INT || f.kind == R_OPT_INT {
+            if rpc_int(data, msg, f.num) is .Some(bits) {
+                // Only the nanoseconds of a duration are an int32.
+                let v = if msg == RPC_DURATION && f.num == 2 { bits.to_u32().to_i32().to_i64() } else { bits.to_i64() }
+                if v != 0 || f.kind == R_OPT_INT {
+                    RpcText.name(mut t, f.name, f.json)
+                    if t.json { t.b.push_byte('"') }
+                    t.b.push_i64(v)
+                    if t.json { t.b.push_byte('"') }
+                    t.more = true
+                }
+            }
+            continue
+        }
+        let payloads = rpc_payloads(data, f.num)
+        if payloads.len() == 0 { continue }
+        if f.kind == R_STR {
+            let last = payloads[payloads.len() - 1]
+            if last.start < last.end {
+                RpcText.name(mut t, f.name, f.json)
+                RpcText.string(mut t, data[last.start..last.end])
+            }
+        } else if f.kind == R_MAP {
+            RpcText.map(mut t, data, f.num, f.name, f.json)
+        } else if f.kind == R_MSG {
+            RpcText.name(mut t, f.name, f.json)
+            if !RpcText.message(mut t, rpc_joined(data, f.num), f.child) { return false }
+        } else {
+            if t.json {
+                RpcText.name(mut t, f.name, f.json)
+                RpcText.open(mut t, '[')
+            }
+            for s in payloads {
+                if t.json { RpcText.next(mut t) } else { RpcText.name(mut t, f.name, f.json) }
+                if f.kind == R_STRS {
+                    RpcText.string(mut t, data[s.start..s.end])
+                } else if !RpcText.message(mut t, data[s.start..s.end], f.child) {
+                    return false
+                }
+            }
+            if t.json { RpcText.close(mut t, ']') }
+        }
+    }
+    true
+}
+
+pub fn RpcText.message(mut t: RpcText, data: [u8], msg: u32) -> bool {
+    if t.json && msg == RPC_DURATION { return RpcText.duration(mut t, data) }
+    RpcText.open(mut t, '{')
+    let ok = RpcText.fields(mut t, data, msg)
+    RpcText.close(mut t, '}')
+    ok
+}
+
+/// The key and value spans of a string map, one per key and sorted by key.
+pub fn RpcText.map(mut t: RpcText, data: [u8], num: u64, name: str, json: str) {
+    let pairs: Vec<(Range, Range, u64)> = []
+    for e in rpc_payloads(data, num) {
+        let key = Range { start: 0, end: 0 }
+        let value = key
+        let pos = e.start
+        while pos < e.end {
+            let x = rpc_item(data, pos, e.end)
+            if x.next == 0 { break }
+            if x.wire == 2 && x.num == 1 { key = Range { start: x.at, end: x.next } }
+            if x.wire == 2 && x.num == 2 { value = Range { start: x.at, end: x.next } }
+            pos = x.next
+        }
+        pairs.push((key, value, pairs.len()))
+    }
+    pairs.sort_by(|a, b| data[a.0.start..a.0.end].cmp(data[b.0.start..b.0.end]))
+    if t.json {
+        RpcText.name(mut t, name, json)
+        RpcText.open(mut t, '{')
+    }
+    for i in 0..pairs.len() {
+        let key = pairs[i].0
+        let value = pairs[i].1
+        if i + 1 < pairs.len() {
+            let after = pairs[i + 1].0
+            if data[key.start..key.end] == data[after.start..after.end] { continue }
+        }
+        if t.json {
+            RpcText.next(mut t)
+            RpcText.string(mut t, data[key.start..key.end])
+            t.b.push_byte(':')
+            RpcText.string(mut t, data[value.start..value.end])
+        } else {
+            RpcText.name(mut t, name, json)
+            RpcText.open(mut t, '{')
+            RpcText.name(mut t, "key", "key")
+            RpcText.string(mut t, data[key.start..key.end])
+            RpcText.name(mut t, "value", "value")
+            RpcText.string(mut t, data[value.start..value.end])
+            RpcText.close(mut t, '}')
+        }
+    }
+    if t.json { RpcText.close(mut t, '}') }
+}
+
+/// google.protobuf.Duration's JSON form, for the range protojson accepts.
+pub fn RpcText.duration(mut t: RpcText, data: [u8]) -> bool {
+    let secs = (rpc_int(data, RPC_DURATION, 1) ?? 0).to_i64()
+    let nanos = (rpc_int(data, RPC_DURATION, 2) ?? 0).to_u32().to_i32().to_i64()
+    if secs < -315576000000 || secs > 315576000000 || nanos < -999999999 || nanos > 999999999 { return false }
+    if (secs > 0 && nanos < 0) || (secs < 0 && nanos > 0) { return false }
+    t.b.push_byte('"')
+    if secs < 0 || nanos < 0 { t.b.push_byte('-') }
+    t.b.push_i64(if secs < 0 { 0 - secs } else { secs })
+    let frac = (if nanos < 0 { 0 - nanos } else { nanos }).to_u64()
+    if frac > 0 {
+        t.b.push_byte('.')
+        let unit: u64 = 100_000_000
+        // Three, six or nine digits.
+        while frac > 0 {
+            for _ in 0..3u64 {
+                t.b.push_byte((frac / unit + 48).to_u8())
+                frac = frac % unit
+                if unit > 1 { unit = unit / 10 }
+            }
+        }
+    }
+    t.b.push_str("s\"")
+    t.more = true
+    true
+}
+
+/// A valid UTF-8 string as protobuf-go's JSON encoder writes it.
+priv fn push_proto_json_string(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_byte('"')
+    for b in s {
+        if b >= 0x20 && b != '"' && b != '\\' {
+            out.push_byte(b)
+        } else if b == 8 {
+            out.push_str("\\b")
+        } else if b == 12 {
+            out.push_str("\\f")
+        } else {
+            push_escape(mut out, b)
+        }
+    }
+    out.push_byte('"')
+}
+
+/// A string as protobuf-go's text encoder writes it.
+priv fn push_proto_text_string(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s[i]
+        let width: u64 = if b < 0x80 { 1 } else { std.bytes.utf8_step(s, i) ?? 0 }
+        if width == 0 || b < 0x20 || b == 0x7f || b == '"' || b == '\\' {
+            if b == '"' || b == '\\' || b == '\n' || b == '\r' || b == '\t' {
+                push_escape(mut out, b)
+            } else {
+                out.push_str("\\x")
+                push_hex(mut out, [b])
+            }
+            i += 1
+        } else if width == 2 && b == 0xC2 && s[i + 1] < 0xA0 {
+            out.push_str("\\u00")
+            push_hex(mut out, [s[i + 1]])
+            i += 2
+        } else {
+            out.push_bytes(s[i..i + width])
+            i += width
+        }
+    }
+    out.push_byte('"')
+}

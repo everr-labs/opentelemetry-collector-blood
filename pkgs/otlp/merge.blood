@@ -1,0 +1,311 @@
+/// Merging requests. For traces, metrics and logs the concatenation of two requests is the merged
+/// request, because each is only a list of resources. Profiles index a dictionary of their own, so
+/// pdata rebuilds the second request's indices against the first one's dictionary.
+namespace otlp
+
+/// The request Go gets by appending request `b` to request `a`, in canonical form. When both have
+/// passed `scan`, appending the bytes of `b` to `a` gives an equivalent request for every signal but
+/// profiles.
+pub fn merge(sig: Signal, a: [u8], b: [u8]) -> Vec<u8> fails { Error } {
+    if sig == Signal.Profiles { return merge_profiles(parse_profiles(a, false)?, parse_profiles(b, false)?) }
+    let out = canonicalize(sig, a)?
+    out.append_copy(canonicalize(sig, b)?)
+    out
+}
+
+/// The dictionary being built and the source entries already pointing into it.
+priv struct Merger {
+    /// The entries of each table by field number.
+    tables: Vec<Names>
+    attributes: Map<u64, Vec<u32>>
+    switched: Vec<Vec<Vec<u8>>>
+    strings: Names
+    out: std.bytes.Bytes
+}
+
+priv fn merge_profiles(move dst: Vec<u8>, move src: Vec<u8>) -> Vec<u8> {
+    let d = Dict.load(dst)
+    let s = Dict.load(src)
+    let g = Merger { tables: [], attributes: Map.new(), switched: [], strings: move s.strings, out: std.bytes.Bytes.new() }
+    for t in 0..8 {
+        g.tables.push(Names.new())
+        g.switched.push([])
+        let pos = d.first[t]
+        for i in 0..d.count[t] {
+            let f = field_at(dst, M_PROFILES_DICTIONARY, pos, d.to)
+            Names.push(mut g.tables[t], dst[f.at..f.next])
+            if t == T_ATTRIBUTE { g.index_attribute(dst[f.at..f.next], i) }
+            pos = f.next
+        }
+    }
+    for t in [T_ATTRIBUTE, T_FUNCTION, T_MAPPING, T_LOCATION, T_STACK, T_LINK] {
+        let pos = s.first[t]
+        for _ in 0..s.count[t] {
+            let f = field_at(src, M_PROFILES_DICTIONARY, pos, s.to)
+            let entry = g.switch_message(src, t_child(f.e), f.at, f.next)
+            g.switched[t].push(move entry)
+            pos = f.next
+        }
+    }
+    let tail = std.bytes.Bytes.new()
+    std.mem.swap(mut tail, mut g.out)
+    let pos = s.to
+    while pos < src.len() {
+        let r = field_at(src, M_EXPORT_PROFILES_SERVICE_REQUEST, pos, src.len())
+        g.nested(mut tail, src, r)
+        pos = r.next
+    }
+    let out = std.bytes.Bytes.with_capacity(dst.len() + src.len())
+    out.push_byte(0x12)
+    let mark = open_len(mut out, s.to + d.to)
+    for back in 1..8 {
+        let t = 8 - back
+        for i in 0..Names.len(g.tables[t]) {
+            out.push_byte((t * 8 + 2).to_u8())
+            let e = Names.at(g.tables[t], i)
+            push_var(mut out, e.len())
+            out.push_bytes(e)
+        }
+    }
+    close_len(mut out, mark)
+    out.push_bytes(dst[d.to..dst.len()])
+    out.push_bytes(tail.view_of())
+    convert_profiles(out.view_of())
+}
+
+/// Copies a resource, scope or profile with its indices switched.
+priv fn Merger.nested(mut g: Merger, mut out: std.bytes.Bytes, data: [u8], f: Field) {
+    push_var(mut out, num_of(f.e) * 8 + 2)
+    let mark = open_len(mut out, f.next - f.at)
+    let msg = t_child(f.e)
+    let pos = f.at
+    while pos < f.next {
+        let x = field_at(data, msg, pos, f.next)
+        let child = if t_kind(x.e) == K_MSG { t_child(x.e) } else { M_PROFILE }
+        if msg != M_PROFILE && num_of(x.e) == 2 {
+            g.nested(mut out, data, x)
+        } else if msg == M_PROFILE && (child == M_SAMPLE || child == M_VALUE_TYPE) {
+            let entry = g.switch_message(data, child, x.at, x.next)
+            push_var(mut out, num_of(x.e) * 8 + 2)
+            push_var(mut out, entry.len())
+            out.push_bytes(entry)
+        } else if msg == M_PROFILE && num_of(x.e) == 11 {
+            g.switch_list(mut out, data, x, T_ATTRIBUTE)
+        } else {
+            out.push_bytes(data[pos..x.next])
+        }
+        pos = x.next
+    }
+    close_len(mut out, mark)
+}
+
+/// The table an index field points into, or 0 for a field that is not an index.
+priv fn index_table(msg: u32, num: u64) -> u64 {
+    if msg == M_FUNCTION { return if num <= 3 { T_STRING } else { 0 } }
+    if msg == M_VALUE_TYPE { return T_STRING }
+    if msg == M_KEY_VALUE_AND_UNIT { return if num != 2 { T_STRING } else { 0 } }
+    if msg == M_MAPPING { return if num == 4 { T_STRING } else if num == 5 { T_ATTRIBUTE } else { 0 } }
+    if msg == M_LOCATION { return if num == 1 { T_MAPPING } else if num == 4 { T_ATTRIBUTE } else { 0 } }
+    if msg == M_LINE { return if num == 1 { T_FUNCTION } else { 0 } }
+    if msg == M_STACK { return T_LOCATION }
+    if msg == M_SAMPLE { return if num == 1 { T_STACK } else if num == 2 { T_ATTRIBUTE } else if num == 3 { T_LINK } else { 0 } }
+    0
+}
+
+/// The canonical payload of a dictionary entry, sample or value type with its indices switched.
+priv fn Merger.switch_message(mut g: Merger, data: [u8], msg: u32, from: u64, to: u64) -> Vec<u8> {
+    // String indices are set in field order, which decides the order new strings are added in.
+    let strings = [0u32; 8]
+    let ints = small_ints(data, msg, from, to)
+    for n in 1..8 {
+        if ints[n] > 0 && index_table(msg, n) == T_STRING {
+            strings[n] = Names.intern(mut g.tables[T_STRING], Names.at(g.strings, ints[n].to_u64()))
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(to - from + 8)
+    let pos = from
+    while pos < to {
+        let f = field_at(data, msg, pos, to)
+        let n = num_of(f.e)
+        let table = index_table(msg, n)
+        if table == 0 && t_kind(f.e) == K_MSG && t_child(f.e) == M_LINE {
+            let line = g.switch_message(data, M_LINE, f.at, f.next)
+            out.push_byte((n * 8 + 2).to_u8())
+            push_var(mut out, line.len())
+            out.push_bytes(line)
+        } else if table == 0 {
+            out.push_bytes(data[pos..f.next])
+        } else if f.e & T_REP != 0 {
+            g.switch_list(mut out, data, f, table)
+        } else {
+            let index = if table == T_STRING { strings[n] } else { g.set(table, var_at(data, f.at)) }
+            if index != 0 {
+                out.push_byte((n * 8).to_u8())
+                push_var(mut out, index.to_u64())
+            }
+        }
+        pos = f.next
+    }
+    out.into_vec()
+}
+
+priv fn Merger.switch_list(mut g: Merger, mut out: std.bytes.Bytes, data: [u8], f: Field, table: u64) {
+    push_var(mut out, num_of(f.e) * 8 + 2)
+    let mark = open_len(mut out, f.next - f.at)
+    let at = f.at
+    while at < f.next {
+        let x = read_var(data, at, f.next)
+        push_var(mut out, g.set(table, x.v).to_u64())
+        at = if x.pos > f.next { f.next } else { x.pos }
+    }
+    close_len(mut out, mark)
+}
+
+/// The index of source entry `i` in the merged table, adding the entry when it is new.
+priv fn Merger.set(mut g: Merger, table: u64, i: u64) -> u32 {
+    if i >= g.switched[table].len() { return 0 }
+    if table != T_ATTRIBUTE { return Names.intern(mut g.tables[table], g.switched[table][i]) }
+    let h = hash_attribute(g.switched[table][i])
+    match g.attributes.get_cloned(h) {
+        .Some(list) => for j in list {
+            if same_attribute(Names.at(g.tables[table], j.to_u64()), g.switched[table][i]) { return j }
+        },
+        .None => {}
+    }
+    let at = Names.push(mut g.tables[table], g.switched[table][i])
+    g.add_candidate(h, at)
+    at
+}
+
+priv fn Merger.index_attribute(mut g: Merger, entry: [u8], i: u32) { g.add_candidate(hash_attribute(entry), i) }
+
+priv fn Merger.add_candidate(mut g: Merger, hash: u64, i: u32) {
+    match g.attributes.remove(hash) {
+        .Some(list) => {
+            let more = move list
+            more.push(i)
+            g.attributes.insert(hash, move more)
+        }
+        .None => g.attributes.insert(hash, [i]),
+    }
+}
+
+// The hash separates the same attributes as the one in pprofile: two attributes that Go's Equal accepts but whose
+// hashes differ, such as maps with duplicate keys, stay separate entries there too.
+
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 { (h ^ v) * 1099511628211 }
+
+priv const HASH_START: u64 = 14695981039346656037
+
+priv fn mix_bytes(h: u64, s: [u8]) -> u64 {
+    let x = h
+    for b in s { x = mix(x, b.to_u64()) }
+    mix(x, s.len())
+}
+
+priv fn hash_attribute(entry: [u8]) -> u64 {
+    let v = small_ints(entry, M_KEY_VALUE_AND_UNIT, 0, entry.len())
+    let h = mix(mix(HASH_START, v[1].to_u64()), v[3].to_u64())
+    let x = sub(entry, M_KEY_VALUE_AND_UNIT, 2, 0, entry.len())
+    hash_value(h, entry, x.at, x.next)
+}
+
+/// The set member of an AnyValue payload, or a field with entry 0 for an empty value.
+priv fn value_field(data: [u8], from: u64, to: u64) -> Field {
+    if from >= to { return Field { e: 0, at: to, next: to } }
+    field_at(data, M_ANY_VALUE, from, to)
+}
+
+@overflow(wrap)
+priv fn hash_value(start: u64, data: [u8], from: u64, to: u64) -> u64 {
+    let f = value_field(data, from, to)
+    if f.e == 0 { return mix(start, 0) }
+    let n = num_of(f.e)
+    let h = mix(start, n)
+    if n == 1 || n == 7 { return mix_bytes(h, data[f.at..f.next]) }
+    if n == 2 || n == 3 { return mix(h, var_at(data, f.at)) }
+    if n == 4 {
+        let bits = std.bytes.load_u64_le(data, f.at)
+        return mix(h, if bits == NEG_ZERO { 0 } else { bits })
+    }
+    let count: u64 = 0
+    let sum: u64 = 0
+    let pos = f.at
+    while pos < f.next {
+        let x = field_at(data, t_child(f.e), pos, f.next)
+        if n == 5 {
+            sum = hash_value(sum, data, x.at, x.next)
+        } else {
+            let k = sub(data, M_KEY_VALUE, 1, x.at, x.next)
+            let v = sub(data, M_KEY_VALUE, 2, x.at, x.next)
+            sum += hash_value(mix_bytes(HASH_START, data[k.at..k.next]), data, v.at, v.next)
+        }
+        count += 1
+        pos = x.next
+    }
+    mix(mix(h, count), sum)
+}
+
+priv fn same_attribute(a: [u8], b: [u8]) -> bool {
+    let x = small_ints(a, M_KEY_VALUE_AND_UNIT, 0, a.len())
+    let y = small_ints(b, M_KEY_VALUE_AND_UNIT, 0, b.len())
+    if x[1] != y[1] || x[3] != y[3] { return false }
+    let v = sub(a, M_KEY_VALUE_AND_UNIT, 2, 0, a.len())
+    let w = sub(b, M_KEY_VALUE_AND_UNIT, 2, 0, b.len())
+    same_value(a, v.at, v.next, b, w.at, w.next)
+}
+
+priv fn count_fields(data: [u8], msg: u32, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    let pos = from
+    while pos < to {
+        pos = field_at(data, msg, pos, to).next
+        n += 1
+    }
+    n
+}
+
+/// pcommon's Value.Equal: NaN differs from itself, and a map compares each of its entries with the
+/// first entry of the same key.
+priv fn same_value(a: [u8], a_from: u64, a_to: u64, b: [u8], b_from: u64, b_to: u64) -> bool {
+    let f = value_field(a, a_from, a_to)
+    let g = value_field(b, b_from, b_to)
+    if f.e != g.e { return false }
+    if f.e == 0 { return true }
+    let n = num_of(f.e)
+    if n == 4 {
+        return std.f64.from_bits(std.bytes.load_u64_le(a, f.at)) == std.f64.from_bits(std.bytes.load_u64_le(b, g.at))
+    }
+    if n != 5 && n != 6 { return std.bytes.eq(a[f.at..f.next], b[g.at..g.next]) }
+    let msg = t_child(f.e)
+    if count_fields(a, msg, f.at, f.next) != count_fields(b, msg, g.at, g.next) { return false }
+    let p = f.at
+    let q = g.at
+    while p < f.next {
+        let x = field_at(a, msg, p, f.next)
+        p = x.next
+        if n == 5 {
+            let y = field_at(b, msg, q, g.next)
+            q = y.next
+            if !same_value(a, x.at, x.next, b, y.at, y.next) { return false }
+            continue
+        }
+        let key = sub(a, M_KEY_VALUE, 1, x.at, x.next)
+        let found = false
+        q = g.at
+        while q < g.next && !found {
+            let y = field_at(b, msg, q, g.next)
+            q = y.next
+            let other = sub(b, M_KEY_VALUE, 1, y.at, y.next)
+            if std.bytes.eq(a[key.at..key.next], b[other.at..other.next]) {
+                found = true
+                let v = sub(a, M_KEY_VALUE, 2, x.at, x.next)
+                let w = sub(b, M_KEY_VALUE, 2, y.at, y.next)
+                if !same_value(a, v.at, v.next, b, w.at, w.next) { return false }
+            }
+        }
+        if !found { return false }
+    }
+    true
+}

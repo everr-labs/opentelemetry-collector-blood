@@ -1,0 +1,390 @@
+/// The dynamic value tree: what a Go `any` holds after `yaml.Unmarshal(b, &v)`.
+namespace yamlv4
+
+/// Which `*time.Location` a [[yamlv4.Timestamp]] carries in Go.
+@derive(Copy, Eq)
+pub enum Zone {
+    /// `time.UTC`: written `Z`, or no zone at all.
+    Utc
+    /// `time.Local`. The process is assumed to run with a UTC local zone, so this is `+00:00`.
+    Local
+    /// An unnamed `time.FixedZone` with the timestamp's `offset`.
+    Fixed
+}
+
+/// A `time.Time` without a monotonic reading.
+@derive(Copy, Eq)
+pub struct Timestamp {
+    /// Seconds since 1970-01-01T00:00:00Z.
+    pub sec: i64
+    /// Nanoseconds within the second, `0..1_000_000_000`.
+    pub nsec: u32 = 0
+    /// Zone offset in seconds east of UTC.
+    pub offset: i32 = 0
+    pub zone: Zone = Zone.Utc
+}
+
+/// One value, tagged with its Go dynamic type.
+pub enum Value {
+    /// `nil`
+    Null
+    /// `bool`
+    Bool(bool)
+    /// `int`
+    Int(i64)
+    /// `int64`; never produced by `load`, because Go's `int` is 64 bits wide.
+    Int64(i64)
+    /// `uint64`; `load` produces it only above the `int` range.
+    Uint64(u64)
+    /// `float64`
+    Float(f64)
+    /// `string` holding valid UTF-8
+    Str(str)
+    /// `string` holding bytes that are not UTF-8; only `!!binary` produces it.
+    RawStr(Vec<u8>)
+    /// `time.Time`
+    Time(Timestamp)
+    /// `time.Duration` in nanoseconds; never produced by `load`.
+    Duration(i64)
+    /// a non-nil `[]any`
+    List(Vec<Value>)
+    /// a nil `[]any`; never produced by `load`.
+    NilList
+    /// `map[string]any` or `map[any]any`
+    Map(Mapping)
+}
+
+/// One key and its value, taken out of a [[yamlv4.Mapping]].
+pub struct Entry {
+    pub key: Value
+    pub value: Value
+}
+
+priv struct MapData {
+    keys: Vec<Value> = []
+    values: Vec<Value> = []
+    // Open-addressing table of entry positions plus one; empty while the map is small.
+    index: Vec<u32> = []
+    general: bool = false
+    is_nil: bool = false
+}
+
+/// A Go map that remembers insertion order.
+///
+/// Keys compare as Go map keys do: by dynamic type and value, with `NaN` equal to nothing.
+pub struct Mapping {
+    // Always one element: a boxed payload could not lend its entries through a `match`.
+    priv data: Vec<MapData>
+}
+
+priv const INDEX_MIN: u64 = 16
+
+/// An empty, non-nil `map[string]any`.
+pub fn Mapping.new() -> Mapping { Mapping { data: [MapData {}] } }
+
+/// An empty, non-nil `map[any]any`.
+pub fn Mapping.new_general() -> Mapping { Mapping { data: [MapData { general: true }] } }
+
+/// A nil `map[string]any`, or a nil `map[any]any` when `general`. Inserting makes it non-nil.
+pub fn Mapping.new_nil(general: bool) -> Mapping {
+    Mapping { data: [MapData { general, is_nil: true }] }
+}
+
+pub fn Mapping.len(m: Mapping) -> u64 { m.data[0].keys.len() }
+
+pub fn Mapping.is_empty(m: Mapping) -> bool { m.data[0].keys.is_empty() }
+
+/// Whether the Go type is `map[any]any` rather than `map[string]any`.
+pub fn Mapping.is_general(m: Mapping) -> bool { m.data[0].general }
+
+pub fn Mapping.is_nil(m: Mapping) -> bool { m.data[0].is_nil }
+
+/// The keys in document order.
+pub fn Mapping.keys(m: Mapping) -> [Value] from { m } { m.data[0].keys.view_of() }
+
+/// The values in document order, each at its key's position.
+pub fn Mapping.values(m: Mapping) -> [Value] from { m } { m.data[0].values.view_of() }
+
+/// The values in document order, writable in place.
+pub fn Mapping.values_mut(mut m: Mapping) -> [Value] from { m } {
+    let n = m.data[0].values.len()
+    m.data[0].values.slice_mut(0, n)
+}
+
+/// The key at `i` as text; `""` for a key that is not a UTF-8 string. Traps past the end.
+pub fn Mapping.key_str(m: Mapping, i: u64) -> view str from { m } {
+    let ks = m.keys()
+    if ks[i] is .Str(s) { s[0..s.len()] } else { "" }
+}
+
+/// The key at `i`, borrowed. Traps past the end.
+pub fn Mapping.key_at(m: Mapping, i: u64) -> view Value from { m } {
+    let ks = m.keys()
+    ks[i]
+}
+
+/// The value at `i`, borrowed. Traps past the end.
+pub fn Mapping.value_at(m: Mapping, i: u64) -> view Value from { m } {
+    let vs = m.values()
+    vs[i]
+}
+
+/// The position of a string key.
+pub fn Mapping.find(m: Mapping, key: str) -> Option<u64> { find_bytes(m.data[0], key) }
+
+/// The position of any key, by Go map key equality.
+pub fn Mapping.find_key(m: Mapping, key: Value) -> Option<u64> { find_value(m.data[0], key) }
+
+pub fn Mapping.contains(m: Mapping, key: str) -> bool { m.find(key).is_some() }
+
+/// The value under a string key, borrowed.
+pub fn Mapping.get(m: Mapping, key: str) -> Option<view Value> from { m } {
+    let .Some(i) = m.find(key) else { return .None }
+    let vs = m.values()
+    .Some(vs[i])
+}
+
+/// The value under a string key as a one-element writable slice; empty when absent.
+pub fn Mapping.get_mut(mut m: Mapping, key: str) -> [Value] from { m } {
+    let at = m.find(key)
+    let from: u64 = at ?? 0
+    let to: u64 = if at is .Some(i) { i + 1 } else { 0 }
+    m.data[0].values.slice_mut(from, to)
+}
+
+/// Sets a string key: an existing key keeps its position and gets the new value.
+pub fn Mapping.insert(mut m: Mapping, move key: str, move value: Value) { m.insert_key(.Str(move key), move value) }
+
+/// Sets any key: an equal key keeps its position and is itself replaced, as Go map assignment does.
+pub fn Mapping.insert_key(mut m: Mapping, move key: Value, move value: Value) {
+    let at = find_value(m.data[0], key)
+    if at is .Some(i) {
+        m.data[0].keys[i] = move key
+        m.data[0].values[i] = move value
+    } else {
+        push_new(mut m.data[0], move key, move value)
+    }
+}
+
+/// Sets a string key and hands back the value it had.
+pub fn Mapping.replace(mut m: Mapping, move key: str, move value: Value) -> Option<Value> {
+    let at = m.find(key)
+    if at is .Some(i) {
+        .Some(std.mem.replace(mut m.data[0].values[i], move value))
+    } else {
+        push_new(mut m.data[0], .Str(move key), move value)
+        .None
+    }
+}
+
+/// Removes a string key, keeping the order of the rest, and hands back its value.
+pub fn Mapping.remove(mut m: Mapping, key: str) -> Option<Value> {
+    let .Some(i) = m.find(key) else { return .None }
+    let _ = try m.data[0].keys.remove(i)
+    let out = (try m.data[0].values.remove(i)).ok()
+    if !m.data[0].index.is_empty() { rebuild_index(mut m.data[0]) }
+    move out
+}
+
+/// The entries in document order, consuming the map.
+pub fn Mapping.into_entries(move m: Mapping) -> Vec<Entry> {
+    let .Some(data) = m.data.try_pop() else { return [] }
+    let MapData { keys, values, .. } = move data
+    let out: Vec<Entry> = Vec.with_capacity(keys.len())
+    values.reverse()
+    for key in move keys {
+        let .Some(value) = values.try_pop() else { break }
+        out.push(Entry { key, value })
+    }
+    out
+}
+
+/// Go map key equality.
+pub fn Value.key_eq(a: Value, b: Value) -> bool {
+    match a {
+        .Null => b is .Null
+        .Bool(x) => if b is .Bool(y) { x == y } else { false }
+        .Int(x) => if b is .Int(y) { x == y } else { false }
+        .Int64(x) => if b is .Int64(y) { x == y } else { false }
+        .Uint64(x) => if b is .Uint64(y) { x == y } else { false }
+        .Float(x) => if b is .Float(y) { x == y } else { false }
+        .Duration(x) => if b is .Duration(y) { x == y } else { false }
+        .Str(x) => match b {
+            .Str(y) => x == y
+            .RawStr(y) => std.bytes.eq(x, y)
+            _ => false
+        }
+        .RawStr(x) => match b {
+            .Str(y) => std.bytes.eq(x, y)
+            .RawStr(y) => std.bytes.eq(x, y)
+            _ => false
+        }
+        // Go compares the location by pointer, and only whole-hour fixed zones are shared.
+        .Time(x) => if b is .Time(y) { x == y && (!(x.zone is .Fixed) || is_shared_zone(x.offset)) } else { false }
+        .List(_) | .NilList | .Map(_) => false
+    }
+}
+
+/// Whether `time.FixedZone("", offset)` returns the same location every time.
+priv fn is_shared_zone(offset: i32) -> bool { offset % 3600 == 0 && offset >= -12 * 3600 && offset <= 14 * 3600 }
+
+priv fn hash_bytes(d: [u8]) -> u64 { std.hash.xxh64(d, 0) }
+
+priv fn hash_key(v: Value) -> u64 {
+    match v {
+        .Str(s) => hash_bytes(s)
+        .RawStr(b) => hash_bytes(b)
+        .Bool(b) => if b { 1 } else { 2 }
+        .Int(n) | .Int64(n) | .Duration(n) => mix(n.to_u64())
+        .Uint64(n) => mix(n)
+        .Float(f) => if f == 0.0 { 3 } else { mix(f.to_bits()) }
+        .Time(t) => mix(t.sec.to_u64() ^ t.nsec.to_u64())
+        .Null | .List(_) | .NilList | .Map(_) => 0
+    }
+}
+
+priv fn mix(x: u64) -> u64 {
+    let h = x.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    h ^ (h >> 32)
+}
+
+priv fn find_bytes(d: MapData, key: [u8]) -> Option<u64> {
+    if d.index.is_empty() {
+        for i in 0..d.keys.len() {
+            if key_is(d.keys[i], key) { return .Some(i) }
+        }
+        return .None
+    }
+    let mask = d.index.len() - 1
+    let at = hash_bytes(key) & mask
+    while d.index[at] != 0 {
+        let i = d.index[at].to_u64() - 1
+        if key_is(d.keys[i], key) { return .Some(i) }
+        at = (at + 1) & mask
+    }
+    .None
+}
+
+@inline
+priv fn key_is(v: Value, key: [u8]) -> bool {
+    match v {
+        .Str(s) => std.bytes.eq(s, key)
+        .RawStr(b) => std.bytes.eq(b, key)
+        _ => false
+    }
+}
+
+priv fn find_value(d: MapData, key: Value) -> Option<u64> {
+    if key is .Str(s) { return find_bytes(d, s) }
+    if d.index.is_empty() {
+        for i in 0..d.keys.len() {
+            if d.keys[i].key_eq(key) { return .Some(i) }
+        }
+        return .None
+    }
+    let mask = d.index.len() - 1
+    let at = hash_key(key) & mask
+    while d.index[at] != 0 {
+        let i = d.index[at].to_u64() - 1
+        if d.keys[i].key_eq(key) { return .Some(i) }
+        at = (at + 1) & mask
+    }
+    .None
+}
+
+priv fn push_new(mut d: MapData, move key: Value, move value: Value) {
+    d.is_nil = false
+    d.keys.push(move key)
+    d.values.push(move value)
+    let n = d.keys.len()
+    if n <= INDEX_MIN { return }
+    if n * 2 > d.index.len() { rebuild_index(mut d) } else { index_add(mut d.index, hash_key(d.keys[n - 1]), n - 1) }
+}
+
+priv fn rebuild_index(mut d: MapData) {
+    let n = d.keys.len()
+    if n <= INDEX_MIN {
+        d.index = []
+        return
+    }
+    let slots: u64 = 64
+    while slots < n * 4 { slots *= 2 }
+    let index: Vec<u32> = Vec.filled(slots, 0)
+    for i in 0..n { index_add(mut index, hash_key(d.keys[i]), i) }
+    d.index = move index
+}
+
+priv fn index_add(mut index: Vec<u32>, hash: u64, pos: u64) {
+    let mask = index.len() - 1
+    let at = hash & mask
+    while index[at] != 0 { at = (at + 1) & mask }
+    index[at] = (pos + 1).to_u32()
+}
+
+/// How many items a list or entries a map has; 0 for anything else.
+pub fn Value.len(v: Value) -> u64 {
+    match v {
+        .List(items) => items.len()
+        .Map(m) => m.data[0].values.len()
+        _ => 0
+    }
+}
+
+/// The items of a list or the values of a map, borrowed.
+pub fn Value.children(v: Value) -> Option<[Value]> from { v } {
+    match v {
+        .List(items) => .Some(items[0..items.len()])
+        .Map(m) => .Some(m.data[0].values[0..m.data[0].values.len()])
+        _ => .None
+    }
+}
+
+/// The keys of a map, borrowed.
+pub fn Value.child_keys(v: Value) -> Option<[Value]> from { v } {
+    match v {
+        .Map(m) => .Some(m.data[0].keys[0..m.data[0].keys.len()])
+        _ => .None
+    }
+}
+
+/// The item at `i` of a list, or the value at `i` of a map, borrowed.
+pub fn Value.at(v: Value, i: u64) -> Option<view Value> from { v } {
+    match v {
+        .List(items) => if i < items.len() { .Some(items[i]) } else { .None }
+        .Map(m) => if i < m.data[0].values.len() { .Some(m.data[0].values[i]) } else { .None }
+        _ => .None
+    }
+}
+
+/// The key at `i` of a map, borrowed.
+pub fn Value.key_at(v: Value, i: u64) -> Option<view Value> from { v } {
+    match v {
+        .Map(m) => if i < m.data[0].keys.len() { .Some(m.data[0].keys[i]) } else { .None }
+        _ => .None
+    }
+}
+
+/// The value under a string key of a map, borrowed.
+pub fn Value.get(v: Value, key: str) -> Option<view Value> from { v } {
+    match v {
+        .Map(m) => if find_bytes(m.data[0], key) is .Some(i) { .Some(m.data[0].values[i]) } else { .None }
+        _ => .None
+    }
+}
+
+/// What `fmt.Sprintf("%T", v)` prints.
+pub fn go_type_name(v: Value) -> str {
+    match v {
+        .Null => "<nil>"
+        .Bool(_) => "bool"
+        .Int(_) => "int"
+        .Int64(_) => "int64"
+        .Uint64(_) => "uint64"
+        .Float(_) => "float64"
+        .Str(_) | .RawStr(_) => "string"
+        .Time(_) => "time.Time"
+        .Duration(_) => "time.Duration"
+        .List(_) | .NilList => "[]interface {}"
+        .Map(m) => if m.is_general() { "map[interface {}]interface {}" } else { "map[string]interface {}" }
+    }
+}

@@ -1,0 +1,139 @@
+/// What histograms add up, with fixed or exponential buckets, after the Go SDK's aggregations.
+namespace otelcol.run
+
+/// The most buckets an exponential histogram may use on either side of zero, and its finest scale.
+@derive(Copy, Eq)
+pub struct Scaling { pub size: i64, pub scale: i64 }
+
+const COARSEST: i64 = -10
+const FINEST: i64 = 20
+
+/// Exponential buckets, one after the other from number `start`.
+pub struct Buckets { pub start: i64 = 0, pub counts: Vec<u64> = [] }
+
+/// Everything one reader knows about one histogram.
+pub struct Spread {
+    pub count: u64 = 0
+    pub sum: i64 = 0
+    pub low: i64 = 0
+    pub high: i64 = 0
+    /// For every fixed bucket.
+    pub counts: Vec<u64> = []
+    pub scale: i64 = 0
+    pub zeros: u64 = 0
+    pub above: Buckets = Buckets {}
+    pub below: Buckets = Buckets {}
+}
+
+/// The number of the bucket for `v`, which must be above zero.
+fn bucket_of(v: f64, scale: i64) -> i64 {
+    let bits = v.to_bits()
+    let exp = ((bits >> 52) & 0x7ff).to_i64() - 1022
+    let part = f64.from_bits(bits & 0xf_ffff_ffff_ffff | 1022u64 << 52)
+    if scale <= 0 { return (exp - (if part == 0.5 { 2 } else { 1 })) >> -scale }
+    let steps = (1i64 << scale).to_f64()
+    // The logarithm to base 2 of e.
+    exp * (1i64 << scale) + (std.f64.ln(part) * (1.4426950408889634 * steps)).to_i64() - 1
+}
+
+/// How many times the buckets must halve before number `at` fits in too.
+fn Buckets.excess(b: Buckets, at: i64, size: i64) -> i64 {
+    if b.counts.len() == 0 { return 0 }
+    let low = std.num.min(b.start, at)
+    let high = if b.start >= at { b.start + b.counts.len().to_i64() - 1 } else { at }
+    let n: i64 = 0
+    while high - low >= size {
+        low = low >> 1
+        high = high >> 1
+        n += 1
+        if n > FINEST - COARSEST { break }
+    }
+    n
+}
+
+fn Buckets.halve(mut b: Buckets, times: i64) {
+    if b.counts.len() == 0 || times < 1 { return }
+    let old = std.mem.replace(mut b.counts, [])
+    let start = b.start >> times
+    for i in 0..old.len() {
+        let to = (((b.start + i.to_i64()) >> times) - start).to_u64()
+        while b.counts.len() <= to { b.counts.push(0) }
+        b.counts[to] += old[i]
+    }
+    b.start = start
+}
+
+fn Buckets.add(mut b: Buckets, at: i64) {
+    if b.counts.len() == 0 { b.start = at }
+    if at < b.start {
+        let more: Vec<u64> = []
+        for _ in 0..b.start - at { more.push(0) }
+        for n in b.counts { more.push(n) }
+        b.counts = move more
+        b.start = at
+    }
+    let i = (at - b.start).to_u64()
+    while b.counts.len() <= i { b.counts.push(0) }
+    b.counts[i] += 1
+}
+
+/// Counts the measurement `n`, of which `per` make one. False when it cannot be, because the
+/// histogram may not have enough buckets.
+pub fn Spread.put(mut t: Spread, n: i64, per: f64, bounds: [f64], scaling: Option<Scaling>) -> bool {
+    let v = n.to_f64() / per
+    if scaling is .Some(s) {
+        if t.count == 0 { t.scale = s.scale }
+        let size = std.f64.max(v, -v)
+        if n == 0 {
+            t.zeros += 1
+        } else {
+            let at = bucket_of(size, t.scale)
+            let extra = if n < 0 { t.below.excess(at, s.size) } else { t.above.excess(at, s.size) }
+            if extra > 0 {
+                if t.scale - extra < COARSEST { return false }
+                t.scale -= extra
+                t.above.halve(extra)
+                t.below.halve(extra)
+                at = bucket_of(size, t.scale)
+            }
+            if n < 0 { t.below.add(at) } else { t.above.add(at) }
+        }
+    } else {
+        while t.counts.len() <= bounds.len() { t.counts.push(0) }
+        t.counts[bounds.find_index({ b => v <= b }) ?? bounds.len()] += 1
+    }
+    t.low = if t.count == 0 { n } else { std.num.min(t.low, n) }
+    t.high = if t.count == 0 { n } else { std.num.max(t.high, n) }
+    t.sum += n
+    t.count += 1
+    true
+}
+
+fn tally_of(all: [i64], size: i64, scale: i64) -> Spread {
+    let t = Spread {}
+    for n in all { let _ = t.put(n, 1.0, [], .Some(Scaling { size, scale })) }
+    t
+}
+
+test "exponential buckets halve until everything fits" {
+    let t = tally_of([1, 3, 200, 7], 4, 0)
+    assert t.scale == -2 && t.above.start == -1 && t.above.counts == [1, 2, 1]
+    let t = tally_of([1, 3, 200, 7], 160, 20)
+    assert t.scale == 4 && t.above.start == -1 && t.above.counts.len() == 124
+    assert t.above.counts[26] == 1 && t.above.counts[45] == 1 && t.above.counts[123] == 1
+    let t = tally_of([1000], 10, 20)
+    assert t.scale == 20 && t.above.start == 10449882
+    let t = tally_of([-1, 0, 1], 10, 20)
+    assert t.zeros == 1 && t.below.start == -1 && t.below.counts == [1] && t.low == -1 && t.high == 1 && t.count == 3
+}
+
+test "one bucket cannot take what lies on both sides of one" {
+    let t = tally_of([1, 3], 1, 5)
+    assert t.count == 1 && t.sum == 1
+}
+
+test "fixed buckets include their upper bound" {
+    let t = Spread {}
+    for n in [1i64, 2, 3, 9] { assert t.put(n, 1.0, [2.0, 3.0], .None) }
+    assert t.counts == [2, 1, 1]
+}

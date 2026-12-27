@@ -1,0 +1,205 @@
+/// What every thread of a running collector shares, and how telemetry moves through it.
+namespace otelcol.run
+
+/// The services the running collector's threads need. All are stateless and thread-safe.
+pub bundle Sys = { wire.Sys, wire.Ossl, std.sys.Threads, Host, std.os.Libc }
+
+/// Telemetry of one signal: an OTLP request in protobuf form with its item count.
+pub struct Parcel {
+    pub sig: otlp.Signal
+    pub data: Vec<u8>
+    pub items: u64
+    /// Client metadata the pipeline keys on, by lower-case name.
+    pub meta: Vec<(str, Vec<str>)> = []
+    /// The span this is handled in, or the spans of the requests merged into it.
+    pub at: Place = Place {}
+    pub links: Vec<Place> = []
+    /// When whoever sent it stops waiting; 0 for never.
+    pub due: u64 = 0
+}
+
+pub fn Parcel.duplicate(p: Parcel) -> Parcel {
+    Parcel { sig: p.sig, data: p.data.clone(), items: p.items, meta: p.meta.clone(), at: p.at.clone(), links: p.links.clone(), due: p.due }
+}
+
+@derive(Copy, Eq)
+pub enum Cause { Other, Shutdown, Canceled, Deadline }
+
+/// Why telemetry was not taken.
+pub struct Fault {
+    /// Go's text for the error.
+    pub text: str
+    pub permanent: bool = false
+    /// The gRPC status code the error carries; 0 for none.
+    pub code: u32 = 0
+    /// The serialized `google.rpc.Status` behind it, when it had details.
+    pub details: Vec<u8> = []
+    /// How long the receiving side asked to wait.
+    pub wait: i64 = 0
+    pub cause: Cause = .Other
+    /// What the status says by itself, as long as no other error wraps it.
+    pub bare: str = ""
+}
+
+/// The fault with `prefix` in front of its text.
+fn Fault.within(move f: Fault, prefix: str) -> Fault {
+    f.text = "$prefix${f.text}"
+    f.bare = ""
+    f
+}
+
+/// Several faults as one, as `multierr` joins them.
+fn join_faults(move a: Option<Fault>, move b: Option<Fault>) -> Option<Fault> {
+    match (move a, move b) {
+        (.None, rest) | (rest, .None) => rest,
+        (.Some(x), .Some(y)) => .Some(Fault {
+            text: "${x.text}; ${y.text}",
+            permanent: x.permanent || y.permanent,
+            code: if x.code != 0 { x.code } else { y.code },
+        }),
+    }
+}
+
+/// One stop of a pipeline, by position in the world's lists.
+@derive(Copy, Eq)
+pub enum Stop {
+    Batch(u64),
+    Limit(u64),
+    /// A queue: an exporter, or the `queue_batch` processor.
+    Queue(u64),
+    /// Into the pipelines a connector feeds.
+    Joint(u64),
+    /// An exporter that throws everything away.
+    Nothing,
+}
+
+pub struct Line {
+    pub id: str
+    pub sig: otlp.Signal
+    pub stops: Vec<Stop>
+    pub outs: Vec<Stop>
+}
+
+pub struct World {
+    pub log: Log
+    pub meters: Meters
+    pub lines: Vec<Line>
+    /// The pipelines behind each connector.
+    pub joints: Vec<Vec<u64>>
+    pub batchers: Vec<Batcher>
+    pub limiters: Vec<Limiter>
+    pub helpers: Vec<Helper>
+    pub receivers: Vec<Receiver>
+    /// Metadata names that some batch is split by, in lower case.
+    pub keys: Vec<str>
+    pub debugs: Vec<DebugOut>
+    pub grpcs: Vec<GrpcOut>
+    pub https: Vec<HttpOut>
+    /// The resource as metric labels, and with its values as JSON.
+    pub resource: Vec<(str, str)>
+    pub facts: Vec<(str, str)>
+    pub schema_url: str
+    pub gauges: Gauges
+    pub semantic: Semantic
+    /// The bytes that percentages in the configuration are of.
+    pub memory: u64
+    pub proms: Vec<PromReader>
+    pub own_grpc: Vec<OwnGrpc>
+    pub own_http: Vec<OwnHttp>
+    pub metric_pushes: Vec<MetricPush>
+    pub log_pushes: Vec<LogPush>
+    pub span_pushes: Vec<LogPush>
+    /// The collector's own traces; empty when there are none.
+    pub tracing: Vec<Tracing>
+    /// What failed while the last own telemetry was sent.
+    pub complaints: std.sync.Mutex<Vec<str>>
+    pub pages: Pages
+    /// The extensions that serve them: log fields and configured endpoint.
+    pub page_owners: Vec<(str, str)>
+    /// What each of them may put into a support bundle; nothing when it serves none.
+    pub bundles: Vec<Option<BundleRules>>
+    pub started: u64
+}
+
+/// Adds a measurement to one of the collector's own metrics.
+pub fn World.measure(w: World, id: u64, n: i64) needs { Sys } { w.regret(w.meters.add(id, n)) }
+
+/// The same under extra labels.
+pub fn World.measure_with(w: World, id: u64, extra: [(str, str)], n: i64) needs { Sys } { w.regret(w.meters.add_with(id, extra, n)) }
+
+fn World.regret(w: World, lost: u64) needs { Sys } { for _ in 0..lost { w.report(.Some("exponential histogram scale underflow"), false, "") } }
+
+pub fn signal_name(s: otlp.Signal) -> view str {
+    match s { .Traces => "traces", .Metrics => "metrics", .Logs => "logs", .Profiles => "profiles" }
+}
+
+pub fn signal_of(name: str) -> otlp.Signal {
+    match name { "traces" => .Traces, "metrics" => .Metrics, "logs" => .Logs, _ => .Profiles }
+}
+
+/// The word metrics use for a signal's items.
+pub fn item_word(s: otlp.Signal) -> view str {
+    match s { .Traces => "spans", .Metrics => "metric_points", .Logs => "log_records", .Profiles => "profile_samples" }
+}
+
+/// Whether a delivery to stop `at` of a pipeline would return without waiting for anything.
+pub fn World.ready(w: World, line: u64, at: u64) -> bool {
+    let l: view Line = w.lines[line]
+    if at < l.stops.len() {
+        return match l.stops[at] {
+            .Batch(i) => w.batchers[i].inline || w.batchers[i].lane.len() < w.batchers[i].room,
+            .Limit(_) => w.ready(line, at + 1),
+            .Queue(i) => !w.helpers[i].waits,
+            _ => true,
+        }
+    }
+    for s in l.outs {
+        let ok = match s {
+            .Queue(i) => !w.helpers[i].waits,
+            .Joint(j) => w.all_ready(w.joints[j]),
+            _ => true,
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn World.all_ready(w: World, lines: [u64]) -> bool {
+    for l in lines { if !w.ready(l, 0) { return false } }
+    true
+}
+
+/// Hands telemetry to every pipeline in `lines`.
+pub fn World.enter(w: World, lines: [u64], move p: Parcel) -> Option<Fault> needs { Sys } {
+    if lines.len() == 1 { return w.deliver(lines[0], 0, move p) }
+    let found: Option<Fault> = .None
+    for i in 0..lines.len() {
+        let one = if i + 1 == lines.len() { std.mem.replace(mut p, Parcel { sig: p.sig, data: [], items: 0 }) } else { p.duplicate() }
+        found = join_faults(move found, w.deliver(lines[i], 0, move one))
+    }
+    found
+}
+
+/// Hands telemetry to stop `at` of a pipeline and, from there, to the rest of it.
+pub fn World.deliver(w: World, line: u64, at: u64, move p: Parcel) -> Option<Fault> needs { Sys } {
+    let l: view Line = w.lines[line]
+    if at < l.stops.len() {
+        return match l.stops[at] {
+            .Batch(i) => w.batch_take(i, move p),
+            .Limit(i) => w.limit_pass(i, line, at, move p),
+            .Queue(i) => w.offer(i, move p),
+            _ => .None,
+        }
+    }
+    let found: Option<Fault> = .None
+    for i in 0..l.outs.len() {
+        let one = if i + 1 == l.outs.len() { std.mem.replace(mut p, Parcel { sig: p.sig, data: [], items: 0 }) } else { p.duplicate() }
+        let fault = match l.outs[i] {
+            .Queue(k) => w.offer(k, move one),
+            .Joint(j) => w.enter(w.joints[j], move one),
+            _ => Option<Fault>.None,
+        }
+        found = join_faults(move found, move fault)
+    }
+    found
+}

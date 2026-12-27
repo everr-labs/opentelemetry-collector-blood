@@ -1,0 +1,542 @@
+/// Connections of the HTTP client: which way a request goes, dialing through proxies and TLS, the
+/// pool of idle connections with the limits of `http.Transport`, and the thread that runs HTTP/2
+/// connections and watches idle ones.
+namespace wire
+
+/// How to reach a server. Requests with equal `key` can share a connection.
+priv struct Route {
+    key: str, dial: str, target: str, https: bool,
+    /// The proxy itself is spoken to over TLS.
+    dial_tls: bool,
+    proxy: Option<Url>,
+    /// Requests on this connection name the whole URL: plain HTTP through an HTTP proxy.
+    absolute: bool,
+}
+
+priv struct Conn1 { sock: Sock, peer: str, key: str, id: u64, reused: bool }
+
+priv struct IdleConn { conn: Conn1, since: u64, watched: bool }
+
+priv struct H2Conn { id: u64, link: std.sync.Shared<Link> }
+
+@derive(Copy, Eq)
+priv enum HostKind { Unknown, Probing, Plain, Multi }
+
+priv struct HostSlot { key: str, open: u64, kind: HostKind, links: Vec<H2Conn> }
+
+priv struct HttpPool {
+    hosts: Vec<HostSlot>, idle: Vec<IdleConn>, newborn: Vec<H2Conn>, waiting: u64, next_id: u64, closed: bool,
+    /// When the I/O thread looks at the idle list next.
+    wake_at: u64,
+}
+
+/// Reused memory of one request.
+priv struct Work { rx: std.bytes.Bytes, tx: std.bytes.Bytes, acc: std.bytes.Bytes, packed: Vec<u8>, raw: Vec<u8> }
+
+priv struct HttpCore {
+    cfg: HttpClientConfig, headers: Vec<Header>, host: str, coding: Option<Coding>,
+    proxy: Option<Url>, rules: ProxyRules, h2: bool, reuse: bool, idle_ns: i64, per_host: u64,
+    tls: std.sync.Mutex<Vec<ClientTls>>, pool: std.sync.Mutex<HttpPool>, gate: std.sync.Semaphore, q: Queue,
+    jar: std.sync.Mutex<CookieJar>, scratch: std.sync.Mutex<Vec<Scratch>>, work: std.sync.Mutex<Vec<Work>>,
+    handles: std.sync.Atomic<u32>, threads: std.sync.Mutex<Vec<std.sys.Thread<()>>>,
+}
+
+priv const LATE: str = "context deadline exceeded"
+
+priv fn late_error() -> Error { Error { kind: .Timeout, text: LATE } }
+
+// ---- routes ----
+
+/// `Transport.connectMethodForRequest`.
+priv fn http_route(c: HttpCore, u: Url) -> Route needs { Sys } fails { Error } {
+    let target = canonical_addr(u)
+    let proxy: Option<Url> = .None
+    if !c.cfg.proxy_url.is_empty() { proxy = c.proxy.clone() } else {
+        let p = if u.scheme == "https" { c.rules.https.clone() } else { c.rules.http.clone() }
+        if u.scheme == "http" && p is .Some(_) && c.rules.cgi {
+            fail config_error("refusing to use HTTP_PROXY value in CGI environment; see golang.org/s/cgihttpproxy")
+        }
+        if p is .Some(_) && uses_proxy(c.rules, target) { proxy = move p }
+    }
+    let https = u.scheme == "https"
+    match proxy {
+        .None => Route { key: "|${u.scheme}|$target", dial: target.clone(), target, https, dial_tls: false, proxy: .None, absolute: false },
+        .Some(p) => {
+            let socks = p.scheme == "socks5" || p.scheme == "socks5h"
+            let absolute = !https && !socks
+            Route {
+                key: "${url_text(p, false)}|${u.scheme}|${if absolute { "" } else { target.clone() }}", dial: canonical_addr(p), target, https,
+                dial_tls: p.scheme == "https", proxy: .Some(p), absolute,
+            }
+        },
+    }
+}
+
+// ---- dialing ----
+
+/// Reads exactly `out.len()` bytes.
+priv fn sock_fill(s: Sock, peer: str, mut out: [u8], deadline: u64) needs { Sys, Ossl } fails { Error } {
+    let at: u64 = 0
+    let n = out.len()
+    while at < n {
+        match sock_recv(s, mut out[at..n]) {
+            .Moved { n: got } => at += got,
+            .Blocked => if !wait_fd(s.fd, false, deadline) { fail late_error() },
+            .Ended => fail Error { kind: .Io, text: if at == 0 { "EOF" } else { "unexpected EOF" } },
+            .Failed { code } => fail Error { kind: .Io, text: io_error_to(s, code, "read", peer) },
+        }
+    }
+}
+
+priv fn sock_put(s: Sock, peer: str, buf: [u8], deadline: u64) needs { Sys, Ossl } fails { Error } {
+    let at: u64 = 0
+    while at < buf.len() {
+        match sock_send(s, buf[at..buf.len()]) {
+            .Moved { n } => at += n,
+            .Blocked => if !wait_fd(s.fd, true, deadline) { fail late_error() },
+            .Ended => fail Error { kind: .Io, text: "EOF" },
+            .Failed { code } => fail Error { kind: .Io, text: io_error_to(s, code, "write", peer) },
+        }
+    }
+}
+
+/// The client side of a SOCKS5 connection request.
+priv fn socks_connect(s: Sock, peer: str, p: Url, target: str, deadline: u64) needs { Sys, Ossl } fails { Error } {
+    let route = "socks connect tcp $peer->$target: "
+    try {
+        let hp = split_host_port(target)?
+        let host = target[hp.host_from..hp.host_to].clone()
+        let port = lookup_port(target[hp.port_from..target.len()].clone(), "tcp")?
+        let hello: [u8] = if p.has_user { b"\x05\x02\x00\x02" } else { b"\x05\x01\x00" }
+        sock_put(s, peer, hello, deadline)?
+        let two: [u8; 2] = [0; 2]
+        sock_fill(s, peer, mut two, deadline)?
+        if two[0] != 5 { fail Error { kind: .Protocol, text: "unexpected protocol version ${two[0]}" } }
+        if two[1] == 0xff { fail Error { kind: .Protocol, text: "no acceptable authentication methods" } }
+        if p.has_user && two[1] == 2 {
+            if p.user.is_empty() || p.user.len() > 255 || p.password.len() > 255 { fail Error { kind: .Config, text: "invalid username/password" } }
+            let m = std.bytes.Bytes.new()
+            m.push_byte(1)
+            m.push_byte(p.user.len().to_u8())
+            m.push_str(p.user)
+            m.push_byte(p.password.len().to_u8())
+            m.push_str(p.password)
+            sock_put(s, peer, m.view_of(), deadline)?
+            sock_fill(s, peer, mut two, deadline)?
+            if two[0] != 1 { fail Error { kind: .Protocol, text: "invalid username/password version" } }
+            if two[1] != 0 { fail Error { kind: .Protocol, text: "username/password authentication failed" } }
+        } else if p.has_user && two[1] != 0 { fail Error { kind: .Protocol, text: "unsupported authentication method ${two[1]}" } }
+        let m = std.bytes.Bytes.new()
+        m.push_bytes(b"\x05\x01\x00")
+        if parse_ip(host) is .Some(ip) {
+            m.push_byte(if ip.v4 { 1 } else { 4 })
+            for i in 0..(if ip.v4 { 4u64 } else { 16u64 }) { m.push_byte(ip.octets[i]) }
+        } else {
+            if host.len() > 255 { fail Error { kind: .Config, text: "FQDN too long" } }
+            m.push_byte(3)
+            m.push_byte(host.len().to_u8())
+            m.push_str(host)
+        }
+        m.push_byte((port >> 8).to_u8())
+        m.push_byte((port & 0xff).to_u8())
+        sock_put(s, peer, m.view_of(), deadline)?
+        let head: [u8; 4] = [0; 4]
+        sock_fill(s, peer, mut head, deadline)?
+        if head[0] != 5 { fail Error { kind: .Protocol, text: "unexpected protocol version ${head[0]}" } }
+        if head[1] != 0 {
+            let why = match head[1] {
+                1 => "general SOCKS server failure", 2 => "connection not allowed by ruleset", 3 => "network unreachable",
+                4 => "host unreachable", 5 => "connection refused", 6 => "TTL expired", 7 => "command not supported",
+                8 => "address type not supported", _ => "unknown code: ${head[1]}",
+            }
+            fail Error { kind: .Protocol, text: "unknown error $why" }
+        }
+        if head[2] != 0 { fail Error { kind: .Protocol, text: "non-zero reserved field" } }
+        let left: u64 = 0
+        match head[3] {
+            1 => left = 6,
+            4 => left = 18,
+            3 => {
+                let one: [u8; 1] = [0]
+                sock_fill(s, peer, mut one, deadline)?
+                left = one[0].to_u64() + 2
+            },
+            _ => fail Error { kind: .Protocol, text: "unknown address type ${head[3]}" },
+        }
+        let rest: [u8; 260] = [0; 260]
+        sock_fill(s, peer, mut rest[0..left], deadline)?
+    } catch { Error { kind, text } => fail Error { kind, text: if kind == .Timeout { text } else { "$route$text" } } }
+}
+
+/// Asks an HTTP proxy for a tunnel.
+priv fn proxy_connect(s: Sock, peer: str, p: Url, target: str, limit: u64) needs { Sys, Ossl } fails { Error } {
+    let deadline = std.num.min<u64>(limit, now_ns() + 60_000_000_000)
+    let ask = "CONNECT $target HTTP/1.1\r\nHost: $target\r\nUser-Agent: Go-http-client/1.1\r\n"
+    if p.has_user { ask.push("Proxy-Authorization: ${basic_auth(p)}\r\n") }
+    ask.push("\r\n")
+    sock_put(s, peer, ask, deadline)?
+    let got = std.bytes.Bytes.new()
+    let head = resp_new()
+    let ended = false
+    loop {
+        let at: u64 = 0
+        match read_response_head(got.view_of(), mut at, ended, "CONNECT", mut head) {
+            .Ready => break,
+            .Bad { text } => fail Error { kind: .Protocol, text },
+            .More => if got.len() >= 1_048_576 { fail Error { kind: .Protocol, text: "unexpected EOF" } },
+        }
+        // The server behind the tunnel stays silent until spoken to, so nothing of it is read here.
+        let buf: [u8; 1024] = [0; 1024]
+        match sock_recv(s, mut buf) {
+            .Moved { n } => got.push_bytes(buf[0..n]),
+            .Blocked => if !wait_fd(s.fd, false, deadline) { fail late_error() },
+            .Ended => ended = true,
+            .Failed { code } => fail Error { kind: .Io, text: io_error_to(s, code, "read", peer) },
+        }
+        continue
+    }
+    if head.status != 200 {
+        let line: [u8] = head.line
+        let sp = line.find_byte(0, line.len(), ' ')
+        fail Error { kind: .Protocol, text: if sp == line.len() { "unknown status code" } else { owned(line[sp + 1..line.len()]) } }
+    }
+}
+
+/// A TLS client handshake on a connected socket, at most ten seconds long. It replaces the session
+/// in `s`, if there is one, by a session inside it. `bare_text`: an answer in plain HTTP gets no
+/// error of its own.
+priv fn http_shake(c: HttpCore, mut s: Sock, name: str, peer: str, bare_text: bool, limit: u64) needs { Sys, Ossl } fails { Error } {
+    let fd = s.fd
+    let outer = s.ssl
+    let shown = ""
+    let made: Result<Ssl, Error> = std.sync.Mutex.with(c.tls) { mut v =>
+        try {
+            if v.is_empty() {
+                let alpn: [u8] = if c.h2 { b"\x02h2\x08http/1.1" } else { b"" }
+                if client_tls_open(TlsClientConfig {}, alpn.to_vec())? is .Some(t) { v.push(t) }
+            }
+            shown = tls_server_name(v[0].cfg, name)
+            .Ok(client_tls_session(mut v[0], fd, s.ssl, shown)?)
+        } catch { Error { kind, text } => .Err(Error { kind, text }) }
+    }
+    let ssl: Ssl = match made { .Ok(x) => x, .Err(e) => fail e }
+    s.ssl = .Some(ssl)
+    let own = now_ns() + 10_000_000_000
+    let deadline = std.num.min<u64>(own, limit)
+    let first = true
+    try {
+        loop {
+            match tls_handshake(ssl) {
+                .Done => break,
+                .WantWrite => if !wait_fd(fd, true, deadline) { fail late_error() },
+                .WantRead => {
+                    if !wait_fd(fd, false, deadline) { fail late_error() }
+                    if first {
+                        first = false
+                        let start: [u8; 5] = [0; 5]
+                        let n: i64 = if outer is .Some(o) { Ossl.err_clear(); Ossl.ssl_peek(o, mut start, 5).to_i64() } else { Sys.recv(fd, mut start, 2) catch { _ => 0 } }
+                        if !bare_text && n == 5 && std.bytes.eq(start, "HTTP/") { fail Error { kind: .Tls, text: "http: server gave HTTP response to HTTPS client" } }
+                    }
+                },
+                .Failed { code } => fail Error { kind: .Tls, text: client_shake_text(s, code, shown, peer) },
+            }
+            continue
+        }
+    } catch {
+        Error { kind, text } => {
+            if kind == .Timeout && own < limit { fail Error { kind, text: "net/http: TLS handshake timeout" } }
+            fail Error { kind, text }
+        }
+    }
+}
+
+/// Connects along `r`. The answer says whether HTTP/2 was agreed on.
+priv fn http_dial(c: HttpCore, r: Route, limit: u64) -> (Conn1, bool) needs { Sys, Ossl } fails { Error } {
+    let deadline = std.num.min<u64>(limit, now_ns() + 30_000_000_000)
+    let proxied = r.proxy is .Some(_)
+    let d: Dialed = try { dial("tcp", r.dial, deadline)? } catch {
+        Error { kind, text } => {
+            if now_ns() >= limit { fail late_error() }
+            fail Error { kind, text: if proxied { "proxyconnect tcp: $text" } else { text } }
+        }
+    }
+    let s = Sock { fd: d.fd, ssl: .None }
+    let h2 = false
+    try {
+        if r.proxy is .Some(p) {
+            if p.scheme == "https" {
+                let (name, _) = url_host_port(p)
+                try { http_shake(c, mut s, name, d.addr, true, limit)? } catch {
+                    Error { kind, text } => fail Error { kind, text: if kind == .Timeout && text == LATE { text } else { "proxyconnect tcp: $text" } }
+                }
+            }
+            if p.scheme == "socks5" || p.scheme == "socks5h" { socks_connect(s, d.addr, p, r.target, limit)? } else if r.https {
+                proxy_connect(s, d.addr, p, r.target, limit)?
+            }
+        }
+        if r.https {
+            let hp = split_host_port(r.target)?
+            http_shake(c, mut s, r.target[hp.host_from..hp.host_to].clone(), d.addr, false, limit)?
+        }
+        if s.ssl is .Some(ssl) { h2 = c.h2 && negotiated(ssl) == "h2" }
+    } catch { Error { kind, text } => { sock_close(s); fail Error { kind, text } } }
+    (Conn1 { sock: s, peer: d.addr.clone(), key: r.key.clone(), id: 0, reused: false }, h2)
+}
+
+// ---- the pool ----
+
+priv fn host_slot(mut p: HttpPool, key: str) -> u64 {
+    for i in 0..p.hosts.len() { if p.hosts[i].key == key { return i } }
+    p.hosts.push_linear(HostSlot { key: key.clone(), open: 0, kind: .Unknown, links: Vec.new_linear() })
+    p.hosts.len() - 1
+}
+
+/// Lets everyone who waits for a connection look again.
+priv fn pool_ring(mut p: HttpPool, gate: std.sync.Semaphore) {
+    if p.waiting > 0 { gate.release(p.waiting); p.waiting = 0 }
+}
+
+/// A connection to use: one of the two, unless there is an error.
+priv struct Got { link: Option<std.sync.Shared<Link>>, conn: Option<Conn1>, error: Option<Error>, reused: bool }
+
+@derive(Copy, Eq)
+priv enum PoolStep { Take, Dial, Wait }
+
+/// `Transport.getConn`.
+priv fn http_conn(c: HttpCore, r: Route, limit: u64) -> Got needs { Sys, Ossl } {
+    loop {
+        if now_ns() >= limit { return Got { link: .None, conn: .None, error: .Some(late_error()), reused: false } }
+        let step: PoolStep = .Wait
+        let conn: Option<IdleConn> = .None
+        let now = now_ns()
+        let max = if c.cfg.max_conns_per_host > 0 { c.cfg.max_conns_per_host.to_u64() } else { 0 }
+        let link: Option<std.sync.Shared<Link>> = std.sync.Mutex.with(c.pool) { mut p =>
+            let h = host_slot(mut p, r.key)
+            let found: Option<u64> = .None
+            for i in 0..p.hosts[h].links.len() {
+                if found is .Some(_) { continue }
+                let fits = std.sync.Shared.with(p.hosts[h].links[i].link) { l => std.sync.Mutex.with(l.st) { mut st => (st.phase == .Open || st.phase == .Opening) && call_fits(st) } }
+                if fits { found = .Some(i) }
+            }
+            if found is .Some(i) { step = .Take; .Some(p.hosts[h].links[i].link.share()) } else {
+                let at = p.idle.len()
+                while at > 0 {
+                    at -= 1
+                    if p.idle[at].conn.key != r.key { continue }
+                    conn = idle_take(mut p, at)
+                    step = .Take
+                    break
+                }
+                if step == .Wait {
+                    let full = max > 0 && p.hosts[h].open >= max
+                    if !full && p.hosts[h].kind != .Probing {
+                        step = .Dial
+                        p.hosts[h].open += 1
+                        // The first connection shows whether the server speaks HTTP/2; others would be surplus then.
+                        if (r.https || r.dial_tls) && c.h2 && p.hosts[h].kind != .Plain { p.hosts[h].kind = .Probing }
+                    } else { p.waiting += 1 }
+                }
+                .None
+            }
+        }
+        if step == .Take {
+            if conn is .Some(i) {
+                discard_link(move link)
+                if i.watched { Queue.remove(c.q, i.conn.sock.fd) }
+                let stale = c.idle_ns > 0 && now >= after(i.since, c.idle_ns)
+                if stale || !still_quiet(i.conn.sock) { conn_close(c, i.conn); continue }
+                return Got { link: .None, conn: .Some(Conn1 { sock: i.conn.sock, peer: i.conn.peer.clone(), key: i.conn.key.clone(), id: i.conn.id, reused: true }), error: .None, reused: true }
+            }
+            return Got { link: move link, conn: .None, error: .None, reused: true }
+        }
+        discard_link(move link)
+        if step == .Wait {
+            if !sleep_on(c.gate, limit) { std.sync.Mutex.with(c.pool) { mut p => if p.waiting > 0 { p.waiting -= 1 } } }
+            continue
+        }
+        let made: Result<(Conn1, bool), Error> = try { .Ok(http_dial(c, r, limit)?) } catch { Error { kind, text } => .Err(Error { kind, text }) }
+        match made {
+            .Err(e) => {
+                std.sync.Mutex.with(c.pool) { mut p =>
+                    let h = host_slot(mut p, r.key)
+                    p.hosts[h].open -= 1
+                    if p.hosts[h].kind == .Probing { p.hosts[h].kind = .Unknown }
+                    pool_ring(mut p, c.gate)
+                }
+                return Got { link: .None, conn: .None, error: .Some(e), reused: false }
+            },
+            .Ok(pair) => {
+                let (fresh, h2) = pair
+                let born: Option<std.sync.Shared<Link>> = if h2 { .Some(link_new(fresh.sock.fd, false, true, Queue.waker(c.q), fresh.sock.ssl, "", steps_of(0, 0, 16))) } else { .None }
+                std.sync.Mutex.with(c.pool) { mut p =>
+                    let h = host_slot(mut p, r.key)
+                    p.next_id += 1
+                    fresh.id = p.next_id
+                    if p.hosts[h].kind == .Probing || h2 { p.hosts[h].kind = if h2 { .Multi } else { .Plain } }
+                    if born is .Some(l) {
+                        // Requests may queue at once, but the I/O thread writes first: the preface.
+                        std.sync.Shared.with(l) { k => std.sync.Mutex.with(k.st) { mut st => st.flushing = true } }
+                        p.hosts[h].links.push_linear(H2Conn { id: fresh.id, link: l.share() })
+                        p.newborn.push_linear(H2Conn { id: fresh.id, link: l.share() })
+                    }
+                    pool_ring(mut p, c.gate)
+                }
+                if h2 { Waker.wake(Queue.waker(c.q)); return Got { link: move born, conn: .None, error: .None, reused: false } }
+                discard_link(move born)
+                return Got { link: .None, conn: .Some(fresh), error: .None, reused: false }
+            },
+        }
+    }
+}
+
+/// Whether an idle connection is still open and silent.
+priv fn still_quiet(s: Sock) -> bool needs { Sys, Ossl } {
+    let one: [u8; 1] = [0]
+    match sock_recv(s, mut one) { .Blocked => true, _ => false }
+}
+
+priv fn idle_take(mut p: HttpPool, at: u64) -> Option<IdleConn> {
+    try { .Some(p.idle.remove(at)?) } catch { std.NotFound { .. } => .None }
+}
+
+/// Closes a connection and gives its place back.
+priv fn conn_close(c: HttpCore, x: Conn1) needs { Sys, Ossl } {
+    sock_close(x.sock)
+    std.sync.Mutex.with(c.pool) { mut p =>
+        let h = host_slot(mut p, x.key)
+        p.hosts[h].open = p.hosts[h].open.saturating_sub(1)
+        pool_ring(mut p, c.gate)
+    }
+}
+
+/// `Transport.tryPutIdleConn`, closing the connection when there is no place for it.
+priv fn conn_keep(c: HttpCore, x: Conn1) needs { Sys, Ossl } {
+    let now = now_ns()
+    let out: Option<IdleConn> = .None
+    let wake = false
+    let kept = std.sync.Mutex.with(c.pool) { mut p =>
+        let same: u64 = 0
+        for i in p.idle { if i.conn.key == x.key { same += 1 } }
+        if p.closed || !c.reuse || same >= c.per_host { false } else {
+            p.idle.push(IdleConn { conn: x.clone(), since: now, watched: false })
+            let most = if c.cfg.keepalive is .Some(k) { k.max_idle_conns } else { 0 }
+            if most > 0 && p.idle.len() > most.to_u64() { out = idle_take(mut p, 0) }
+            if p.wake_at > now + 1_100_000_000 { p.wake_at = now + 1_000_000_000; wake = true }
+            pool_ring(mut p, c.gate)
+            true
+        }
+    }
+    if wake { Waker.wake(Queue.waker(c.q)) }
+    if out is .Some(o) {
+        if o.watched { Queue.remove(c.q, o.conn.sock.fd) }
+        conn_close(c, o.conn)
+    }
+    if !kept { conn_close(c, x) }
+}
+
+// ---- the I/O thread ----
+
+priv const IDLE_TOKEN: u64 = 1 << 63
+
+priv fn http_io(c: HttpCore) needs { Sys, Ossl } {
+    let keep = Keep { time: c.cfg.http2_read_idle_timeout, timeout: or_default(c.cfg.http2_ping_timeout, 15 * SECOND), without_stream: true }
+    let hub = hub_new(c.q, false, keep, Vec.new(), 1_048_896, steps_of(0, 0, 16))
+    let quiet: Vec<u64> = []
+    loop {
+        let closed = false
+        let until = NEVER
+        let now = now_ns()
+        let drop: Vec<IdleConn> = []
+        let born = std.sync.Mutex.with(c.pool) { mut p =>
+            closed = p.closed
+            until = idle_round(c, mut p, now, mut drop)
+            std.mem.replace(mut p.newborn, Vec.new_linear())
+        }
+        for d in drop { conn_close(c, d.conn) }
+        Vec.drain_with(move born) { move b =>
+            let H2Conn { id, link } = move b
+            let _ = hub_adopt(mut hub, move link, id)
+        }
+        if closed { break }
+        until = std.num.min(until, links_round(c, mut hub, mut quiet))
+        if hub.notes.is_empty() {
+            std.sync.Mutex.with(c.pool) { mut p => p.wake_at = until }
+            hub_turn(mut hub, until)
+        }
+        hub_wake(mut hub)
+        let notes = std.mem.replace(mut hub.notes, [])
+        for n in notes {
+            if n.kind == .Idle { idle_gone(c, n.owner) } else if n.kind != .Ready { link_gone(c, n.owner) }
+        }
+        continue
+    }
+    hub_close(move hub)
+}
+
+/// Finds idle connections that are too old, and starts to watch the ones that have been idle for a
+/// second. Returns when to look again.
+priv fn idle_round(c: HttpCore, mut p: HttpPool, now: u64, mut drop: Vec<IdleConn>) -> u64 needs { Sys } {
+    let until = NEVER
+    let i: u64 = 0
+    while i < p.idle.len() {
+        let ends = if c.idle_ns > 0 { after(p.idle[i].since, c.idle_ns) } else { NEVER }
+        if now >= ends {
+            if p.idle[i].watched { Queue.remove(c.q, p.idle[i].conn.sock.fd) }
+            if idle_take(mut p, i) is .Some(x) { drop.push(x) }
+            continue
+        }
+        until = std.num.min(until, ends)
+        if !p.idle[i].watched {
+            let at = p.idle[i].since + 1_000_000_000
+            if now >= at {
+                p.idle[i].watched = true
+                Queue.add(c.q, p.idle[i].conn.sock.fd, IDLE_TOKEN | p.idle[i].conn.id) catch { std.os.Errno { .. } => p.idle[i].watched = false }
+            } else { until = std.num.min(until, at) }
+        }
+        i += 1
+    }
+    until
+}
+
+/// The server closed an idle connection, or spoke on it without being asked.
+priv fn idle_gone(c: HttpCore, id: u64) needs { Sys, Ossl } {
+    let got: Option<IdleConn> = std.sync.Mutex.with(c.pool) { mut p =>
+        let at: Option<u64> = .None
+        for i in 0..p.idle.len() { if p.idle[i].conn.id == id && !still_quiet(p.idle[i].conn.sock) { at = .Some(i) } }
+        if at is .Some(i) { idle_take(mut p, i) } else { .None }
+    }
+    if got is .Some(x) { Queue.remove(c.q, x.conn.sock.fd); conn_close(c, x.conn) }
+}
+
+/// An HTTP/2 connection takes no more requests.
+priv fn link_gone(c: HttpCore, id: u64) needs { Sys, Ossl } {
+    let gone: Vec<H2Conn> = std.sync.Mutex.with(c.pool) { mut p =>
+        let out: Vec<H2Conn> = Vec.new_linear()
+        for h in 0..p.hosts.len() {
+            let all = std.mem.replace(mut p.hosts[h].links, Vec.new_linear<H2Conn>())
+            let before = out.len_linear()
+            Vec.drain_with(move all) { move x => if x.id == id { out.push_linear(move x) } else { p.hosts[h].links.push_linear(move x) } }
+            p.hosts[h].open = p.hosts[h].open.saturating_sub(out.len_linear() - before)
+        }
+        pool_ring(mut p, c.gate)
+        out
+    }
+    Vec.drain_with(move gone) { move g => let H2Conn { link, .. } = move g; link_release(move link) }
+}
+
+/// Closes HTTP/2 connections that had no request for the idle timeout.
+priv fn links_round(c: HttpCore, mut hub: Hub, mut quiet: Vec<u64>) -> u64 needs { Sys, Ossl } {
+    let until = NEVER
+    if c.idle_ns <= 0 { return until }
+    while quiet.len() < hub.ports.len() { quiet.push(0) }
+    let now = now_ns()
+    for i in 0..hub.ports.len() {
+        if hub.ports[i].step != .Open { quiet[i] = 0; continue }
+        let busy = std.sync.Shared.with(hub.links[i]) { l => std.sync.Mutex.with(l.st) { mut st => st.live > 0 } }
+        if busy { quiet[i] = 0; continue }
+        if quiet[i] == 0 { quiet[i] = now }
+        let ends = after(quiet[i], c.idle_ns)
+        if now >= ends { quiet[i] = 0; port_down(mut hub, i, "http2: client conn is closed") } else { until = std.num.min(until, ends) }
+    }
+    until
+}

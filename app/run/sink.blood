@@ -1,0 +1,306 @@
+/// Where telemetry leaves the collector: the exporters' own work.
+namespace otelcol.run
+
+pub struct DebugOut {
+    /// 0 basic, 1 normal, 2 detailed.
+    pub level: i64
+    /// Whether it writes to `log` and not to the collector's.
+    pub apart: bool
+    pub log: Log
+    pub sampler: Sampler
+    pub seen: std.sync.Mutex<Map<str, Tally>>
+}
+
+/// Every call takes a handle of its own out of `client`.
+pub struct GrpcOut { pub client: std.sync.Mutex<wire.GrpcClient>, pub wait: bool }
+
+pub struct HttpOut { pub client: std.sync.Mutex<wire.HttpClient>, pub url: str, pub json: bool, pub packed: bool, pub agent: str }
+
+/// What a helper sends to: a stop of a pipeline, or an exporter by its position in the world.
+@derive(Copy, Eq)
+pub enum Sink {
+    Nop,
+    Debug(u64),
+    /// The stop of a pipeline after a `queue_batch` processor.
+    Next(u64, u64),
+    Grpc(u64),
+    Http(u64),
+}
+
+pub fn DebugOut.close(move d: DebugOut) needs { Host } {
+    let DebugOut { log, seen, .. } = move d
+    Log.close(move log)
+    let _ = std.sync.Mutex.into_inner(move seen)
+}
+
+pub fn GrpcOut.close(move g: GrpcOut) needs { Sys } {
+    let GrpcOut { client, .. } = move g
+    wire.GrpcClient.close(std.sync.Mutex.into_inner(move client))
+}
+
+pub fn HttpOut.close(move h: HttpOut) needs { Sys } {
+    let HttpOut { client, .. } = move h
+    wire.HttpClient.close(std.sync.Mutex.into_inner(move client))
+}
+
+fn World.push(w: World, h: Helper, p: Parcel, at: Place) -> Option<Fault> needs { Sys } {
+    match h.sink {
+        .Nop => .None,
+        .Debug(i) => {
+            w.print_debug(h, w.debugs[i], p)
+            .None
+        },
+        .Next(line, stop) => {
+            let one = p.duplicate()
+            one.at = at.clone()
+            one.links = []
+            w.deliver(line, stop, move one)
+        },
+        .Grpc(i) => w.call_grpc(h, w.grpcs[i], p, at),
+        .Http(i) => w.call_http(h, w.https[i], p, at),
+    }
+}
+
+fn World.print_debug(w: World, h: Helper, d: DebugOut, p: Parcel) needs { Sys } {
+    let info = try { otlp.scan(p.sig, p.data)? } catch { otlp.Error { .. } => return }
+    let f = if d.apart { d.log.fields() } else { w.log.fields() }
+    let title: view str = match p.sig {
+        .Traces => {
+            f.uint("resource spans", info.resources)
+            f.uint("spans", info.items)
+            "Traces"
+        },
+        .Metrics => {
+            f.uint("resource metrics", info.resources)
+            f.uint("metrics", info.metrics)
+            f.uint("data points", info.items)
+            "Metrics"
+        },
+        .Logs => {
+            f.uint("resource logs", info.resources)
+            f.uint("log records", info.items)
+            "Logs"
+        },
+        .Profiles => {
+            f.uint("resource profiles", info.resources)
+            f.uint("sample records", info.items)
+            "Profiles"
+        },
+    }
+    w.debug_line(h, d, title, f.done())
+    if d.level < 1 { return }
+    let body = if d.level == 1 { otlp.debug_normal(p.sig, p.data) } else { otlp.debug_detailed(p.sig, p.data) }
+    w.debug_line(h, d, body, "")
+}
+
+fn DebugOut.admits(d: DebugOut, msg: str, now: i64) -> bool {
+    std.sync.Mutex.with(d.seen) { mut seen => d.sampler.admits(mut seen, INFO, msg, now) }
+}
+
+fn World.debug_line(w: World, h: Helper, d: DebugOut, msg: str, more: str) needs { Sys } {
+    let now = wall_ns()
+    if !d.admits(msg, now) { return }
+    if d.apart {
+        d.log.print(if more == "" { "$msg\n" } else { "$msg\t{$more}\n" })
+    } else {
+        w.log.put(INFO, "", msg, h.own, more)
+    }
+}
+
+const SERVICES: [str; 4] = [
+    "/opentelemetry.proto.collector.trace.v1.TraceService/Export",
+    "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export",
+    "/opentelemetry.proto.collector.logs.v1.LogsService/Export",
+    "/opentelemetry.proto.collector.profiles.v1development.ProfilesService/Export",
+]
+
+pub fn grpc_method(s: otlp.Signal) -> str {
+    let all = SERVICES
+    all[slot(s)].clone()
+}
+
+const DROPPED: [str; 4] = ["dropped_spans", "dropped_data_points", "dropped_log_records", "dropped_samples"]
+
+fn World.say_partial(w: World, h: Helper, caller: str, p: otlp.Response, short: bool) needs { Sys } {
+    if p.rejected == 0 && p.message.len() == 0 { return }
+    let f = w.log.fields()
+    let message = std.text.from_utf8_lossy(p.message)
+    f.str("message", if short { truncated(message) } else { move message })
+    f.int(DROPPED[slot(h.sig)], p.rejected)
+    w.log.put(WARN, caller, "Partial success response", h.own, f.done())
+}
+
+/// Shortens a message to 1 KiB at a character boundary.
+fn truncated(s: str) -> str {
+    if s.len() <= 1024 { return s.clone() }
+    "${otelcol.conf.cut(s, 0, s.floor_char_boundary(1024))}... (truncated)"
+}
+
+/// The wait a serialized status asks for.
+fn delay_in(details: [u8]) -> Option<i64> {
+    if details.len() == 0 { return .None }
+    match try otlp.decode_status(details) { .Ok(s) => otlp.retry_delay(s), .Err(_) => .None }
+}
+
+/// Whether a gRPC status is worth another try.
+fn retryable(code: u32, asked: bool) -> bool {
+    match code {
+        1 | 4 | 10 | 11 | 14 | 15 => true,
+        8 => asked,
+        _ => false,
+    }
+}
+
+fn throttled(wait: i64, text: str) -> str { "Throttle (${otelcol.conf.duration(wait)}), error: $text" }
+
+/// How long a call may take: the exporter's timeout, or less when nobody waits that long.
+fn Parcel.allows(p: Parcel, timeout: i64) -> i64 {
+    if p.due == 0 { return timeout }
+    let now = std.perf.now_ns()
+    let left = if p.due > now { (p.due - now).to_i64() } else { 1 }
+    if timeout == 0 { left } else { std.num.min(timeout, left) }
+}
+
+fn World.call_grpc(w: World, h: Helper, g: GrpcOut, p: Parcel, from: Place) -> Option<Fault> needs { Sys } {
+    let out = wire.CallResult.new()
+    let start = std.perf.now_ns()
+    let at = w.open_send_grpc(h.own, grpc_method(p.sig), from)
+    let opts = wire.CallOptions { timeout_ns: p.allows(h.timeout), wait_for_ready: .Some(g.wait), headers: w.passports(at) }
+    let client = g.client.with { mut c => c.share() }
+    client.call(grpc_method(p.sig), p.data, opts, mut out)
+    wire.GrpcClient.close(move client)
+    if at.is_set() { w.close_send_grpc(at, out) }
+    w.count_sent_call(grpc_method(p.sig), out, start)
+    if out.code == 0 {
+        let body: [u8] = out.body
+        if body.len() > 2 {
+            if (try otlp.decode_response(p.sig, body)) is .Ok(x) { w.say_partial(h, "otlpexporter@v0.167.0/otlp.go:111", x, true) }
+        }
+        return .None
+    }
+    let text = "rpc error: code = ${code_name(out.code)} desc = ${out.message}"
+    let delay = delay_in(out.details)
+    let cause: Cause = if out.code == 4 { .Deadline } else if out.code == 1 { .Canceled } else { .Other }
+    if !retryable(out.code, delay.is_some()) {
+        return .Some(Fault { text: "Permanent error: $text", permanent: true, code: out.code, details: move out.details, cause: .Other })
+    }
+    let wait = delay ?? 0
+    .Some(Fault {
+        text: if wait != 0 { throttled(wait, text) } else { move text },
+        code: out.code, details: move out.details, wait,
+        bare: if wait != 0 { "" } else { out.message.clone() },
+        // Go tells its own deadline from the server's by the error it wraps; both print alike.
+        cause: if h.stop.is_set() { cause } else { .Other },
+    })
+}
+
+const HTTP_GO: str = "otlphttpexporter@v0.167.0/otlp.go"
+
+fn World.call_http(w: World, h: Helper, x: HttpOut, p: Parcel, from: Place) -> Option<Fault> needs { Sys } {
+    if w.log.level <= DEBUG {
+        let f = w.log.fields()
+        f.str("url", x.url)
+        w.log.put(DEBUG, "$HTTP_GO:181", "Preparing to make HTTP request", h.own, f.done())
+    }
+    let json: Vec<u8> = []
+    if x.json {
+        json = try { otlp.to_json(p.sig, p.data)? } catch {
+            otlp.Error { msg, .. } => return .Some(Fault { text: "Permanent error: $msg", permanent: true }),
+        }
+    }
+    let headers: Vec<wire.Header> = [
+        wire.Header { name: "Content-Type", value: if x.json { "application/json" } else { "application/x-protobuf" } },
+        wire.Header { name: "User-Agent", value: x.agent.clone() },
+    ]
+    let start = std.perf.now_ns()
+    let at = w.open_send_http(h.own, x.url, from)
+    for one in w.passports(at) { headers.push(one.clone()) }
+    let out = wire.HttpResponse.new()
+    let body: [u8] = if x.json { json } else { p.data }
+    let client = x.client.with { mut c => c.share() }
+    let sent = try client.send(wire.HttpRequest { url: x.url.clone(), headers: move headers, body, timeout_ns: p.allows(0) }, mut out)
+    wire.HttpClient.close(move client)
+    if w.watched() {
+        let error: Option<str> = if sent is .Err(e) { .Some(e.text.clone()) } else { .None }
+        if at.is_set() { w.close_send_http(at, x.url, out, error) }
+        w.count_sent(x.url, if x.packed || error.is_none() { body.len() } else { 0 }, out, error, start)
+    }
+    if sent is .Err(e) {
+        let late = e.text.contains("context deadline exceeded") || e.text.contains("Client.Timeout")
+        return .Some(Fault { text: "failed to make an HTTP request: ${e.text}", cause: if late { .Deadline } else { .Other } })
+    }
+    let reply: [u8] = out.body
+    let shown: [u8] = if reply.len() > 65_536 { reply[..65_536] } else { reply }
+    if out.status >= 200 && out.status <= 299 {
+        if reply.len() == 0 { return .None }
+        let kind = out.headers.get("Content-Type") ?? ""
+        let partial = match kind {
+            "application/x-protobuf" => try otlp.decode_response(p.sig, shown),
+            "application/json" => try otlp.response_from_json(p.sig, shown),
+            _ => return .None,
+        }
+        match partial {
+            .Ok(v) => w.say_partial(h, "$HTTP_GO:${416 + 30 * slot(p.sig)}", v, false),
+            .Err(e) => {
+                let f = w.log.fields()
+                f.str("error", "error parsing ${if kind == "application/json" { "json" } else { "protobuf" }} response: ${e.msg}")
+                f.uint("status_code", out.status.to_u64())
+                w.log.put(WARN, "$HTTP_GO:225", "Could not determine partial-success details from successful export response", h.own, f.done())
+            },
+        }
+        return .None
+    }
+    let url = wire.redacted(x.url)
+    let note = "error exporting items, request to $url responded with HTTP Status Code ${out.status}"
+    if out.status >= 400 && out.status <= 599 {
+        if (try otlp.decode_status(shown)) is .Ok(s) { note = "$note, Message=${s.message}, Details=${otlp.details_text(s)}" }
+    }
+    let code = otlp.code_of_http(out.status).to_u32()
+    let text = "rpc error: code = ${code_name(code)} desc = $note"
+    if out.status != 429 && out.status != 502 && out.status != 503 && out.status != 504 {
+        return .Some(Fault { text: "Permanent error: $text", permanent: true, code })
+    }
+    let wait: i64 = 0
+    if out.status == 429 || out.status == 503 {
+        if out.retry_after() is .Some(v) {
+            wait = match digits(v, 0, v.len()) {
+                .Some(n) => n * 1_000_000_000,
+                .None => match http_date(v) { .Some(t) => t * 1_000_000_000 - wall_ns(), .None => 0 },
+            }
+            return .Some(Fault { text: throttled(wait, text), code, wait })
+        }
+    }
+    .Some(Fault { text, code, bare: note })
+}
+
+const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+fn digits(s: str, from: u64, to: u64) -> Option<i64> {
+    let n: Option<i64> = try std.num.parse_i64(otelcol.conf.cut(s, from, to))
+    n
+}
+
+/// Unix seconds of `Mon, 02 Jan 2006 15:04:05 GMT`.
+fn http_date(s: str) -> Option<i64> {
+    if s.len() != 29 || !s.is_ascii() { return .None }
+    let day = digits(s, 5, 7)?
+    let name = otelcol.conf.cut(s, 8, 11)
+    let found = MONTHS.find_index({ m => m == name })
+    let .Some(before) = found else { return .None }
+    let month = before + 1
+    let year = digits(s, 12, 16)?
+    let hour = digits(s, 17, 19)?
+    let minute = digits(s, 20, 22)?
+    let second = digits(s, 23, 25)?
+    // Days since 1970 in a calendar whose years start in March.
+    let y = if month <= 2 { year - 1 } else { year }
+    let m = (month.to_i64() + 9) % 12
+    let days = y * 365 + y / 4 - y / 100 + y / 400 + (m * 306 + 5) / 10 + day - 719_469
+    .Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+test "an HTTP date is read as Unix seconds" {
+    assert http_date("Sun, 06 Nov 1994 08:49:37 GMT") == .Some(784_111_777)
+    assert http_date("Thu, 01 Jan 1970 00:00:00 GMT") == .Some(0)
+    assert http_date("soon") == .None
+}

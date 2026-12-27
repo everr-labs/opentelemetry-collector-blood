@@ -1,0 +1,693 @@
+/// Splitting requests as the batch processor and the exporter queue do. Both only ever take items
+/// from the front, so the rest of a request is a cursor into the parsed bytes.
+namespace otlp
+
+/// The first `max_items` items of a request and what is left.
+pub struct Split {
+    pub head: Vec<u8>
+    pub head_items: u64
+    pub rest: Vec<u8>
+    pub rest_items: u64
+}
+
+/// One request of a queue split.
+pub struct Part {
+    pub data: Vec<u8>
+    pub items: u64
+}
+
+/// The result of a queue split. `error` is Go's error text when items had to be dropped, else "".
+pub struct QueueSplit {
+    pub parts: Vec<Part>
+    pub error: str
+}
+
+/// How the exporter queue measures a request.
+@derive(Copy, Eq, Show)
+pub enum SizerKind {
+    Items,
+    Bytes,
+}
+
+/// A message with repeated children: its field from the tag at `tag`, its payload `at..to`, the
+/// bytes of the children `mid..mid_to`, and their indices `first..end` in the next level.
+@derive(Copy)
+priv struct Node {
+    tag: u64
+    at: u64
+    to: u64
+    mid: u64
+    mid_to: u64
+    first: u64
+    end: u64
+}
+
+/// A metric's type-specific field. Its data points are the children of the metric's node.
+@derive(Copy)
+priv struct Data {
+    tag: u64
+    at: u64
+    to: u64
+}
+
+/// A parsed request with the position of everything a split can cut, and the cursor of what is left.
+priv struct Tree {
+    data: Vec<u8>
+    sig: Signal
+    /// The end of the profiles dictionary, which every part repeats.
+    shared: u64
+    resources: Vec<Node>
+    scopes: Vec<Node>
+    metrics: Vec<Node>
+    values: Vec<Data>
+    /// The tag of each span, log record, data point or profile.
+    items: Vec<u64>
+    /// For profiles, the samples before each profile, and the total.
+    samples: Vec<u64>
+    bytes: bool
+    r: u64
+    s: u64
+    m: u64
+    k: u64
+    out: std.bytes.Bytes
+}
+
+pub fn Tree.new(sig: Signal, move data: Vec<u8>, bytes: bool) -> Tree {
+    let t = Tree {
+        data: [], sig, shared: 0, resources: [], scopes: [], metrics: [], values: [], items: [], samples: [], bytes,
+        r: 0, s: 0, m: 0, k: 0, out: std.bytes.Bytes.new(),
+    }
+    let pos: u64 = 0
+    while pos < data.len() {
+        let f = field_at(data, request_msg(sig), pos, data.len())
+        if t_class(f.e) == 3 {
+            t.resource(data, pos, f)
+        } else if t_kind(f.e) == K_MSG {
+            t.shared = f.next
+        }
+        pos = f.next
+    }
+    t.data = move data
+    t
+}
+
+priv fn Tree.resource(mut t: Tree, data: [u8], tag: u64, r: Field) {
+    let msg = t_child(r.e)
+    let n = Node { tag, at: r.at, to: r.next, mid: r.next, mid_to: r.next, first: t.scopes.len(), end: 0 }
+    let pos = r.at
+    while pos < r.next {
+        let f = field_at(data, msg, pos, r.next)
+        if num_of(f.e) == 2 {
+            if n.mid == r.next { n.mid = pos }
+            n.mid_to = f.next
+            t.scope(data, pos, f)
+        }
+        pos = f.next
+    }
+    if t.scopes.len() == n.first { n.mid_to = n.mid }
+    n.end = t.scopes.len()
+    t.resources.push(n)
+}
+
+priv fn Tree.scope(mut t: Tree, data: [u8], tag: u64, s: Field) {
+    let msg = t_child(s.e)
+    let metrics = t.sig == Signal.Metrics
+    let first = if metrics { t.metrics.len() } else { t.items.len() }
+    let n = Node { tag, at: s.at, to: s.next, mid: s.next, mid_to: s.next, first, end: first }
+    let pos = s.at
+    while pos < s.next {
+        let f = field_at(data, msg, pos, s.next)
+        if num_of(f.e) == 2 {
+            if n.mid == s.next { n.mid = pos }
+            n.mid_to = f.next
+            n.end += 1
+            if metrics { t.metric(data, pos, f) } else { t.items.push(pos) }
+            if t.sig == Signal.Profiles {
+                let count: u64 = 0
+                let p = f.at
+                while p < f.next {
+                    let x = field_at(data, M_PROFILE, p, f.next)
+                    if num_of(x.e) == 2 { count += 1 }
+                    p = x.next
+                }
+                if t.samples.len() == 0 { t.samples.push(0) }
+                let before = t.samples[t.samples.len() - 1]
+                t.samples.push(before + count)
+            }
+        }
+        pos = f.next
+    }
+    if n.end == n.first { n.mid_to = n.mid }
+    t.scopes.push(n)
+}
+
+priv fn Tree.metric(mut t: Tree, data: [u8], tag: u64, m: Field) {
+    let n = Node { tag, at: m.at, to: m.next, mid: m.next, mid_to: m.next, first: t.items.len(), end: 0 }
+    let v = Data { tag: m.next, at: m.next, to: m.next }
+    let pos = m.at
+    while pos < m.next {
+        let f = field_at(data, M_METRIC, pos, m.next)
+        if f.e & T_ONEOF != 0 {
+            v = Data { tag: pos, at: f.at, to: f.next }
+            n.mid = f.next
+            n.mid_to = f.next
+            let p = f.at
+            while p < f.next {
+                let x = field_at(data, t_child(f.e), p, f.next)
+                if num_of(x.e) == 1 {
+                    if n.mid == f.next { n.mid = p }
+                    t.items.push(p)
+                }
+                p = x.next
+            }
+        }
+        pos = f.next
+    }
+    n.end = t.items.len()
+    t.metrics.push(n)
+    t.values.push(v)
+}
+
+/// The size of a length-delimited field with a one-byte tag, as Go's sizers compute it. A negative
+/// size counts as the 10-byte varint of its two's complement.
+priv fn field_size(n: i64) -> i64 { 1 + n + var_len(n.to_u64()).to_i64() }
+
+priv fn Tree.delta(t: Tree, n: i64) -> i64 { if t.bytes { field_size(n) } else { n } }
+
+/// The capacity inside a message that may take at most `capacity` with its own tag and length.
+priv fn Tree.inside(t: Tree, capacity: i64) -> i64 { capacity - (t.delta(capacity) - capacity) }
+
+/// Where child `i` of `n` starts, given the tags of the level below.
+priv fn item_at(items: [u64], n: Node, i: u64) -> u64 { if i < n.end { items[i] } else { n.mid_to } }
+
+priv fn node_at(nodes: [Node], n: Node, i: u64) -> u64 { if i < n.end { nodes[i].tag } else { n.mid_to } }
+
+priv fn Node.header(n: Node) -> i64 { ((n.to - n.at) - (n.mid_to - n.mid)).to_i64() }
+
+/// The payload size of metric `m` with its data points from the cursor on.
+priv fn Tree.metric_bytes(t: Tree, m: u64) -> i64 {
+    let n = t.metrics[m]
+    let v = t.values[m]
+    let whole = (n.to - n.at).to_i64()
+    let k = if t.k > n.first { t.k } else { n.first }
+    if k == n.first { return whole }
+    let cut = (item_at(t.items, n, k) - n.mid).to_i64()
+    let size = (v.to - v.at).to_i64()
+    whole - field_size(size) + field_size(size - cut)
+}
+
+priv fn Tree.scope_bytes(t: Tree, s: u64) -> i64 {
+    let n = t.scopes[s]
+    let whole = (n.to - n.at).to_i64()
+    if t.sig != Signal.Metrics {
+        let k = if t.k > n.first { t.k } else { n.first }
+        return whole - (item_at(t.items, n, k) - n.mid).to_i64()
+    }
+    let m = if t.m > n.first { t.m } else { n.first }
+    let size = whole - (node_at(t.metrics, n, m) - n.mid).to_i64()
+    if m >= n.end { return size }
+    let x = t.metrics[m]
+    size - (x.to - x.tag).to_i64() + field_size(t.metric_bytes(m))
+}
+
+priv fn Tree.resource_bytes(t: Tree, r: u64) -> i64 {
+    let n = t.resources[r]
+    let s = if t.s > n.first { t.s } else { n.first }
+    let size = (n.to - n.at).to_i64() - (node_at(t.scopes, n, s) - n.mid).to_i64()
+    if s >= n.end { return size }
+    let x = t.scopes[s]
+    size - (x.to - x.tag).to_i64() + field_size(t.scope_bytes(s))
+}
+
+/// The first item after scope `s`.
+priv fn Tree.scope_end(t: Tree, s: u64) -> u64 {
+    let n = t.scopes[s]
+    if t.sig != Signal.Metrics { return n.end }
+    if n.end > 0 { t.metrics[n.end - 1].end } else { 0 }
+}
+
+priv fn Tree.resource_end(t: Tree, r: u64) -> u64 {
+    let n = t.resources[r]
+    if n.end > 0 { t.scope_end(n.end - 1) } else { 0 }
+}
+
+/// The items from the cursor up to item `end`.
+priv fn Tree.left_to(t: Tree, end: u64) -> i64 { if end > t.k { (end - t.k).to_i64() } else { 0 } }
+
+priv fn Tree.resource_size(t: Tree, r: u64) -> i64 {
+    if t.bytes { t.resource_bytes(r) } else { t.left_to(t.resource_end(r)) }
+}
+
+priv fn Tree.scope_size(t: Tree, s: u64) -> i64 {
+    if t.bytes { t.scope_bytes(s) } else { t.left_to(t.scope_end(s)) }
+}
+
+priv fn Tree.metric_size(t: Tree, m: u64) -> i64 {
+    if t.bytes { t.metric_bytes(m) } else { t.left_to(t.metrics[m].end) }
+}
+
+/// The size of a parent copied without children.
+priv fn Tree.header(t: Tree, n: Node) -> i64 { if t.bytes { Node.header(n) } else { 0 } }
+
+priv fn Tree.paste(mut t: Tree, from: u64, to: u64) { t.out.push_bytes(t.data[from..to]) }
+
+/// Starts a copy of message `n` up to its children, with the tag of the original.
+priv fn Tree.open(mut t: Tree, n: Node) -> u64 {
+    t.out.push_byte(t.data[n.tag])
+    let mark = open_len(mut t.out, n.to - n.at)
+    t.paste(n.at, n.mid)
+    mark
+}
+
+priv fn Tree.close(mut t: Tree, n: Node, mark: u64) {
+    t.paste(n.mid_to, n.to)
+    close_len(mut t.out, mark)
+}
+
+/// Writes metric `m` with its data points from the cursor up to `end`. The batch processor leaves
+/// the metadata out of a cut metric.
+priv fn Tree.put_metric(mut t: Tree, m: u64, end: u64, metadata: bool) {
+    let n = t.metrics[m]
+    let v = t.values[m]
+    t.out.push_byte(t.data[n.tag])
+    let mark = open_len(mut t.out, n.to - n.at)
+    if metadata || v.tag == n.to { t.paste(n.at, v.tag) }
+    if v.tag != n.to {
+        t.out.push_byte(t.data[v.tag])
+        let inner = open_len(mut t.out, v.to - v.at)
+        t.paste(v.at, n.mid)
+        let k = if t.k > n.first { t.k } else { n.first }
+        t.paste(item_at(t.items, n, k), item_at(t.items, n, end))
+        t.paste(n.mid_to, v.to)
+        close_len(mut t.out, inner)
+        t.paste(v.to, n.to)
+    }
+    close_len(mut t.out, mark)
+}
+
+/// Writes what is left of scope `s` and moves the cursor past it.
+priv fn Tree.put_scope(mut t: Tree, s: u64) {
+    let n = t.scopes[s]
+    let mark = t.open(n)
+    if t.sig == Signal.Metrics {
+        if t.m < n.end {
+            let m = t.m
+            t.put_metric(m, t.metrics[m].end, true)
+            t.paste(t.metrics[m].to, n.mid_to)
+        }
+        t.m = n.end
+    } else {
+        t.paste(item_at(t.items, n, t.k), n.mid_to)
+    }
+    t.close(n, mark)
+    let end = t.scope_end(s)
+    if end > t.k { t.k = end }
+    t.s = s + 1
+}
+
+priv fn Tree.put_resource(mut t: Tree, r: u64) {
+    let n = t.resources[r]
+    let mark = t.open(n)
+    if t.s < n.end {
+        let s = t.s
+        t.put_scope(s)
+        t.paste(t.scopes[s].to, n.mid_to)
+        let end = t.resource_end(r)
+        if end > t.k { t.k = end }
+        if t.sig == Signal.Metrics { t.m = t.scopes[n.end - 1].end }
+        t.s = n.end
+    }
+    t.close(n, mark)
+    t.r = r + 1
+}
+
+/// The span, record, data point or sample count of items `from..to`.
+priv fn Tree.count(t: Tree, from: u64, to: u64) -> u64 {
+    if t.sig != Signal.Profiles { return to - from }
+    if t.samples.len() == 0 { 0 } else { t.samples[to] - t.samples[from] }
+}
+
+/// Starts the output of a new part.
+priv fn Tree.begin(mut t: Tree) {
+    t.out = std.bytes.Bytes.new()
+    t.paste(0, t.shared)
+}
+
+priv fn Tree.finish(mut t: Tree) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    std.mem.swap(mut out, mut t.out)
+    marshaled(t.sig, out.into_vec())
+}
+
+/// Everything from the cursor on.
+priv fn Tree.rest(mut t: Tree) -> Vec<u8> {
+    t.begin()
+    if t.r < t.resources.len() {
+        let r = t.r
+        t.put_resource(r)
+        t.paste(t.resources[r].to, t.data.len())
+        t.r = t.resources.len()
+    }
+    t.finish()
+}
+
+/// Takes the first `max_items` items of a request that `scan` accepts, as the batch processor cuts
+/// a batch. Profiles are cut by the same rules, at whole profiles; Go has no such split for them.
+/// An input that `scan` rejects gives an empty split.
+pub fn split_items(sig: Signal, data: [u8], max_items: u64) -> Split {
+    match try parsed(sig, data, false) {
+        .Ok(v) => Tree.cut(sig, v, max_items),
+        .Err(_) => Split { head: [], head_items: 0, rest: [], rest_items: 0 },
+    }
+}
+
+priv fn Tree.cut(sig: Signal, move value: Vec<u8>, max: u64) -> Split {
+    let t = Tree.new(sig, move value, false)
+    let all = t.items.len()
+    if t.count(0, all) <= max {
+        return Split { head: t.rest(), head_items: t.count(0, all), rest: [], rest_items: 0 }
+    }
+    // Profiles are measured in samples but cut between profiles, so the limit becomes a profile count.
+    let size = max
+    if sig == Signal.Profiles {
+        size = 0
+        while t.samples[size + 1] <= max { size += 1 }
+    }
+    t.begin()
+    while t.r < t.resources.len() && t.k < size {
+        let r = t.r
+        if t.resource_end(r) <= size {
+            t.put_resource(r)
+            continue
+        }
+        let n = t.resources[r]
+        let mark = t.open(n)
+        while t.s < n.end && t.k < size {
+            let s = t.s
+            if t.scope_end(s) <= size { t.put_scope(s) } else { t.cut_scope(s, size) }
+        }
+        t.close(n, mark)
+    }
+    let head = t.finish()
+    let k = t.k
+    Split { head: move head, head_items: t.count(0, k), rest: t.rest(), rest_items: t.count(k, all) }
+}
+
+/// Writes scope `s` with the items up to `size`, which lies inside it.
+priv fn Tree.cut_scope(mut t: Tree, s: u64, size: u64) {
+    let n = t.scopes[s]
+    let mark = t.open(n)
+    if t.sig == Signal.Metrics {
+        while t.m < n.end && t.k < size {
+            let m = t.m
+            let end = t.metrics[m].end
+            if end <= size {
+                t.put_metric(m, end, true)
+                t.m += 1
+                if end > t.k { t.k = end }
+            } else {
+                t.put_metric(m, size, false)
+                t.k = size
+            }
+        }
+    } else {
+        t.paste(item_at(t.items, n, t.k), item_at(t.items, n, size))
+        t.k = size
+    }
+    t.close(n, mark)
+}
+
+/// Splits a request that `scan` accepts into requests of at most `max` items or bytes, as the
+/// exporter queue does. 0 means no limit. Items that cannot fit are dropped, see `split_queue_report`.
+pub fn split_queue(sig: Signal, data: [u8], sizer: SizerKind, max: u64) -> Vec<Part> {
+    let q = split_queue_report(sig, data, sizer, max)
+    move q.parts
+}
+
+/// `split_queue` with the error Go returns beside the parts when it had to drop items.
+pub fn split_queue_report(sig: Signal, data: [u8], sizer: SizerKind, max: u64) -> QueueSplit {
+    match try parsed(sig, data, false) {
+        .Ok(v) => Tree.split(sig, v, sizer == SizerKind.Bytes, max),
+        .Err(e) => QueueSplit { parts: [], error: e.msg },
+    }
+}
+
+priv fn Tree.split(sig: Signal, move value: Vec<u8>, bytes: bool, max: u64) -> QueueSplit {
+    let t = Tree.new(sig, move value, bytes)
+    let all = t.items.len()
+    let parts: Vec<Part> = []
+    let limit = if max > 0x3FFF_FFFF_FFFF_FFFF { 0x3FFF_FFFF_FFFF_FFFF } else { max.to_i64() }
+    // Go keeps this running size instead of measuring the rest again.
+    let size = if bytes { t.data.len().to_i64() } else { t.count(0, all).to_i64() }
+    if max == 0 || size <= limit {
+        let items = t.count(0, all)
+        parts.push(Part { data: t.rest(), items })
+        return QueueSplit { parts: move parts, error: "" }
+    }
+    if sig == Signal.Metrics { return t.split_metrics(size, limit) }
+    let dropped: u64 = 0
+    while size > limit {
+        let before = t.k
+        t.begin()
+        let e = t.extract(limit)
+        if e.removed == 0 {
+            let left = dropped + t.count(before, all)
+            return QueueSplit { parts: move parts, error: "request size is greater than max size and cannot be split further, dropping items: $left" }
+        }
+        size -= e.removed
+        dropped += t.count(before, t.k) - e.items
+        if e.items > 0 { parts.push(Part { data: t.finish(), items: e.items }) }
+    }
+    let left = t.count(t.k, all)
+    if left > 0 { parts.push(Part { data: t.rest(), items: left }) }
+    let what = match sig {
+        Signal.Traces => "span",
+        Signal.Logs => "log record",
+        _ => "profile",
+    }
+    let error = if dropped > 0 { "single $what exceeds the max size limit, dropping items: $dropped" } else { "" }
+    QueueSplit { parts: move parts, error }
+}
+
+/// The size taken off the source and what of it arrived in the new part.
+@derive(Copy)
+priv struct Extract {
+    removed: i64
+    items: u64
+    children: u64
+}
+
+priv fn Tree.extract(mut t: Tree, capacity: i64) -> Extract {
+    // An empty profiles request still writes its empty dictionary field.
+    let left = if t.bytes && t.sig == Signal.Profiles { capacity - 2 } else { capacity }
+    let x = Extract { removed: 0, items: 0, children: 0 }
+    while t.r < t.resources.len() && left != 0 {
+        let r = t.r
+        let raw = t.resource_size(r)
+        let size = t.delta(raw)
+        if size > left {
+            let part = t.extract_resource(r, left, capacity)
+            x.items += part.items
+            left = 0
+            if t.s >= t.resources[r].end {
+                x.removed += size
+                t.r += 1
+            } else {
+                x.removed += size - t.delta(raw - part.removed)
+            }
+        } else {
+            let k = t.k
+            left -= size
+            x.removed += size
+            t.put_resource(r)
+            x.items += t.count(k, t.k)
+        }
+    }
+    x
+}
+
+priv fn Tree.extract_resource(mut t: Tree, r: u64, capacity: i64, max: i64) -> Extract {
+    let n = t.resources[r]
+    let undo = t.out.len()
+    let mark = t.open(n)
+    let left = t.inside(capacity) - t.header(n)
+    let max_scope = t.inside(max) - t.header(n)
+    let x = Extract { removed: 0, items: 0, children: 0 }
+    while t.s < n.end && left != 0 {
+        let s = t.s
+        let raw = t.scope_size(s)
+        let size = t.delta(raw)
+        if size > left {
+            let part = t.extract_scope(s, left, max_scope)
+            x.items += part.items
+            if part.children > 0 { x.children += 1 }
+            left = 0
+            if t.k >= t.scopes[s].end {
+                x.removed += size
+                t.s += 1
+            } else {
+                x.removed += size - t.delta(raw - part.removed)
+            }
+        } else {
+            let k = t.k
+            left -= size
+            x.removed += size
+            x.children += 1
+            t.put_scope(s)
+            x.items += t.count(k, t.k)
+        }
+    }
+    if x.children > 0 { t.close(n, mark) } else { t.out.truncate(undo) }
+    x
+}
+
+priv fn Tree.extract_scope(mut t: Tree, s: u64, capacity: i64, max: i64) -> Extract {
+    let n = t.scopes[s]
+    let undo = t.out.len()
+    let mark = t.open(n)
+    let left = t.inside(capacity) - t.header(n)
+    let max_item = t.inside(max) - t.header(n)
+    let x = Extract { removed: 0, items: 0, children: 0 }
+    while t.k < n.end && left != 0 {
+        let at = item_at(t.items, n, t.k)
+        let next = item_at(t.items, n, t.k + 1)
+        let size = if t.bytes { (next - at).to_i64() } else { 1 }
+        if size > max_item {
+            // It can never be exported, so Go drops it.
+            x.removed += size
+            t.k += 1
+        } else if size > left {
+            left = 0
+        } else {
+            left -= size
+            x.removed += size
+            x.children += 1
+            x.items += t.count(t.k, t.k + 1)
+            t.paste(at, next)
+            t.k += 1
+        }
+    }
+    if x.children > 0 { t.close(n, mark) } else { t.out.truncate(undo) }
+    x
+}
+
+/// Metrics have their own algorithm in Go: nothing is dropped until no data point fits, a cut
+/// parent stays in the source even when it has become empty, and the rest is always a part.
+priv fn Tree.split_metrics(mut t: Tree, whole: i64, limit: i64) -> QueueSplit {
+    let parts: Vec<Part> = []
+    let size = whole
+    let all = t.items.len()
+    while size > limit {
+        let k = t.k
+        t.begin()
+        let x = t.extract_metrics(limit)
+        if t.k == k {
+            return QueueSplit { parts: move parts, error: "one datapoint size is greater than max size, dropping items: ${all - k}" }
+        }
+        size -= x
+        parts.push(Part { data: t.finish(), items: t.k - k })
+    }
+    let left = all - t.k
+    parts.push(Part { data: t.rest(), items: left })
+    QueueSplit { parts: move parts, error: "" }
+}
+
+/// What a parent shrinks by when `cut` leaves its payload of `raw` bytes.
+priv fn Tree.shrink(t: Tree, raw: i64, cut: i64) -> i64 {
+    cut + t.delta(raw) - raw - (t.delta(raw - cut) - (raw - cut))
+}
+
+priv fn Tree.extract_metrics(mut t: Tree, capacity: i64) -> i64 {
+    let left = capacity
+    let removed: i64 = 0
+    while t.r < t.resources.len() && left != 0 {
+        let r = t.r
+        let raw = t.resource_size(r)
+        let size = t.delta(raw)
+        if size > left {
+            let n = t.resources[r]
+            let undo = t.out.len()
+            let mark = t.open(n)
+            let x = t.extract_scopes(n, t.inside(left) - t.header(n))
+            removed += t.shrink(raw, x.removed)
+            if x.children > 0 { t.close(n, mark) } else { t.out.truncate(undo) }
+            left = 0
+        } else {
+            left -= size
+            removed += size
+            t.put_resource(r)
+        }
+    }
+    removed
+}
+
+priv fn Tree.extract_scopes(mut t: Tree, parent: Node, capacity: i64) -> Extract {
+    let left = capacity
+    let x = Extract { removed: 0, items: 0, children: 0 }
+    while t.s < parent.end && left != 0 {
+        let s = t.s
+        let raw = t.scope_size(s)
+        let size = t.delta(raw)
+        if size > left {
+            let n = t.scopes[s]
+            let undo = t.out.len()
+            let mark = t.open(n)
+            let part = t.extract_scope_metrics(n, t.inside(left) - t.header(n))
+            x.removed += t.shrink(raw, part.removed)
+            if part.children > 0 {
+                t.close(n, mark)
+                x.children += 1
+            } else {
+                t.out.truncate(undo)
+            }
+            left = 0
+        } else {
+            left -= size
+            x.removed += size
+            x.children += 1
+            t.put_scope(s)
+        }
+    }
+    x
+}
+
+priv fn Tree.extract_scope_metrics(mut t: Tree, parent: Node, capacity: i64) -> Extract {
+    let left = capacity
+    let x = Extract { removed: 0, items: 0, children: 0 }
+    while t.m < parent.end && left != 0 {
+        let m = t.m
+        let raw = t.metric_size(m)
+        let size = t.delta(raw)
+        let n = t.metrics[m]
+        if size > left {
+            let v = t.values[m]
+            // Go measures the new metric while its data field is still empty.
+            let header = if !t.bytes { 0 } else if v.tag == n.to { (n.to - n.at).to_i64() } else { (n.to - n.at - (v.to - v.tag)).to_i64() + 2 }
+            let room = t.inside(left) - header
+            let end = t.k
+            let cut: i64 = 0
+            while end < n.end && room != 0 {
+                let one = if t.bytes { (item_at(t.items, n, end + 1) - item_at(t.items, n, end)).to_i64() } else { 1 }
+                if one > room { break }
+                room -= one
+                cut += one
+                end += 1
+            }
+            x.removed += t.shrink(raw, cut)
+            if end > t.k {
+                t.put_metric(m, end, true)
+                x.children += 1
+                t.k = end
+            }
+            left = 0
+        } else {
+            left -= size
+            x.removed += size
+            x.children += 1
+            t.put_metric(m, n.end, true)
+            if n.end > t.k { t.k = n.end }
+            t.m += 1
+        }
+    }
+    x
+}

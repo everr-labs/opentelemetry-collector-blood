@@ -1,0 +1,273 @@
+/// Go's `net/url.Parse`, with its error text.
+namespace otelcol.conf
+
+pub struct Url {
+    pub scheme: str = ""
+    pub opaque: str = ""
+    pub has_user: bool = false
+    pub user: str = ""
+    pub password: Option<str> = .None
+    pub host: str = ""
+    pub path: str = ""
+    pub raw_query: str = ""
+    pub fragment: str = ""
+}
+
+pub struct BadUrl { pub msg: str }
+
+@derive(Copy, Eq)
+priv enum Part { Path, Host, Zone, Userinfo, Fragment }
+
+fn is_unreserved(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.' || c == '~'
+}
+
+/// Bytes a host may hold as written.
+fn host_byte(c: u8) -> bool {
+    if is_unreserved(c) { return true }
+    match c {
+        '!' | '$' | '&' | '\'' | '(' | ')' | '*' | '+' | ',' | ';' | '=' | ':' | '[' | ']' | '<' | '>' | '"' => true,
+        _ => false,
+    }
+}
+
+fn hex_value(c: u8) -> u8 { std.num.digit_value(c) }
+
+fn unescape(s: str, part: Part) -> str fails { BadUrl } {
+    let out: Vec<u8> = []
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        let c = bytes[i]
+        if c != '%' {
+            if (part is .Host | .Zone) && c < 0x80 && !host_byte(c) {
+                fail BadUrl { msg: "invalid character ${quote(cut(s, i, i + 1))} in host name" }
+            }
+            out.push(c)
+            i += 1
+            continue
+        }
+        let end = std.num.min(i + 3, n)
+        let shown = std.text.from_utf8_lossy(bytes[i..end])
+        let bad = BadUrl { msg: "invalid URL escape ${quote(shown)}" }
+        if end - i < 3 { fail move bad }
+        if !std.text.is_ascii_hexdigit(bytes[i + 1]) || !std.text.is_ascii_hexdigit(bytes[i + 2]) { fail move bad }
+        let high = hex_value(bytes[i + 1])
+        let v = high * 16 + hex_value(bytes[i + 2])
+        if part is .Host && high < 8 && shown != "%25" { fail move bad }
+        if part is .Zone && shown != "%25" && v != ' ' && !host_byte(v) { fail move bad }
+        out.push(v)
+        i += 3
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn before(s: str, sep: str) -> (str, str, bool) {
+    if s.contains(sep) {
+        let at = s.find(sep) ?? 0
+        (cut(s, 0, at), cut(s, at + sep.len(), s.len()), true)
+    } else {
+        (s.clone(), "", false)
+    }
+}
+
+fn optional_port(p: str) -> bool {
+    if p == "" { return true }
+    if p.byte(0) != ':' { return false }
+    for i in 1..p.len() { if !std.text.is_ascii_digit(p.byte(i)) { return false } }
+    true
+}
+
+fn parse_host(host: str) -> str fails { BadUrl } {
+    if host.contains("[") {
+        let open = host.rfind("[") ?? 0
+        if open > 0 { fail BadUrl { msg: "invalid IP-literal" } }
+        if !host.contains("]") { fail BadUrl { msg: "missing ']' in host" } }
+        let close = host.rfind("]") ?? 0
+        let port = cut(host, close + 1, host.len())
+        if !optional_port(port) { fail BadUrl { msg: "invalid port ${quote(port)} after host" } }
+        let name = cut(host, 1, close)
+        let (addr, zone, _) = before(name, "%25")
+        let zone_part = if name.contains("%25") { unescape("%25$zone", .Zone)? } else { "" }
+        let plain = unescape(addr, .Host)?
+        if !is_ipv6(plain) { fail BadUrl { msg: "invalid host: ParseAddr(${quote(name)}): unable to parse IP" } }
+        return "[$plain$zone_part]${unescape(port, .Host)?}"
+    }
+    if host.contains(":") {
+        let at = host.find(":") ?? 0
+        let port = cut(host, at, host.len())
+        if !optional_port(port) { fail BadUrl { msg: "invalid port ${quote(port)} after host" } }
+    }
+    unescape(host, .Host)?
+}
+
+/// Whether `s` is an IPv6 address without a zone.
+pub fn is_ipv6(s: str) -> bool {
+    let groups: u64 = 0
+    let gap = false
+    let i: u64 = 0
+    if s.starts_with("::") {
+        gap = true
+        i = 2
+        if i == s.len() { return true }
+    }
+    loop {
+        let start = i
+        while i < s.len() && std.text.is_ascii_hexdigit(s.byte(i)) { i += 1 }
+        if i < s.len() && s.byte(i) == '.' {
+            if !is_ipv4(cut(s, start, s.len())) { return false }
+            groups += 2
+            break
+        }
+        if i == start || i - start > 4 { return false }
+        groups += 1
+        if i == s.len() { break }
+        if s.byte(i) != ':' { return false }
+        i += 1
+        if i == s.len() { return false }
+        if s.byte(i) == ':' {
+            if gap { return false }
+            gap = true
+            i += 1
+            if i == s.len() { break }
+        }
+    }
+    if gap { groups < 8 } else { groups == 8 }
+}
+
+pub fn is_ipv4(s: str) -> bool {
+    let parts = s.split(".")
+    if parts.len() != 4 { return false }
+    for p in parts {
+        if p.len() == 0 || p.len() > 3 || (p.len() > 1 && p.byte(0) == '0') { return false }
+        for i in 0..p.len() { if !std.text.is_ascii_digit(p.byte(i)) { return false } }
+        if (std.num.parse_u64(p) ?? 256) > 255 { return false }
+    }
+    true
+}
+
+/// The scheme of `raw` and where the rest starts.
+fn scheme_of(raw: str) -> (str, u64) fails { BadUrl } {
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if std.text.is_ascii_alpha(c) { continue }
+        if std.text.is_ascii_digit(c) || c == '+' || c == '-' || c == '.' {
+            if i == 0 { return ("", 0) }
+            continue
+        }
+        if c == ':' {
+            if i == 0 { fail BadUrl { msg: "missing protocol scheme" } }
+            return (std.text.ascii_lower_str(cut(raw, 0, i)), i + 1)
+        }
+        return ("", 0)
+    }
+    ("", 0)
+}
+
+fn parse_parts(raw: str) -> Url fails { BadUrl } {
+    let u = Url {}
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c < ' ' || c == 0x7f { fail BadUrl { msg: "net/url: invalid control character in URL" } }
+    }
+    if raw == "*" {
+        u.path = "*"
+        return u
+    }
+    let (scheme, at) = scheme_of(raw)?
+    u.scheme = move scheme
+    let (rest, query, _) = before(cut(raw, at, raw.len()), "?")
+    u.raw_query = move query
+    if !rest.starts_with("/") {
+        if u.scheme != "" {
+            u.opaque = move rest
+            return u
+        }
+        let (segment, _, _) = before(rest, "/")
+        if segment.contains(":") { fail BadUrl { msg: "first path segment in URL cannot contain colon" } }
+    }
+    let path = rest.clone()
+    if (u.scheme != "" || !rest.starts_with("///")) && rest.starts_with("//") {
+        let authority = cut(rest, 2, rest.len())
+        path = ""
+        if authority.contains("/") {
+            let slash = authority.find("/") ?? 0
+            path = cut(authority, slash, authority.len())
+            authority = cut(authority, 0, slash)
+        }
+        let host = authority.clone()
+        if authority.contains("@") {
+            let sign = authority.rfind("@") ?? 0
+            host = cut(authority, sign + 1, authority.len())
+            let info = cut(authority, 0, sign)
+            u.host = parse_host(host)?
+            for i in 0..info.len() {
+                let c = info.byte(i)
+                let known = is_unreserved(c) || c == ':' || c == '!' || c == '$' || c == '&' || c == '\''
+                    || c == '(' || c == ')' || c == '*' || c == '+' || c == ',' || c == ';' || c == '='
+                    || c == '%' || c == '@'
+                if !known { fail BadUrl { msg: "net/url: invalid userinfo" } }
+            }
+            let (name, secret, has_secret) = before(info, ":")
+            u.has_user = true
+            u.user = unescape(name, .Userinfo)?
+            if has_secret { u.password = .Some(unescape(secret, .Userinfo)?) }
+        } else {
+            u.host = parse_host(host)?
+        }
+    }
+    u.path = unescape(path, .Path)?
+    u
+}
+
+/// `url.ParseRequestURI(raw)`, for which `#` is a character like others.
+pub fn parse_request_url(raw: str) -> Url fails { BadUrl } {
+    try {
+        let u = parse_parts(raw)?
+        if u.scheme == "" && !raw.starts_with("/") { fail BadUrl { msg: "invalid URI for request" } }
+        u
+    } catch { BadUrl { msg } => fail BadUrl { msg: "parse ${quote(raw)}: $msg" } }
+}
+
+/// `url.Parse(raw)`; the failure is the whole Go error text.
+pub fn parse_url(raw: str) -> Url fails { BadUrl } {
+    let (main, frag, _) = before(raw, "#")
+    let u = try { parse_parts(main)? } catch {
+        BadUrl { msg } => fail BadUrl { msg: "parse ${quote(main)}: $msg" },
+    }
+    if frag != "" {
+        u.fragment = try { unescape(frag, .Fragment)? } catch {
+            BadUrl { msg } => fail BadUrl { msg: "parse ${quote(raw)}: $msg" },
+        }
+    }
+    u
+}
+
+test "urls split into parts" {
+    let u = parse_url("https://user:p%40ss@example.com:4318/v1/tr%20aces?a=b#frag")?
+    assert u.scheme == "https" && u.host == "example.com:4318" && u.path == "/v1/tr aces"
+    assert u.raw_query == "a=b" && u.fragment == "frag" && u.user == "user"
+    assert u.password is .Some("p@ss")
+    assert parse_url("http://[::1]:80/")?.host == "[::1]:80"
+}
+
+test "url errors carry Go's text" {
+    match (try parse_url("a:b/%zz")) {
+        .Ok(u) => assert u.opaque == "b/%zz",
+        .Err(_) => assert false,
+    }
+    match (try parse_url("/%zz")) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.msg == "parse \"/%zz\": invalid URL escape \"%zz\"",
+    }
+    match (try parse_url("http://h:x/")) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.msg == "parse \"http://h:x/\": invalid port \":x\" after host",
+    }
+}
+
+test "ipv6 literals" {
+    assert is_ipv6("::1") && is_ipv6("1:2:3:4:5:6:7:8") && is_ipv6("::ffff:1.2.3.4") && is_ipv6("fe80::")
+    assert !is_ipv6("1::2::3") && !is_ipv6("12345::") && !is_ipv6("1:2") && !is_ipv6("")
+}

@@ -1,0 +1,394 @@
+/// HPACK for both directions: a decoder that fills a flat field buffer and an encoder that indexes
+/// repeated fields.
+namespace wire
+
+@derive(Copy)
+priv struct DynItem { from: u64, name_len: u32, value_len: u32, hash: u64 }
+
+/// A dynamic table. Text lives in one arena; `base` is the stream offset of its first byte.
+priv struct DynTable {
+    arena: std.bytes.Bytes, base: u64, items: Vec<DynItem>, head: u64, size: u64, max: u64,
+}
+
+priv fn dyn_new(max: u64) -> DynTable {
+    DynTable { arena: std.bytes.Bytes.new(), base: 0, items: Vec.new(), head: 0, size: 0, max }
+}
+
+@inline priv fn dyn_len(t: DynTable) -> u64 { t.items.len() - t.head }
+
+priv fn dyn_evict(mut t: DynTable, room: u64) {
+    while t.head < t.items.len() && t.size + room > t.max {
+        let it = t.items[t.head]
+        t.size -= it.name_len.to_u64() + it.value_len.to_u64() + 32
+        t.head += 1
+    }
+    if t.head == t.items.len() {
+        t.base += t.arena.len()
+        t.arena.clear()
+        t.items.clear()
+        t.head = 0
+    } else if t.head >= 64 && t.head * 2 > t.items.len() {
+        let drop = t.items[t.head].from - t.base
+        t.arena.consume(drop)
+        t.base += drop
+        t.items.drop_front(t.head)
+        t.head = 0
+    }
+}
+
+priv fn dyn_set_max(mut t: DynTable, max: u64) {
+    t.max = max
+    dyn_evict(mut t, 0)
+}
+
+priv fn dyn_add(mut t: DynTable, name: [u8], value: [u8], hash: u64) {
+    let need = name.len() + value.len() + 32
+    if need > t.max {
+        t.size = 0
+        t.head = t.items.len()
+        dyn_evict(mut t, 0)
+        return
+    }
+    dyn_evict(mut t, need)
+    let from = t.base + t.arena.len()
+    t.arena.push_bytes(name)
+    t.arena.push_bytes(value)
+    t.items.push(DynItem { from, name_len: name.len().to_u32(), value_len: value.len().to_u32(), hash })
+    t.size += need
+}
+
+@inline
+priv fn dyn_name(t: DynTable, it: DynItem) -> [u8] from { t } {
+    let at = it.from - t.base
+    t.arena.view_range(at, at + it.name_len.to_u64())
+}
+
+@inline
+priv fn dyn_value(t: DynTable, it: DynItem) -> [u8] from { t } {
+    let at = it.from - t.base + it.name_len.to_u64()
+    t.arena.view_range(at, at + it.value_len.to_u64())
+}
+
+// ---- decoding ----
+
+@derive(Copy)
+priv struct FieldSpan { from: u32, mid: u32, to: u32 }
+
+/// The fields of one header block, names and values back to back. Once one is refused (`fault`) or
+/// does not fit (`truncated`) no more are kept, but the table still follows the peer.
+priv struct FieldBuf { data: std.bytes.Bytes, items: Vec<FieldSpan>, size: u64, truncated: bool, fault: str, regular: bool, first: bool }
+
+priv fn fields_new() -> FieldBuf { FieldBuf { data: std.bytes.Bytes.new(), items: Vec.new(), size: 0, truncated: false, fault: "", regular: false, first: true } }
+
+priv fn fields_clear(mut f: FieldBuf) {
+    f.data.clear()
+    f.items.clear()
+    f.size = 0
+    f.truncated = false
+    if !f.fault.is_empty() { f.fault = "" }
+    f.regular = false
+    f.first = true
+}
+
+@inline priv fn field_name(f: FieldBuf, i: u64) -> [u8] from { f } {
+    let s = f.items[i]
+    f.data.view_range(s.from.to_u64(), s.mid.to_u64())
+}
+
+@inline priv fn field_value(f: FieldBuf, i: u64) -> [u8] from { f } {
+    let s = f.items[i]
+    f.data.view_range(s.mid.to_u64(), s.to.to_u64())
+}
+
+/// What `read_varint` returns for an integer that goes on past the input, and for an absurd one.
+priv const CUT: u64 = 0xffff_ffff_ffff_ffff
+priv const BAD: u64 = 0xffff_ffff_ffff_fffe
+
+@inline
+priv fn read_varint(b: [u8], mut at: u64, prefix: u32) -> u64 {
+    if at >= b.len() { return CUT }
+    let mask: u64 = (1u64 << prefix) - 1
+    let n = b[at].to_u64() & mask
+    at += 1
+    if n < mask { return n }
+    let shift: u32 = 0
+    loop {
+        if at >= b.len() { break CUT }
+        let c = b[at].to_u64()
+        at += 1
+        n += (c & 0x7f) << shift
+        shift += 7
+        if c & 0x80 == 0 { break n }
+        if shift >= 63 { break BAD }
+        continue
+    }
+}
+
+@derive(Copy)
+priv enum FieldEnd { Done, Cut, Bad }
+
+@inline priv fn step_of(n: u64) -> FieldEnd { if n == CUT { .Cut } else { .Bad } }
+
+/// Where a string lies, still encoded. `from` is `CUT` or `BAD` when it cannot be read.
+@derive(Copy)
+priv struct StrSpan { from: u64, to: u64, huffman: bool }
+
+@inline
+priv fn read_span(b: [u8], mut at: u64, max: u64) -> StrSpan {
+    let huffman = at < b.len() && b[at] & 0x80 != 0
+    let n = read_varint(b, mut at, 7)
+    if n >= BAD { return StrSpan { from: n, to: 0, huffman } }
+    if n > max { return StrSpan { from: BAD, to: 0, huffman } }
+    if n > b.len() - at { return StrSpan { from: CUT, to: 0, huffman } }
+    let from = at
+    at += n
+    StrSpan { from, to: at, huffman }
+}
+
+@inline
+priv fn put_span(b: [u8], s: StrSpan, max: u64, mut out: std.bytes.Bytes) -> bool {
+    if !s.huffman { out.push_bytes(b[s.from..s.to]); return true }
+    let before = out.len()
+    huffman_decode(b[s.from..s.to], mut out) && out.len() - before <= max
+}
+
+priv fn huffman_decode(b: [u8], mut out: std.bytes.Bytes) -> bool {
+    out.reserve(b.len() * 8 / 5 + 1)
+    let acc: u64 = 0
+    let bits: u32 = 0
+    let at: u64 = 0
+    loop {
+        while bits <= 48 && at < b.len() {
+            acc = (acc << 8) | b[at].to_u64()
+            bits += 8
+            at += 1
+        }
+        if bits == 0 { break true }
+        // The shortest code whose range holds the next bits; HPACK's code is canonical.
+        let len: u32 = 5
+        let found = false
+        while len <= 30 && len <= bits {
+            let code = ((acc >> (bits - len)) & ((1u64 << len) - 1)).to_u32()
+            let i = len.to_u64()
+            if code >= HUFF_FIRST[i] && code - HUFF_FIRST[i] < HUFF_COUNT[i] {
+                out.push_byte(HUFF_SYMBOLS[(HUFF_OFFSET[i] + code - HUFF_FIRST[i]).to_u64()])
+                bits -= len
+                acc = acc & ((1u64 << bits) - 1)
+                found = true
+                break
+            }
+            len += 1
+        }
+        if !found {
+            // Only a proper prefix of EOS (all ones, under a byte) may be left over.
+            if at < b.len() || bits > 7 { break false }
+            break acc == (1u64 << bits) - 1
+        }
+        continue
+    }
+}
+
+/// Decodes the whole fields at the front of `block` and returns where the first unfinished one
+/// begins. `.None` is a COMPRESSION_ERROR.
+priv fn hpack_decode(mut t: DynTable, allowed: u64, block: [u8], max_list: u64, mut out: FieldBuf) -> Option<u64> {
+    let at: u64 = 0
+    while at < block.len() {
+        let from = at
+        let start = out.data.len()
+        match hpack_field(mut t, allowed, block, mut at, max_list, mut out) {
+            .Done => {},
+            .Cut => { out.data.truncate(start); return .Some(from) },
+            .Bad => return .None,
+        }
+        out.first = false
+    }
+    .Some(at)
+}
+
+@inline
+priv fn hpack_field(mut t: DynTable, allowed: u64, block: [u8], mut at: u64, max_list: u64, mut out: FieldBuf) -> FieldEnd {
+    let c = block[at]
+    let start = out.data.len()
+    let mid = start
+    let wanted = !out.truncated && out.fault.is_empty()
+    let fixed = false
+    if c & 0x80 != 0 {
+        let i = read_varint(block, mut at, 7)
+        if i >= BAD { return step_of(i) }
+        if i == 0 { return .Bad }
+        if i <= 61 {
+            if !wanted { return .Done }
+            fixed = true
+            out.data.push_str(STATIC_NAMES[i - 1])
+            mid = out.data.len()
+            out.data.push_str(STATIC_VALUES[i - 1])
+        } else {
+            if i - 62 >= dyn_len(t) { return .Bad }
+            if !wanted { return .Done }
+            let it = t.items[t.items.len() - 1 - (i - 62)]
+            out.data.push_bytes(dyn_name(t, it))
+            mid = out.data.len()
+            out.data.push_bytes(dyn_value(t, it))
+        }
+    } else if c & 0xe0 == 0x20 {
+        if !out.first && t.size > 0 { return .Bad }
+        let n = read_varint(block, mut at, 5)
+        if n >= BAD { return step_of(n) }
+        if n > allowed { return .Bad }
+        dyn_set_max(mut t, n)
+        return .Done
+    } else {
+        let index = c & 0x40 != 0
+        let i = read_varint(block, mut at, if index { 6 } else { 4 })
+        if i >= BAD { return step_of(i) }
+        if i > 61 && i - 62 >= dyn_len(t) { return .Bad }
+        let name = StrSpan { from: 0, to: 0, huffman: false }
+        if i == 0 {
+            name = read_span(block, mut at, max_list)
+            if name.from >= BAD { return step_of(name.from) }
+        }
+        let value = read_span(block, mut at, max_list)
+        if value.from >= BAD { return step_of(value.from) }
+        // A broken string in a field nobody looks at goes unnoticed, as in Go.
+        if !wanted && !index { return .Done }
+        if i == 0 {
+            if !put_span(block, name, max_list, mut out.data) { return .Bad }
+        } else if i <= 61 {
+            out.data.push_str(STATIC_NAMES[i - 1])
+        } else {
+            out.data.push_bytes(dyn_name(t, t.items[t.items.len() - 1 - (i - 62)]))
+        }
+        mid = out.data.len()
+        if !put_span(block, value, max_list, mut out.data) { return .Bad }
+        if index { dyn_add(mut t, out.data.view_range(start, mid), out.data.view_range(mid, out.data.len()), 0) }
+        if !wanted { out.data.truncate(start); return .Done }
+    }
+    let end = out.data.len()
+    let pseudo = mid > start && out.data.view_range(start, mid)[0] == ':'
+    let fault = if pseudo && out.regular { "pseudo header field after regular" } else if fixed { "" } else { field_fault(out.data.view_range(start, mid), out.data.view_range(mid, end), pseudo) }
+    if !pseudo { out.regular = true }
+    if !fault.is_empty() {
+        out.fault = move fault
+        out.data.truncate(start)
+        return .Done
+    }
+    let size = end - start + 32
+    if size > max_list - out.size || end > 0xffff_0000 {
+        out.truncated = true
+        out.data.truncate(start)
+        return .Done
+    }
+    out.size += size
+    out.items.push(FieldSpan { from: start.to_u32(), mid: mid.to_u32(), to: end.to_u32() })
+    .Done
+}
+
+@inline
+priv fn field_fault(name: [u8], value: [u8], pseudo: bool) -> str {
+    if !pseudo {
+        let ok = name.len() > 0
+        for c in name { if !is_token_byte(c) || std.text.is_ascii_upper(c) { ok = false } }
+        if !ok { return "invalid header field name ${quote(name)}" }
+    }
+    if valid_header_value(value) { "" } else { "invalid header field value for ${quote(name)}" }
+}
+
+// ---- encoding ----
+
+priv struct HpackEncoder { table: DynTable, resize: bool }
+
+priv fn hpack_encoder() -> HpackEncoder { HpackEncoder { table: dyn_new(4096), resize: false } }
+
+/// Follows the peer's SETTINGS_HEADER_TABLE_SIZE, never above 4096 bytes.
+priv fn hpack_limit(mut e: HpackEncoder, max: u64) {
+    let want = std.num.min<u64>(max, 4096)
+    if want == e.table.max { return }
+    dyn_set_max(mut e.table, want)
+    e.resize = true
+}
+
+@inline
+priv fn put_varint(mut out: std.bytes.Bytes, tag: u8, prefix: u32, n: u64) {
+    let mask: u64 = (1u64 << prefix) - 1
+    if n < mask { out.push_byte(tag | n.to_u8()); return }
+    out.push_byte(tag | mask.to_u8())
+    let left = n - mask
+    while left >= 128 {
+        out.push_byte((left & 0x7f).to_u8() | 0x80)
+        left = left >> 7
+    }
+    out.push_byte(left.to_u8())
+}
+
+priv fn put_string(mut out: std.bytes.Bytes, s: [u8]) {
+    let bits: u64 = 0
+    if s.len() <= 512 { for c in s { bits += HUFF_LENS[c.to_u64()].to_u64() } }
+    let packed = (bits + 7) / 8
+    if s.len() == 0 || s.len() > 512 || packed >= s.len() {
+        put_varint(mut out, 0, 7, s.len())
+        out.push_bytes(s)
+        return
+    }
+    put_varint(mut out, 0x80, 7, packed)
+    let acc: u64 = 0
+    let n: u32 = 0
+    for c in s {
+        let len = HUFF_LENS[c.to_u64()].to_u32()
+        acc = (acc << len) | HUFF_CODES[c.to_u64()].to_u64()
+        n += len
+        while n >= 8 {
+            n -= 8
+            out.push_byte(((acc >> n) & 0xff).to_u8())
+        }
+        acc = acc & ((1u64 << n) - 1)
+    }
+    if n > 0 { out.push_byte((((acc << (8 - n)) | ((1u64 << (8 - n)) - 1)) & 0xff).to_u8()) }
+}
+
+/// The static index of a name, and whether `value` is the one at that index.
+priv fn static_index(name: [u8], value: [u8]) -> (u64, bool) {
+    let hit: u64 = 0
+    for i: u64 in 0..61 {
+        let n: [u8] = STATIC_NAMES[i]
+        if n.len() != name.len() || !std.bytes.eq(n, name) {
+            if hit != 0 { break }
+            continue
+        }
+        if hit == 0 { hit = i + 1 }
+        if std.bytes.eq(STATIC_VALUES[i], value) { return (i + 1, true) }
+    }
+    (hit, false)
+}
+
+/// Begins a header block, telling the peer about a changed table size first.
+@inline
+priv fn hpack_begin(mut e: HpackEncoder, mut out: std.bytes.Bytes) {
+    if e.resize {
+        put_varint(mut out, 0x20, 5, e.table.max)
+        e.resize = false
+    }
+}
+
+/// Adds one field. `index: false` keeps values that change on every request out of the table.
+priv fn hpack_put(mut e: HpackEncoder, mut out: std.bytes.Bytes, name: [u8], value: [u8], index: bool) {
+    let hash = std.hash.wyhash(value, std.hash.wyhash(name, 0))
+    if index {
+        let n = e.table.items.len()
+        let i = n
+        while i > e.table.head {
+            i -= 1
+            let it = e.table.items[i]
+            if it.hash == hash && std.bytes.eq(dyn_value(e.table, it), value) && std.bytes.eq(dyn_name(e.table, it), name) {
+                put_varint(mut out, 0x80, 7, 62 + (n - 1 - i))
+                return
+            }
+        }
+    }
+    let (at, exact) = static_index(name, value)
+    if exact { put_varint(mut out, 0x80, 7, at); return }
+    let store = index && name.len() + value.len() + 32 <= e.table.max / 2
+    put_varint(mut out, if store { 0x40 } else { 0 }, if store { 6 } else { 4 }, at)
+    if at == 0 { put_string(mut out, name) }
+    put_string(mut out, value)
+    if store { dyn_add(mut e.table, name, value, hash) }
+}

@@ -1,0 +1,143 @@
+/// The match finder: hash chains over the whole window, repeat offsets, and a look at the next
+/// positions before a match is taken.
+namespace zstdlevel
+
+/// How hard the search works.
+priv struct Plan {
+    window_log: u64, hash_log: u64,
+    depth: u64,    // links of a chain that are followed
+    ahead: u64,    // positions that are tried before a match is taken
+    enough: u64,   // a match this long is taken at once
+}
+
+/// Chains of earlier positions, as position + 1, so that 0 is the end.
+priv struct Chains { heads: buf<u32>, next: buf<u32>, hash_log: u64, mask: u64, filled: u64 }
+
+@derive(Copy)
+priv struct Found { len: u64, dist: u64, gain: i64 }
+
+priv const NOTHING: Found = Found { len: 0, dist: 0, gain: 0 }
+
+@inline(always)
+@overflow(wrap)
+priv fn chain_slot(word: u32, log: u64) -> u64 { ((word.to_u64() * 2654435761u64) & 0xffff_ffffu64) >> (32u64 - log) }
+
+/// What a match saves, in quarters of a byte: its length against the bits of its distance.
+@inline(always)
+priv fn worth(len: u64, dist: u64) -> i64 { (len * 4).to_i64() - log2(dist).to_i64() }
+
+@overflow(wrap)
+priv fn chain_fill(input: [u8], until: u64, mut heads: [u32], mut next: [u32], log: u64, mask: u64, mut filled: u64) {
+    let p = filled
+    while p < until {
+        let h = chain_slot(std.bytes.load_u32_le(input, p), log)
+        next[p & mask] = heads[h]
+        heads[h] = (p + 1).to_u32()
+        p += 1
+    }
+    if until > filled { filled = until }
+}
+
+/// The best match at `at`: a repeated distance, or one from the chain. Needs four bytes at `at`.
+@overflow(wrap)
+priv fn chain_best(
+    input: [u8], at: u64, fresh: bool, r0: u64, r1: u64, r2: u64, plan: Plan, window: u64,
+    mut heads: [u32], mut next: [u32], log: u64, mask: u64, mut filled: u64,
+) -> Found {
+    let best = NOTHING
+    let word = std.bytes.load_u32_le(input, at)
+    // Without literals before it, the first code means the second distance.
+    let near: [u64; 3] = if fresh { [r1, r2, r0 - 1] } else { [r0, r1, r2] }
+    for i in 0..3u64 {
+        let d = near[i]
+        if d == 0 || d > at || d > window || std.bytes.load_u32_le(input, at - d) != word { continue }
+        let len = extend_match_from(input, at - d, at, 4)
+        let gain = (len * 4).to_i64() - (if i == 0 { 1i64 } else { 2i64 })
+        if gain > best.gain { best = Found { len, dist: d, gain } }
+    }
+    chain_fill(input, at, mut heads, mut next, log, mask, mut filled)
+    let n = input.len
+    let link = heads[chain_slot(word, log)].to_u64()
+    let left = plan.depth
+    let longest: u64 = 3
+    while link != 0 && left != 0 {
+        let q = link - 1
+        if q >= at || at - q > window { break }
+        left -= 1
+        // The four bytes that end where a longer match has to reach.
+        if at + longest < n && std.bytes.load_u32_le(input, q + longest - 3) == std.bytes.load_u32_le(input, at + longest - 3)
+            && std.bytes.load_u32_le(input, q) == word {
+            let len = extend_match_from(input, q, at, 4)
+            if len > longest {
+                longest = len
+                let gain = worth(len, at - q)
+                if gain > best.gain { best = Found { len, dist: at - q, gain } }
+                if len >= plan.enough { break }
+            }
+        }
+        let older = next[q & mask].to_u64()
+        if older >= link { break }
+        link = older
+    }
+    best
+}
+
+/// Splits `input[start..]` into literals and matches. Gives the number of both.
+@overflow(wrap)
+priv fn find_matches(
+    input: [u8], start: u64, plan: Plan, window: u64, mut c: Chains, mut lits: buf<u8>, mut seqs: buf<SeqCode>,
+    mut r0: u64, mut r1: u64, mut r2: u64,
+) -> (u64, u64) {
+    let n = input.len
+    let span = n - start
+    let most = (span >> 2) + 1
+    ensure_seq_buf(mut seqs, most)
+    let sv: [SeqCode] = seqs.slice_mut(0, most)
+    let to: [u8] = lits.slice_u8_mut(0, span)
+    let heads: [u32] = c.heads.slice_mut(0, 1u64 << c.hash_log)
+    let next: [u32] = c.next.slice_mut(0, c.mask + 1)
+    let log = c.hash_log
+    let mask = c.mask
+    let filled = c.filled
+    let last = n - 8
+    let at = start
+    let anchor = start
+    let lits_len: u64 = 0
+    let count: u64 = 0
+    while at <= last {
+        let m = chain_best(input, at, at == anchor, r0, r1, r2, plan, window, mut heads, mut next, log, mask, mut filled)
+        if m.gain <= 4 {
+            at += 1 + ((at - anchor) >> 8)
+            continue
+        }
+        let step: u64 = 1
+        while step <= plan.ahead && m.len < plan.enough && at + step <= last {
+            let later = chain_best(input, at + step, false, r0, r1, r2, plan, window, mut heads, mut next, log, mask, mut filled)
+            // Every position passed over costs a literal.
+            if later.gain > m.gain + 3 * step.to_i64() {
+                m = later
+                at += step
+                step = 1
+            } else { step += 1 }
+        }
+        let from = at
+        let end = at + m.len
+        while from > anchor && from > m.dist && input[from - 1] == input[from - m.dist - 1] { from -= 1 }
+        let ll = from - anchor
+        if ll != 0 {
+            copy_match_literals(mut to, lits_len, input, anchor, ll)
+            lits_len += ll
+        }
+        let code = encode_offset(m.dist, ll, mut r0, mut r1, mut r2)
+        sv[count] = SeqCode { a: ll.to_u32(), b: (end - from).to_u32(), c: code.to_u32(), pad: 0 }
+        count += 1
+        at = end
+        anchor = end
+    }
+    c.filled = filled
+    if n != anchor {
+        copy_slice_bytes(mut to, lits_len, input, anchor, n - anchor)
+        lits_len += n - anchor
+    }
+    (lits_len, count)
+}

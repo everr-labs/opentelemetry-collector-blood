@@ -1,0 +1,490 @@
+/// The kernel and C library calls the event loops use, and the address rules of Go's `net`.
+namespace wire
+
+@repr(C) @derive(Copy)
+pub struct SockAddr { priv b: [u8; 128] }
+
+@repr(C) @derive(Copy)
+pub struct CLen { priv n: u32 }
+
+@repr(C) @derive(Copy)
+pub struct CInt { priv n: i32 }
+
+@repr(C) @derive(Copy)
+pub struct Kev {
+    priv ident: u64, priv filter: i16, priv flags: u16, priv fflags: u32,
+    priv data: i64, priv udata: u64, priv ext: [u64; 2],
+}
+
+@repr(C) @derive(Copy)
+pub struct KevBatch { priv items: [Kev; 128] }
+
+/// `struct epoll_event` words: 3 per event on x86-64 (packed), 4 on arm64.
+@repr(C) @derive(Copy)
+pub struct EpollBatch { priv w: [u32; 512] }
+
+@repr(C) @derive(Copy)
+pub struct CTime { priv secs: i64 }
+
+/// `struct tm`; only the zone offset is read.
+@repr(C) @derive(Copy)
+pub struct CTm { priv fields: [i32; 10], priv gmtoff: i64, priv zone: u64 }
+
+@repr(C) @derive(Copy)
+pub struct TimeSpec { priv sec: i64, priv nsec: i64 }
+
+@repr(C) @derive(Copy)
+pub struct PollFd { priv fd: i32, priv events: i16, priv revents: i16 }
+
+pub shareable extern service Sys {
+    fn socket(family: i32, kind: i32, proto: i32) -> i32 fails { std.os.Errno } = "socket";
+    fn bind(fd: i32, addr: SockAddr, len: u32) -> i32 fails { std.os.Errno } = "bind";
+    fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen";
+    fn accept(fd: i32, mut addr: SockAddr, mut len: CLen) -> i32 fails { std.os.Errno } = "accept";
+    fn connect(fd: i32, addr: SockAddr, len: u32) -> i32 fails { std.os.Errno } = "connect";
+    fn getsockname(fd: i32, mut addr: SockAddr, mut len: CLen) -> i32 fails { std.os.Errno } = "getsockname";
+    fn getpeername(fd: i32, mut addr: SockAddr, mut len: CLen) -> i32 fails { std.os.Errno } = "getpeername";
+    fn setsockopt(fd: i32, level: i32, name: i32, value: CInt, len: u32) -> i32 fails { std.os.Errno } = "setsockopt";
+    fn getsockopt(fd: i32, level: i32, name: i32, mut value: CInt, mut len: CLen) -> i32 fails { std.os.Errno } = "getsockopt";
+    fn recv(fd: i32, mut buf: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv";
+    fn send(fd: i32, buf: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send";
+    fn shutdown(fd: i32, how: i32) -> i32 = "shutdown";
+    fn close(fd: i32) -> i32 = "close";
+    fn signal(number: i32, handler: u64) -> u64 = "signal";
+    fn open(@ptr path: [u8], flags: i32, ...mode: i32) -> i32 fails { std.os.Errno } = "open";
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read";
+    fn sysconf(name: i32) -> u64 = "sysconf";
+    fn unix_time(out: u64) -> i64 = "time";
+    fn localtime_r(t: CTime, mut tm: CTm) -> u64 = "localtime_r";
+    fn unlink(@ptr path: [u8]) -> i32 = "unlink";
+    fn getenv(@ptr name: [u8]) -> Option<std.ffi.CStr> = "getenv";
+    fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl";
+    fn poll(@ptr mut fds: [PollFd], n: u64, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll";
+    fn getaddrinfo(@ptr node: [u8], service: Option<std.ffi.Ptr<u8>>, hints: std.sys.CAddrInfo, mut out: Option<std.ffi.Ptr<std.sys.CAddrInfo>>) -> i32 = "getaddrinfo";
+    fn getaddrinfo_port(node: Option<std.ffi.Ptr<u8>>, @ptr service: [u8], hints: std.sys.CAddrInfo, mut out: Option<std.ffi.Ptr<std.sys.CAddrInfo>>) -> i32 = "getaddrinfo";
+    fn freeaddrinfo(list: std.ffi.Ptr<std.sys.CAddrInfo>) = "freeaddrinfo";
+    fn gai_strerror(code: i32) -> std.ffi.CStr = "gai_strerror";
+    fn if_nametoindex(@ptr name: [u8]) -> u32 = "if_nametoindex";
+    @target(os: "macos")
+    fn errno_darwin() -> u64 = "__error";
+    @target(os: "linux")
+    fn errno_linux() -> u64 = "__errno_location";
+    /// Copies out of memory the C libraries own.
+    fn peek(@ptr mut dst: [u8], src: u64, n: u64) = "memcpy";
+    fn peek_addrinfo(mut dst: std.sys.CAddrInfo, src: u64, n: u64) = "memcpy";
+    @target(os: "macos")
+    fn kqueue() -> i32 fails { std.os.Errno } = "kqueue";
+    @target(os: "macos")
+    fn kevent_add(kq: i32, changes: KevBatch, n: i32, events: Option<std.ffi.Ptr<Kev>>, m: i32, flags: u32, timeout: Option<TimeSpec>) -> i32 fails { std.os.Errno } = "kevent64";
+    @target(os: "macos")
+    fn kevent_one(kq: i32, change: Kev, n: i32, events: Option<std.ffi.Ptr<Kev>>, m: i32, flags: u32, timeout: Option<TimeSpec>) -> i32 fails { std.os.Errno } = "kevent64";
+    @target(os: "macos")
+    fn kevent_wait(kq: i32, changes: Option<std.ffi.Ptr<Kev>>, n: i32, mut events: KevBatch, m: i32, flags: u32, timeout: Option<TimeSpec>) -> i32 fails { std.os.Errno } = "kevent64";
+    @target(os: "linux")
+    fn epoll_create1(flags: i32) -> i32 fails { std.os.Errno } = "epoll_create1";
+    @target(os: "linux")
+    fn epoll_ctl(ep: i32, op: i32, fd: i32, ev: EpollBatch) -> i32 fails { std.os.Errno } = "epoll_ctl";
+    @target(os: "linux")
+    fn epoll_wait(ep: i32, mut ev: EpollBatch, n: i32, timeout_ms: i32) -> i32 fails { std.os.Errno } = "epoll_wait";
+    @target(os: "linux")
+    fn eventfd(init: u32, flags: i32) -> i32 fails { std.os.Errno } = "eventfd";
+    @target(os: "linux")
+    fn eventfd_write(fd: i32, v: u64) -> i32 = "eventfd_write";
+}
+
+pub bundle Native = { Sys, Ossl }
+pub bundle Host = { Sys, Ossl, std.sys.Threads }
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind { Config, Listen, Resolve, Dial, Tls, Timeout, Canceled, Protocol, Io }
+
+@derive(Eq, Show)
+pub struct Error { pub kind: ErrorKind, pub text: str }
+
+pub fn Error.new(kind: ErrorKind, move text: str) -> Error { Error { kind, text } }
+
+pub const SECOND: i64 = 1_000_000_000
+priv const NEVER: u64 = std.u64.MAX
+
+@inline priv fn now_ns() -> u64 { std.perf.now_ns() }
+
+/// A monotonic instant `ns` from now; `NEVER` when `ns` is not positive.
+priv fn after(now: u64, ns: i64) -> u64 {
+    if ns <= 0 { return NEVER }
+    let n = ns.to_u64()
+    if n >= NEVER - now { NEVER } else { now + n }
+}
+
+priv const DARWIN: bool = std.os.target() is .MacOs
+priv const AF_UNIX: i32 = 1
+priv const AF_INET: i32 = 2
+priv const AF_INET6: i32 = if DARWIN { 30 } else { 10 }
+priv const SOCK_STREAM: i32 = 1
+priv const SOCK_DGRAM: i32 = 2
+priv const SOCK_SEQPACKET: i32 = 5
+priv const SOL_SOCKET: i32 = if DARWIN { 0xffff } else { 1 }
+priv const SO_REUSEADDR: i32 = if DARWIN { 4 } else { 2 }
+priv const SO_KEEPALIVE: i32 = if DARWIN { 8 } else { 9 }
+priv const SO_ERROR: i32 = if DARWIN { 0x1007 } else { 4 }
+priv const SO_NOSIGPIPE: i32 = 0x1022
+priv const IPPROTO_TCP: i32 = 6
+priv const IPPROTO_UDP: i32 = 17
+priv const TCP_NODELAY: i32 = 1
+priv const TCP_KEEPIDLE: i32 = if DARWIN { 0x10 } else { 4 }
+priv const TCP_KEEPINTVL: i32 = if DARWIN { 0x101 } else { 5 }
+priv const TCP_KEEPCNT: i32 = if DARWIN { 0x102 } else { 6 }
+priv const TCP_USER_TIMEOUT: i32 = 18
+priv const IPPROTO_IPV6: i32 = 41
+priv const IPV6_V6ONLY: i32 = if DARWIN { 27 } else { 26 }
+priv const MSG_NOSIGNAL: i32 = if DARWIN { 0 } else { 0x4000 }
+priv const O_NONBLOCK: i32 = if DARWIN { 4 } else { 0x800 }
+
+priv fn sys_error_text(code: i32) -> str {
+    if DARWIN {
+        return match code {
+            1 => "operation not permitted", 2 => "no such file or directory", 4 => "interrupted system call",
+            5 => "input/output error", 9 => "bad file descriptor", 12 => "cannot allocate memory",
+            13 => "permission denied", 14 => "bad address", 17 => "file exists", 20 => "not a directory",
+            21 => "is a directory", 22 => "invalid argument", 23 => "too many open files in system",
+            24 => "too many open files", 28 => "no space left on device", 30 => "read-only file system",
+            32 => "broken pipe", 35 => "resource temporarily unavailable", 36 => "operation now in progress",
+            38 => "socket operation on non-socket", 40 => "message too long",
+            41 => "protocol wrong type for socket", 42 => "protocol not available",
+            43 => "protocol not supported", 45 => "operation not supported",
+            47 => "address family not supported by protocol family", 48 => "address already in use",
+            49 => "can't assign requested address", 50 => "network is down", 51 => "network is unreachable",
+            52 => "network dropped connection on reset", 53 => "software caused connection abort",
+            54 => "connection reset by peer", 55 => "no buffer space available",
+            56 => "socket is already connected", 57 => "socket is not connected",
+            58 => "can't send after socket shutdown", 60 => "operation timed out", 61 => "connection refused",
+            62 => "too many levels of symbolic links", 63 => "file name too long", 64 => "host is down",
+            65 => "no route to host", 102 => "operation not supported on socket",
+            _ => "errno $code",
+        }
+    }
+    match code {
+        1 => "operation not permitted", 2 => "no such file or directory", 4 => "interrupted system call",
+        5 => "input/output error", 9 => "bad file descriptor", 11 => "resource temporarily unavailable",
+        12 => "cannot allocate memory", 13 => "permission denied", 14 => "bad address", 17 => "file exists",
+        20 => "not a directory", 21 => "is a directory", 22 => "invalid argument",
+        23 => "too many open files in system", 24 => "too many open files", 28 => "no space left on device",
+        30 => "read-only file system", 32 => "broken pipe", 36 => "file name too long",
+        88 => "socket operation on non-socket", 90 => "message too long",
+        93 => "protocol not supported", 95 => "operation not supported",
+        97 => "address family not supported by protocol", 98 => "address already in use",
+        99 => "cannot assign requested address", 100 => "network is down", 101 => "network is unreachable",
+        103 => "software caused connection abort", 104 => "connection reset by peer",
+        105 => "no buffer space available", 106 => "transport endpoint is already connected",
+        107 => "transport endpoint is not connected", 110 => "connection timed out",
+        111 => "connection refused", 112 => "host is down", 113 => "no route to host",
+        115 => "operation now in progress",
+        _ => "errno $code",
+    }
+}
+
+/// One resolved endpoint in kernel form.
+@derive(Copy)
+priv struct Endpoint { sa: SockAddr, len: u32, family: i32 }
+
+priv fn endpoint_ip4(octets: [u8; 4], port: u16) -> Endpoint {
+    let b: [u8; 128] = [0; 128]
+    if DARWIN { b[0] = 16; b[1] = AF_INET.to_u8() } else { b[0] = AF_INET.to_u8() }
+    b[2] = (port >> 8).to_u8()
+    b[3] = (port & 0xff).to_u8()
+    for i: u64 in 0..4 { b[4 + i] = octets[i] }
+    Endpoint { sa: SockAddr { b }, len: 16, family: AF_INET }
+}
+
+priv fn endpoint_ip6(octets: [u8; 16], port: u16, scope_id: u32) -> Endpoint {
+    let b: [u8; 128] = [0; 128]
+    if DARWIN { b[0] = 28; b[1] = AF_INET6.to_u8() } else { b[0] = AF_INET6.to_u8() }
+    b[2] = (port >> 8).to_u8()
+    b[3] = (port & 0xff).to_u8()
+    for i: u64 in 0..16 { b[8 + i] = octets[i] }
+    for i: u64 in 0..4 { b[24 + i] = ((scope_id >> (8 * i.to_u32())) & 0xff).to_u8() }
+    Endpoint { sa: SockAddr { b }, len: 28, family: AF_INET6 }
+}
+
+priv fn endpoint_unix(path: str) -> Option<Endpoint> {
+    let p: [u8] = path
+    // sun_path holds 104 bytes on Darwin and 108 on Linux, with a terminating NUL.
+    let room: u64 = if DARWIN { 104 } else { 108 }
+    if p.len() >= room { return .None }
+    let b: [u8; 128] = [0; 128]
+    let len: u32 = p.len().to_u32() + 3
+    if DARWIN { b[0] = len.to_u8(); b[1] = AF_UNIX.to_u8() } else { b[0] = AF_UNIX.to_u8() }
+    for i in 0..p.len() { b[2 + i] = p[i] }
+    if !DARWIN && p.len() > 0 && p[0] == '@' {
+        b[2] = 0
+        return .Some(Endpoint { sa: SockAddr { b }, len: len - 1, family: AF_UNIX })
+    }
+    .Some(Endpoint { sa: SockAddr { b }, len, family: AF_UNIX })
+}
+
+/// The text of a kernel address the way Go prints it, plus its bare IP and port.
+priv struct AddrText { text: str, ip: str, port: u16, network: str }
+
+priv fn sockaddr_text(sa: SockAddr, len: u32) -> AddrText {
+    let family: i32 = if DARWIN { sa.b[1].to_i32() } else { sa.b[0].to_i32() | (sa.b[1].to_i32() << 8) }
+    let port: u16 = (sa.b[2].to_u16() << 8) | sa.b[3].to_u16()
+    if family == AF_INET && len >= 16 {
+        let ip = std.sys.format_ipv4([sa.b[4], sa.b[5], sa.b[6], sa.b[7]])
+        return AddrText { text: "$ip:$port", ip, port, network: "tcp" }
+    }
+    if family == AF_INET6 && len >= 28 {
+        let mapped = true
+        for i: u64 in 0..10 { if sa.b[8 + i] != 0 { mapped = false } }
+        if mapped && sa.b[18] == 0xff && sa.b[19] == 0xff {
+            let ip = std.sys.format_ipv4([sa.b[20], sa.b[21], sa.b[22], sa.b[23]])
+            return AddrText { text: "$ip:$port", ip, port, network: "tcp" }
+        }
+        let o: [u8; 16] = [0; 16]
+        for i: u64 in 0..16 { o[i] = sa.b[8 + i] }
+        let ip = std.sys.format_ipv6(o)
+        return AddrText { text: "[$ip]:$port", ip, port, network: "tcp" }
+    }
+    let end: u64 = std.num.min<u64>(len.to_u64(), 128)
+    let stop: u64 = 2
+    while stop < end && (sa.b[stop] != 0 || (stop == 2 && !DARWIN)) { stop += 1 }
+    let name: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 2..stop { name.push_byte(if i == 2 && sa.b[i] == 0 { '@' } else { sa.b[i] }) }
+    let text = std.text.from_utf8_lossy(name.view_of())
+    AddrText { text: if text.is_empty() { "@" } else { text }, ip: "", port: 0, network: "unix" }
+}
+
+priv fn set_nonblocking(fd: i32) needs { Sys } fails { std.os.Errno } {
+    let flags = Sys.fcntl(fd, 3, 0)?
+    let _ = Sys.fcntl(fd, 4, flags | O_NONBLOCK)?
+    let _ = Sys.fcntl(fd, 2, 1)?
+}
+
+priv fn set_option(fd: i32, level: i32, name: i32, value: i32) needs { Sys } {
+    let _ = Sys.setsockopt(fd, level, name, CInt { n: value }, 4) catch { _ => -1 }
+}
+
+/// A new stream socket that neither blocks nor raises SIGPIPE. Sockets accepted from it inherit the
+/// second; it cannot be set on them, because macOS refuses options once the peer has gone.
+priv fn open_socket(family: i32, kind: i32, mut fd: i32) needs { Sys } fails { std.os.Errno } {
+    fd = Sys.socket(family, kind, 0)?
+    if DARWIN { let _ = Sys.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, CInt { n: 1 }, 4)? }
+    set_nonblocking(fd)?
+}
+
+/// Where a socket cannot be told to keep SIGPIPE to itself, writes by OpenSSL need it ignored.
+priv fn quiet_pipes() needs { Sys } { if !DARWIN { let _ = Sys.signal(13, 1) } }
+
+/// The options Go sets on every stream socket it accepts or dials.
+priv fn stream_defaults(fd: i32, unix: bool) needs { Sys } {
+    if unix { return }
+    set_option(fd, IPPROTO_TCP, TCP_NODELAY, 1)
+    set_option(fd, SOL_SOCKET, SO_KEEPALIVE, 1)
+    set_option(fd, IPPROTO_TCP, TCP_KEEPIDLE, 15)
+    set_option(fd, IPPROTO_TCP, TCP_KEEPINTVL, 15)
+    set_option(fd, IPPROTO_TCP, TCP_KEEPCNT, 9)
+}
+
+/// What one non-blocking read or write did.
+@derive(Copy)
+priv enum Flow { Moved { n: u64 }, Blocked, Ended, Failed { code: i32 } }
+
+@inline
+priv fn sock_read(fd: i32, mut buf: [u8]) -> Flow needs { Sys } {
+    let n: i64 = try { Sys.recv(fd, mut buf, 0)? } catch {
+        std.os.Errno { code } => return if code == std.os.EAGAIN || code == std.os.EINTR { .Blocked } else { .Failed { code } }
+    }
+    if n == 0 { .Ended } else { .Moved { n: n.to_u64() } }
+}
+
+/// The most bytes of one read and of one write: `read_buffer_size` and `write_buffer_size`.
+@derive(Copy)
+priv struct Steps { read: u64, write: u64 }
+
+/// The two settings, where 0 leaves the choice here. A read asks for `least` bytes: in a server for
+/// a whole HTTP/2 frame, as Go does, which reads past a buffer that is smaller than what it wants.
+priv fn steps_of(read: i64, write: i64, least: u64) -> Steps {
+    Steps {
+        read: if read <= 0 { READ_STEP } else { std.num.clamp<u64>(read.to_u64(), least, 8_388_608) },
+        write: if write <= 0 { std.u64.MAX } else { write.to_u64() },
+    }
+}
+
+@inline
+priv fn first_of(all: [u8], most: u64) -> [u8] from { all } { if all.len > most { all[0..most] } else { all } }
+
+@inline
+priv fn sock_write(fd: i32, buf: [u8]) -> Flow needs { Sys } {
+    let n: i64 = try { Sys.send(fd, buf, MSG_NOSIGNAL)? } catch {
+        std.os.Errno { code } => return if code == std.os.EAGAIN || code == std.os.EINTR { .Blocked } else { .Failed { code } }
+    }
+    .Moved { n: n.to_u64() }
+}
+
+/// Waits for one descriptor. Returns false when `deadline` passes first.
+priv fn wait_fd(fd: i32, write: bool, deadline: u64) -> bool needs { Sys } {
+    loop {
+        let now = now_ns()
+        if now >= deadline { break false }
+        let left = std.num.min<u64>((deadline - now) / 1_000_000 + 1, 60_000)
+        let p: [PollFd; 1] = [PollFd { fd, events: if write { 4 } else { 1 }, revents: 0 }]
+        let n = Sys.poll(mut p, 1, left.to_i32()) catch { _ => 0 }
+        if n > 0 { break true }
+        continue
+    }
+}
+
+// ---- readiness queue ----
+
+@derive(Copy)
+priv struct Event { token: u64, read: bool, write: bool, hangup: bool }
+
+priv const WAKE_TOKEN: u64 = std.u64.MAX
+
+/// kqueue or epoll. Connections are registered once, edge-triggered, for both directions.
+priv struct Queue { fd: i32, wake_fd: i32, words: u64, batch: KevBatch, ebatch: EpollBatch }
+
+priv fn kev(ident: u64, filter: i16, flags: u16, fflags: u32, udata: u64) -> Kev {
+    Kev { ident, filter, flags, fflags, data: 0, udata, ext: [0, 0] }
+}
+
+priv const EVFILT_READ: i16 = -1
+priv const EVFILT_WRITE: i16 = -2
+priv const EVFILT_USER: i16 = -10
+priv const EV_ADD: u16 = 1
+priv const EV_DELETE: u16 = 2
+priv const EV_CLEAR: u16 = 0x20
+priv const EV_EOF: u16 = 0x8000
+priv const EV_ERROR: u16 = 0x4000
+priv const NOTE_TRIGGER: u32 = 0x0100_0000
+/// `struct epoll_event` is packed on x86-64 only.
+@inline priv fn epoll_words() -> u64 { if std.os.host_cpu() is std.os.CpuArch.X86_64 { 3 } else { 4 } }
+
+pub fn Queue.open() -> Queue needs { Sys } fails { std.os.Errno } {
+    let q = Queue {
+        fd: -1, wake_fd: -1, words: 4,
+        batch: KevBatch { items: [kev(0, 0, 0, 0, 0); 128] },
+        ebatch: EpollBatch { w: [0; 512] },
+    }
+    if std.os.target() is .MacOs {
+        q.fd = Sys.kqueue()?
+        q.wake_fd = q.fd
+        let _ = Sys.fcntl(q.fd, 2, 1)?
+        let _ = Sys.kevent_one(q.fd, kev(0, EVFILT_USER, EV_ADD | EV_CLEAR, 0, WAKE_TOKEN), 1, .None, 0, 0, .None)?
+    }
+    if std.os.target() is .Linux {
+        q.words = epoll_words()
+        q.fd = Sys.epoll_create1(0x80000)?
+        q.wake_fd = Sys.eventfd(0, 0x80800)?
+        epoll_set(q.fd, 1, q.wake_fd, 0x8000_0001, WAKE_TOKEN)?
+    }
+    q
+}
+
+priv fn epoll_set(ep: i32, op: i32, fd: i32, events: u32, token: u64) needs { Sys } fails { std.os.Errno } {
+    let b = EpollBatch { w: [0; 512] }
+    b.w[0] = events
+    let at: u64 = epoll_words() - 2
+    b.w[at] = (token & 0xffff_ffff).to_u32()
+    b.w[at + 1] = (token >> 32).to_u32()
+    if std.os.target() is .Linux { let _ = Sys.epoll_ctl(ep, op, fd, b)? }
+}
+
+/// The same kernel queue with its own event buffer, for the thread that waits on it.
+pub fn Queue.reopen(q: Queue) -> Queue {
+    Queue { fd: q.fd, wake_fd: q.wake_fd, words: q.words, batch: KevBatch { items: [kev(0, 0, 0, 0, 0); 128] }, ebatch: EpollBatch { w: [0; 512] } }
+}
+
+pub fn Queue.close(q: Queue) needs { Sys } {
+    if q.wake_fd != q.fd && q.wake_fd >= 0 { let _ = Sys.close(q.wake_fd) }
+    if q.fd >= 0 { let _ = Sys.close(q.fd) }
+}
+
+/// Registers a connection for both directions.
+pub fn Queue.add(q: Queue, fd: i32, token: u64) needs { Sys } fails { std.os.Errno } {
+    if std.os.target() is .MacOs {
+        let _ = Sys.kevent_one(q.fd, kev(fd.to_u64(), EVFILT_READ, EV_ADD | EV_CLEAR, 0, token), 1, .None, 0, 0, .None)?
+        let _ = Sys.kevent_one(q.fd, kev(fd.to_u64(), EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, token), 1, .None, 0, 0, .None)?
+    }
+    if std.os.target() is .Linux { epoll_set(q.fd, 1, fd, 0x8000_2005, token)? }
+}
+
+/// Registers a listener, level-triggered so a partly drained backlog reports again.
+pub fn Queue.add_listener(q: Queue, fd: i32, token: u64) needs { Sys } fails { std.os.Errno } {
+    if std.os.target() is .MacOs {
+        let _ = Sys.kevent_one(q.fd, kev(fd.to_u64(), EVFILT_READ, EV_ADD, 0, token), 1, .None, 0, 0, .None)?
+    }
+    if std.os.target() is .Linux { epoll_set(q.fd, 1, fd, 1, token)? }
+}
+
+pub fn Queue.remove(q: Queue, fd: i32) needs { Sys } {
+    if std.os.target() is .MacOs {
+        let _ = Sys.kevent_one(q.fd, kev(fd.to_u64(), EVFILT_READ, EV_DELETE, 0, 0), 1, .None, 0, 0, .None) catch { _ => 0 }
+    }
+    if std.os.target() is .Linux { epoll_set(q.fd, 2, fd, 0, 0) catch { _ => () } }
+}
+
+/// Fills `out` with ready events, waiting until `deadline` at most.
+pub fn Queue.wait(mut q: Queue, mut out: Vec<Event>, deadline: u64) needs { Sys } {
+    out.clear()
+    let now = now_ns()
+    let left: u64 = if deadline <= now { 0 } else { std.num.min<u64>(deadline - now, 3_600_000_000_000) }
+    if std.os.target() is .MacOs {
+        let ts = TimeSpec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }
+        let n = Sys.kevent_wait(q.fd, .None, 0, mut q.batch, 128, 0, .Some(ts)) catch { _ => 0 }
+        for i in 0..std.num.max(n, 0).to_u64() {
+            let k = q.batch.items[i]
+            let eof = k.flags & EV_EOF != 0
+            out.push(Event {
+                token: k.udata, read: k.filter == EVFILT_READ, write: k.filter == EVFILT_WRITE,
+                hangup: eof || k.flags & EV_ERROR != 0,
+            })
+        }
+    }
+    if std.os.target() is .Linux {
+        let ms = if left == 0 { 0 } else { std.num.min<u64>(left / 1_000_000 + 1, 3_600_000).to_i32() }
+        let n = Sys.epoll_wait(q.fd, mut q.ebatch, 128, ms) catch { _ => 0 }
+        for i in 0..std.num.max(n, 0).to_u64() {
+            let at = i * q.words
+            let bits = q.ebatch.w[at]
+            let d = at + q.words - 2
+            let token = q.ebatch.w[d].to_u64() | (q.ebatch.w[d + 1].to_u64() << 32)
+            out.push(Event { token, read: bits & 0x2001 != 0, write: bits & 4 != 0, hangup: bits & 0x2018 != 0 })
+        }
+    }
+}
+
+/// Wakes a queue from another thread. Copyable: the queue outlives every user by protocol.
+@derive(Copy)
+priv struct Waker { fd: i32 }
+
+pub fn Queue.waker(q: Queue) -> Waker { Waker { fd: q.wake_fd } }
+
+pub fn Waker.wake(w: Waker) needs { Sys } {
+    if w.fd < 0 { return }
+    if std.os.target() is .MacOs {
+        let _ = Sys.kevent_one(w.fd, kev(0, EVFILT_USER, 0, NOTE_TRIGGER, WAKE_TOKEN), 1, .None, 0, 0, .None) catch { _ => 0 }
+    }
+    if std.os.target() is .Linux { let _ = Sys.eventfd_write(w.fd, 1) }
+}
+
+/// `os.ReadFile`, with the text of `fs.PathError` on failure.
+priv fn read_file(path: str) -> Vec<u8> needs { Sys } fails { Error } {
+    let name = c_text(path)
+    let fd: i32 = try { Sys.open(name, 0, 0)? } catch {
+        std.os.Errno { code } => fail Error { kind: .Io, text: "open $path: ${sys_error_text(code)}" }
+    }
+    let out: Vec<u8> = Vec.new()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.zeroed(65_536)
+    loop {
+        let n: i64 = try { Sys.read(fd, mut chunk.slice_mut(0, 65_536))? } catch {
+            std.os.Errno { code } => {
+                let _ = Sys.close(fd)
+                fail Error { kind: .Io, text: "read $path: ${sys_error_text(code)}" }
+            }
+        }
+        if n <= 0 { break }
+        out.push_bytes(chunk.view_range(0, n.to_u64()))
+        continue
+    }
+    let _ = Sys.close(fd)
+    out
+}

@@ -1,0 +1,562 @@
+/// The resource that every signal of the collector's own telemetry carries, and the detectors of
+/// `service.telemetry.resource.detection/development` that can add to it.
+namespace otelcol.run
+
+/// An attribute of the resource: how the log shows it, how a metric label does, and its value as
+/// JSON. A whole number that is a float in Go ends in `.0` there.
+pub struct Fact { pub name: str, pub shown: str, pub label: str, pub json: str }
+
+fn Fact.text(name: str, value: str) -> Fact {
+    Fact { name: name.clone(), shown: value.clone(), label: value.clone(), json: quoted_json(value) }
+}
+
+/// Go flattens lists to text in the second of the two resources it builds.
+fn Fact.list(name: str, items: Vec<str>) -> Fact {
+    let label = "[${std.text.join(items, " ")}]"
+    Fact { name: name.clone(), shown: "[${std.text.join([quoted_json(x) for x in items], ",")}]", json: quoted_json(label), label }
+}
+
+fn Fact.whole(name: str, n: i64) -> Fact { Fact { name: name.clone(), shown: "$n", label: "$n", json: "$n" } }
+
+/// A configured value.
+fn Fact.of(name: str, a: otelcol.conf.Any) -> Fact {
+    match a {
+        .Expanded { original, .. } => Fact.text(name, original),
+        .Bool(_) | .Int(_) | .Int64(_) => {
+            let t = a.format()
+            Fact { name: name.clone(), shown: t.clone(), label: t.clone(), json: move t }
+        },
+        .Float(x) => {
+            let t = otelcol.conf.json_float(x)
+            Fact { name: name.clone(), shown: t.clone(), label: otelcol.conf.float_v(x), json: if t.contains(".") || t.contains("e") { move t } else { "$t.0" } }
+        },
+        _ => Fact.text(name, a.format()),
+    }
+}
+
+fn put_fact(mut list: Vec<Fact>, move f: Fact) {
+    let at = list.find_index({ x => x.name == f.name })
+    if at is .Some(i) { list[i] = move f } else { list.push(move f) }
+}
+
+/// The attributes of the collector's resource, sorted by name.
+pub fn resource_of(s: otelcol.conf.Schema, t: otelcol.conf.Cfg) -> Vec<Fact> needs { Sys, otelcol.conf.Sources } fails { Failure } {
+    let out: Vec<Fact> = []
+    if s.has(t, "Resource.DetectionDevelopment") { out = detected(s, s.at(t, "Resource.DetectionDevelopment"))? }
+    let listed = s.text(t, "Resource.Resource.AttributesList").to_owned()
+    for pair in std.text.split(listed, ",") {
+        let eq = pair.find("=") ?? pair.len()
+        if eq < pair.len() {
+            let key = otelcol.conf.trim_space(otelcol.conf.cut(pair, 0, eq))
+            put_fact(mut out, Fact.text(key, otelcol.conf.trim_space(otelcol.conf.cut(pair, eq + 1, pair.len()))))
+        }
+    }
+    let legacy = s.encode(s.at(t, "Resource.LegacyAttributes"), true)
+    let dropped: Vec<str> = []
+    if legacy is .Map { items, .. } { for e in items { if e.val.is_nil() { dropped.push(e.key.clone()) } } }
+    for d in [("service.name", "otelcorecol"), ("service.version", VERSION), ("service.instance.id", new_uuid())] {
+        if !dropped.contains(d.0) { put_fact(mut out, Fact.text(d.0, d.1)) }
+    }
+    if legacy is .Map { items, .. } {
+        for e in items { if !e.val.is_nil() { put_fact(mut out, Fact.of(e.key, e.val)) } }
+    }
+    for a in s.at(t, "Resource.Resource.Attributes").kids { put_fact(mut out, Fact.of(s.text(a, "Name").to_owned(), s.encode(s.at(a, "Value"), true))) }
+    out.sort_by({ a, b => a.name.cmp(b.name) })
+    out
+}
+
+/// A line of Go's standard logger, which complains about the resource before there is a log.
+fn grumble(text: str) needs { Host, std.os.Libc } {
+    let t = iso8601(wall_ns())
+    write_fd(2, "${std.text.replace(otelcol.conf.cut(t, 0, 10), "-", "/")} ${otelcol.conf.cut(t, 11, 19)} $text\n")
+}
+
+/// What the detectors find, under what the SDK always knows.
+fn detected(s: otelcol.conf.Schema, c: otelcol.conf.Cfg) -> Vec<Fact> needs { Sys, otelcol.conf.Sources } fails { Failure } {
+    let all: Vec<Fact> = []
+    let bad: Vec<str> = []
+    for d in s.at(c, "Detectors").kids {
+        if s.has(d, "AWSECS") { try { detect_ecs(mut all)? } catch { Failure { text } => bad.push(text) } }
+        if s.has(d, "AWSEKS") { try { detect_eks(mut all)? } catch { Failure { text } => bad.push(text) } }
+        if s.has(d, "GCP") { try { detect_gcp(mut all)? } catch { Failure { text } => bad.push(text) } }
+        if s.has(d, "AWSEC2") { try { detect_ec2(mut all)? } catch { Failure { text } => bad.push(text) } }
+        if s.has(d, "AWSLambda") { detect_lambda(mut all) }
+        if s.has(d, "AzureVM") { detect_azure(mut all) }
+        if s.has(d, "Container") { detect_container(mut all) }
+        if s.has(d, "Host") { detect_host(mut all) }
+        if s.has(d, "Process") { detect_process(mut all) }
+        if s.has(d, "Service") {
+            put_fact(mut all, Fact.text("service.name", otelcol.conf.Sources.env("OTEL_SERVICE_NAME") ?? unknown_service()))
+            put_fact(mut all, Fact.text("service.instance.id", new_uuid()))
+        }
+    }
+    if bad.len() > 0 { fail Failure { text: "error detecting resource: ${std.text.join(bad, "\n")}" } }
+    let (only, without): (Vec<str>, Vec<str>) = if s.has(c, "Attributes") { chosen(s, s.at(c, "Attributes"))? } else { ([], []) }
+    let out: Vec<Fact> = [f.clone() for f in all if (only.len() == 0 || only.contains(f.name)) && !without.contains(f.name)]
+    put_fact(mut out, Fact.text("service.name", unknown_service()))
+    for pair in std.text.split(otelcol.conf.trim_space(otelcol.conf.Sources.env("OTEL_RESOURCE_ATTRIBUTES") ?? ""), ",") {
+        let eq = pair.find("=") ?? pair.len()
+        if eq == pair.len() { continue }
+        put_fact(mut out, Fact.text(otelcol.conf.trim_space(otelcol.conf.cut(pair, 0, eq)), unescape_percent(otelcol.conf.trim_space(otelcol.conf.cut(pair, eq + 1, pair.len())))))
+    }
+    let name = otelcol.conf.trim_space(otelcol.conf.Sources.env("OTEL_SERVICE_NAME") ?? "")
+    if name != "" { put_fact(mut out, Fact.text("service.name", name)) }
+    for x in [("language", "blood"), ("name", "opentelemetry"), ("version", VERSION)] { put_fact(mut out, Fact.text("telemetry.sdk.${x.0}", x.1)) }
+    out
+}
+
+/// Whether the environment lists attributes that Go complains about.
+pub fn check_environment() needs { Host, std.os.Libc, otelcol.conf.Sources } {
+    let listed = otelcol.conf.trim_space(otelcol.conf.Sources.env("OTEL_RESOURCE_ATTRIBUTES") ?? "")
+    if listed == "" { return }
+    let bad = false
+    for pair in std.text.split(listed, ",") { if !pair.contains("=") { bad = true } }
+    if bad { grumble("error detecting resource: partial resource: missing value") }
+}
+
+fn base_name(path: str) -> str {
+    let at = path.rfind("/") ?? path.len()
+    if at == path.len() { path.clone() } else { otelcol.conf.cut(path, at + 1, path.len()) }
+}
+
+fn unknown_service() -> str needs { Host, otelcol.conf.Sources } { "unknown_service:${base_name(program().0)}" }
+
+fn lines_of(path: str) -> Vec<str> needs { otelcol.conf.Sources } {
+    let text: Option<str> = try otelcol.conf.Sources.file(path)
+    [l.clone() for l in std.text.split(text ?? "", "\n")]
+}
+
+fn detect_container(mut all: Vec<Fact>) needs { otelcol.conf.Sources } {
+    for l in lines_of("/proc/self/cgroup") {
+        let id = container_in(l)
+        if id != "" {
+            put_fact(mut all, Fact.text("container.id", id))
+            return
+        }
+    }
+}
+
+/// `^.*/(?:.*[-:])?([0-9a-f]+)(?:\.|\s*$)` on a line of a cgroup file.
+fn container_in(line: str) -> str {
+    let slash = line.rfind("/") ?? line.len()
+    if slash == line.len() { return "" }
+    let last = otelcol.conf.trim_space(otelcol.conf.cut(line, slash + 1, line.len()))
+    let end = last.find(".") ?? last.len()
+    let from = end
+    while from > 0 && hex_digit(last.byte(from - 1)) is .Some(_) && !(last.byte(from - 1) >= 'A' && last.byte(from - 1) <= 'F') { from -= 1 }
+    if from == end || from > 0 && last.byte(from - 1) != '-' && last.byte(from - 1) != ':' { return "" }
+    otelcol.conf.cut(last, from, end)
+}
+
+fn detect_host(mut all: Vec<Fact>) needs { Host, otelcol.conf.Sources } {
+    let u = uname()
+    put_fact(mut all, Fact.text("host.name", u[1]))
+    put_fact(mut all, Fact.text("os.type", if MACOS { "darwin" } else { "linux" }))
+    let kernel = std.text.join(u, " ")
+    let release = if MACOS { macos_release() } else { linux_release() }
+    put_fact(mut all, Fact.text("os.description", if release == "" { kernel } else { "$release ($kernel)" }))
+}
+
+fn macos_release() -> str needs { otelcol.conf.Sources } {
+    let found: Vec<str> = ["", "", ""]
+    let key = ""
+    for l in lines_of("/System/Library/CoreServices/SystemVersion.plist") {
+        let line = otelcol.conf.trim_space(l)
+        if line.starts_with("<key>") && line.ends_with("</key>") { key = otelcol.conf.cut(line, 5, line.len() - 6) }
+        if line.starts_with("<string>") && line.ends_with("</string>") {
+            let value = otelcol.conf.cut(line, 8, line.len() - 9)
+            match key {
+                "ProductName" => found[0] = move value,
+                "ProductVersion" => found[1] = move value,
+                "ProductBuildVersion" => found[2] = move value,
+                _ => (),
+            }
+        }
+    }
+    if found.contains("") { "" } else { "${found[0]} ${found[1]} (${found[2]})" }
+}
+
+fn linux_release() -> str needs { otelcol.conf.Sources } {
+    let lines = lines_of("/etc/os-release")
+    if lines.len() < 2 { lines = lines_of("/usr/lib/os-release") }
+    let (name, version) = (release_value(lines, "NAME"), release_value(lines, "VERSION"))
+    if version == "" { version = release_value(lines, "VERSION_ID") }
+    if name != "" && version != "" { "$name $version" } else { release_value(lines, "PRETTY_NAME") }
+}
+
+fn release_value(lines: [str], name: str) -> str {
+    let out = ""
+    for l in lines {
+        let line = otelcol.conf.trim_space(l)
+        if line == "" || line.starts_with("#") { continue }
+        let eq = line.find("=") ?? line.len()
+        if eq == line.len() || otelcol.conf.trim_space(otelcol.conf.cut(line, 0, eq)) != name { continue }
+        let v = otelcol.conf.trim_space(otelcol.conf.cut(line, eq + 1, line.len()))
+        if v.len() >= 2 && (v.byte(0) == '"' || v.byte(0) == 39) && v.byte(0) == v.byte(v.len() - 1) { v = otelcol.conf.cut(v, 1, v.len() - 1) }
+        out = ""
+        let i: u64 = 0
+        while i < v.len() {
+            if v.byte(i) == 92 && i + 1 < v.len() && [36u8, 34, 39, 92, 96].any({ c => c == v.byte(i + 1) }) { i += 1 }
+            out.push(otelcol.conf.cut(v, i, i + 1))
+            i += 1
+        }
+    }
+    out
+}
+
+fn detect_process(mut all: Vec<Fact>) needs { Host, otelcol.conf.Sources } {
+    let (path, args) = program()
+    put_fact(mut all, Fact.whole("process.pid", Host.getpid().to_i64()))
+    put_fact(mut all, Fact.text("process.executable.name", base_name(if args.len() > 0 { args[0] } else { path })))
+    put_fact(mut all, Fact.text("process.executable.path", path))
+    put_fact(mut all, Fact.list("process.command_args", args))
+    put_fact(mut all, Fact.text("process.owner", user_name()))
+    put_fact(mut all, Fact.text("process.runtime.name", "blood"))
+    put_fact(mut all, Fact.text("process.runtime.version", "0.0.25"))
+    put_fact(mut all, Fact.text("process.runtime.description", "blood version 0.0.25 ${if MACOS { "darwin" } else { "linux" }}/${uname()[4]}"))
+}
+
+fn detect_lambda(mut all: Vec<Fact>) needs { otelcol.conf.Sources } {
+    let name = otelcol.conf.Sources.env("AWS_LAMBDA_FUNCTION_NAME") ?? ""
+    if name == "" { return }
+    for x in [("cloud.provider", "aws"), ("cloud.platform", "aws_lambda"), ("faas.name", name)] { put_fact(mut all, Fact.text(x.0, x.1)) }
+    for x in [("AWS_REGION", "cloud.region"), ("AWS_LAMBDA_FUNCTION_VERSION", "faas.version"), ("AWS_LAMBDA_LOG_STREAM_NAME", "faas.instance")] {
+        if otelcol.conf.Sources.env(x.0) is .Some(v) { put_fact(mut all, Fact.text(x.1, v)) }
+    }
+    for x in [("AWS_LAMBDA_LOG_STREAM_NAME", "aws.log.stream.names"), ("AWS_LAMBDA_LOG_GROUP_NAME", "aws.log.group.names")] {
+        if otelcol.conf.Sources.env(x.0) is .Some(v) { put_fact(mut all, Fact.list(x.1, [v.clone()])) }
+    }
+    let size: Option<i64> = try std.num.parse_i64(otelcol.conf.Sources.env("AWS_LAMBDA_FUNCTION_MEMORY_SIZE") ?? "")
+    if size is .Some(n) { put_fact(mut all, Fact.whole("faas.max_memory", n * 1_048_576)) }
+}
+
+/// What a service said, or why it said nothing.
+priv struct Answer { status: u32 = 0, text: str = "", google: bool = false, error: str = "" }
+
+fn ask_with(method: str, url: str, headers: Vec<wire.Header>, c: wire.HttpClientConfig) -> Answer needs { Sys } {
+    let opened = try wire.HttpClient.open(c)
+    match move opened {
+        .Err(e) => Answer { error: e.text.clone() },
+        .Ok(client) => {
+            let out = wire.HttpResponse.new()
+            let sent = try client.send(wire.HttpRequest { method: method.clone(), url: url.clone(), headers: headers.clone(), body: "" }, mut out)
+            wire.HttpClient.close(move client)
+            match sent {
+                .Err(e) => Answer { error: e.text.clone() },
+                .Ok(_) => Answer { status: out.status, text: std.text.from_utf8_lossy(out.body), google: out.headers.get("Metadata-Flavor") == .Some("Google") },
+            }
+        },
+    }
+}
+
+/// The body a metadata service answers with, or none when it does not answer with 200.
+fn ask(method: str, url: str, headers: Vec<wire.Header>, limit: i64) -> Option<str> needs { Sys } {
+    let a = ask_with(method, url, headers, wire.HttpClientConfig { timeout: limit })
+    if a.status == 200 { .Some(a.text.clone()) } else { .None }
+}
+
+fn document(text: str) -> otelcol.conf.Any {
+    let v: Option<otelcol.conf.Any> = try otelcol.conf.load_yaml(text)
+    v ?? .Nil
+}
+
+/// A text at a path of member names in a JSON document; empty when there is none.
+fn member(a: otelcol.conf.Any, path: str) -> str {
+    let dot = path.find("/") ?? path.len()
+    match a.get(otelcol.conf.cut(path, 0, dot)) {
+        .Some(x) => if dot < path.len() { member(x, otelcol.conf.cut(path, dot + 1, path.len())) } else if x is .Str(t) { t.clone() } else if x.is_nil() { "" } else { x.format() },
+        .None => "",
+    }
+}
+
+fn detect_ec2(mut all: Vec<Fact>) needs { Sys, otelcol.conf.Sources } fails { Failure } {
+    if std.text.lower(otelcol.conf.Sources.env("AWS_EC2_METADATA_DISABLED") ?? "") == "true" { return }
+    let base = std.text.trim_matches(otelcol.conf.Sources.env("AWS_EC2_METADATA_SERVICE_ENDPOINT") ?? "http://169.254.169.254", "/")
+    let ttl: Vec<wire.Header> = [wire.Header { name: "X-Aws-Ec2-Metadata-Token-Ttl-Seconds", value: "300" }]
+    let token = ask("PUT", "$base/latest/api/token", ttl, 2_000_000_000)
+    let proof: Vec<wire.Header> = []
+    if token is .Some(t) { proof.push(wire.Header { name: "X-Aws-Ec2-Metadata-Token", value: t.clone() }) }
+    let .Some(text) = ask("GET", "$base/latest/dynamic/instance-identity/document", proof, 2_000_000_000) else { return }
+    let d = document(text)
+    for x in [("cloud.provider", "aws"), ("cloud.platform", "aws_ec2")] { put_fact(mut all, Fact.text(x.0, x.1)) }
+    for x in [
+        ("cloud.region", "region"), ("cloud.availability_zone", "availabilityZone"), ("cloud.account.id", "accountId"), ("host.id", "instanceId"),
+        ("host.image.id", "imageId"), ("host.type", "instanceType"),
+    ] { put_fact(mut all, Fact.text(x.0, member(d, x.1))) }
+    let h = ask_with("GET", "$base/latest/meta-data/hostname", proof, wire.HttpClientConfig { timeout: 2_000_000_000 })
+    if h.status != 200 {
+        let why = if h.error != "" { h.error.clone() } else { "http response error StatusCode: ${h.status}, request to EC2 IMDS failed" }
+        fail Failure { text: "partial resource: [\"hostname\": operation error ec2imds: GetMetadata, $why]" }
+    }
+    put_fact(mut all, Fact.text("host.name", h.text))
+}
+
+/// `arn` in full: Go completes short names with the part all of a task's names share.
+fn whole_arn(base: str, kind: str, arn: str) -> str { if base == "" || arn.starts_with("arn:") { arn.clone() } else { "$base:$kind/$arn" } }
+
+/// The answer of the ECS metadata service, whatever its status.
+fn ask_ecs(url: str, what: str) -> otelcol.conf.Any needs { Sys } fails { Failure } {
+    let a = ask_with("GET", url, [], wire.HttpClientConfig { timeout: 10_000_000_000 })
+    if a.error != "" { fail Failure { text: "could not retrieve $what metadata v4: could not send metadata request: ${a.error}" } }
+    let d = document(a.text)
+    if d is .Map { .. } { d } else { fail Failure { text: "could not unmarshal into $what metadata v4: not a JSON object" } }
+}
+
+fn detect_ecs(mut all: Vec<Fact>) needs { Sys, otelcol.conf.Sources } fails { Failure } {
+    let v4 = otelcol.conf.Sources.env("ECS_CONTAINER_METADATA_URI_V4") ?? ""
+    if v4 == "" && (otelcol.conf.Sources.env("ECS_CONTAINER_METADATA_URI") ?? "") == "" { return }
+    let found: Vec<Fact> = []
+    for x in [("cloud.provider", "aws"), ("cloud.platform", "aws_ecs"), ("container.name", uname()[1].clone())] { found.push(Fact.text(x.0, x.1)) }
+    let id = ""
+    for l in lines_of("/proc/self/cgroup") {
+        let last = base_name(l)
+        if id == "" && l.contains("/ecs/") && last.len() == 64 { id = move last }
+    }
+    if v4 != "" {
+        let c = ask_ecs(v4, "container")?
+        let t = ask_ecs("$v4/task", "task")?
+        let (task, arn, cluster) = (member(t, "TaskARN"), member(c, "ContainerARN"), member(t, "Cluster"))
+        let base = ""
+        for x in [task.clone(), arn.clone(), cluster.clone()] { if base == "" && x.contains(":") { base = otelcol.conf.cut(x, 0, x.rfind(":") ?? 0) } }
+        cluster = whole_arn(base, "cluster", cluster)
+        arn = whole_arn(base, "container", arn)
+        task = whole_arn(base, "task", task)
+        let parts: Vec<str> = [p.clone() for p in std.text.split(task, ":")]
+        if parts.len() < 6 { fail Failure { text: "cannot parse region and account ID from the Task's ARN: the ARN does not contain at least 6 segments separated by the ':' character" } }
+        found.push(Fact.text("cloud.region", parts[3]))
+        found.push(Fact.text("cloud.account.id", parts[4]))
+        if member(t, "AvailabilityZone") != "" { found.push(Fact.text("cloud.availability_zone", member(t, "AvailabilityZone"))) }
+        if member(c, "LogDriver") == "awslogs" {
+            let (group, stream) = (member(c, "LogOptions/awslogs-group"), member(c, "LogOptions/awslogs-stream"))
+            let own: Vec<str> = [p.clone() for p in std.text.split(arn, ":")]
+            if group == "" { fail Failure { text: "the ECS Metadata v4 did not return a AwsLogGroup name" } }
+            if stream == "" || own.len() < 6 { fail Failure { text: "the ECS Metadata v4 did not return a AwsLogStream name" } }
+            let place = member(c, "LogOptions/awslogs-region")
+            if place == "" { place = own[3].clone() }
+            let head = "arn:${own[1]}:logs:$place:${own[4]}:log-group:$group"
+            found.push(Fact.list("aws.log.group.names", [group]))
+            found.push(Fact.list("aws.log.group.arns", ["$head:*"]))
+            found.push(Fact.list("aws.log.stream.names", [stream.clone()]))
+            found.push(Fact.list("aws.log.stream.arns", ["$head:log-stream:$stream"]))
+        }
+        for x in [
+            ("cloud.resource_id", arn.clone()), ("aws.ecs.container.arn", arn), ("aws.ecs.cluster.arn", cluster), ("aws.ecs.launchtype", std.text.lower(member(t, "LaunchType"))),
+            ("aws.ecs.task.arn", task), ("aws.ecs.task.family", member(t, "Family")), ("aws.ecs.task.revision", member(t, "Revision")),
+        ] { found.push(Fact.text(x.0, x.1)) }
+        if base_name(parts[5]) != "" { found.push(Fact.text("aws.ecs.task.id", base_name(parts[5]))) }
+        if id == "" { id = member(c, "DockerId") }
+    }
+    if id != "" { found.push(Fact.text("container.id", id)) }
+    for f in move found { put_fact(mut all, move f) }
+}
+
+const SECRETS: str = "/var/run/secrets/kubernetes.io/serviceaccount"
+
+/// The data of a config map of the cluster this runs in.
+fn config_map(host: str, token: str, space: str, name: str) -> otelcol.conf.Any needs { Sys } fails { Failure } {
+    let headers: Vec<wire.Header> = [wire.Header { name: "Accept", value: "application/json" }, wire.Header { name: "Authorization", value: "Bearer $token" }]
+    let c = wire.HttpClientConfig { timeout: 10_000_000_000, tls: wire.TlsClientConfig { common: wire.TlsConfig { ca_file: "$SECRETS/ca.crt" } } }
+    let a = ask_with("GET", "https://$host/api/v1/namespaces/$space/configmaps/$name", headers, c)
+    if a.error != "" { fail Failure { text: "failed to retrieve ConfigMap $space/$name: ${a.error}" } }
+    if a.status < 200 || a.status >= 300 { fail Failure { text: "failed to retrieve ConfigMap $space/$name: unexpected status ${a.status} ${wire.reason(a.status)}" } }
+    let d = document(a.text)
+    if d.get("data") is .Some(x) { return x.to_owned() }
+    .Nil
+}
+
+fn detect_eks(mut all: Vec<Fact>) needs { Sys, otelcol.conf.Sources } fails { Failure } {
+    let (host, port) = (otelcol.conf.Sources.env("KUBERNETES_SERVICE_HOST") ?? "", otelcol.conf.Sources.env("KUBERNETES_SERVICE_PORT") ?? "")
+    if host == "" || port == "" { return }
+    let token = std.text.trim(try { otelcol.conf.Sources.file("$SECRETS/token")? } catch { otelcol.conf.SourceErr { msg } => fail Failure { text: "failed to create config: $msg" } })
+    let at = "${if host.contains(":") { "[$host]" } else { host.clone() }}:$port"
+    if (try otelcol.conf.Sources.file("$SECRETS/ca.crt")).is_err() { return }
+    let auth = try { config_map(at, token, "kube-system", "aws-auth")? } catch { Failure { text } => fail Failure { text: "isEks() error retrieving auth configmap: $text" } }
+    if auth.is_nil() { return }
+    let about = try { config_map(at, token, "amazon-cloudwatch", "cluster-info")? } catch { Failure { text } => fail Failure { text: "getClusterName() error: $text" } }
+    let found: Vec<Fact> = []
+    for x in [("cloud.provider", "aws"), ("cloud.platform", "aws_eks")] { found.push(Fact.text(x.0, x.1)) }
+    let name = member(about, "cluster.name")
+    if name != "" { found.push(Fact.text("k8s.cluster.name", name)) }
+    let groups = try { otelcol.conf.Sources.file("/proc/self/cgroup")? } catch { otelcol.conf.SourceErr { msg } => fail Failure { text: "getContainerID() error: cannot read file with path /proc/self/cgroup: $msg" } }
+    let id = ""
+    for l in std.text.split(groups, "\n") { if id == "" && l.contains("/docker/") && !l.ends_with("/docker/") { id = otelcol.conf.cut(l, if l.len() > 64 { l.len() - 64 } else { 0 }, l.len()) } }
+    if id == "" { fail Failure { text: "getContainerID() error: cannot read containerID from file /proc/self/cgroup" } }
+    found.push(Fact.text("container.id", id))
+    for f in move found { put_fact(mut all, move f) }
+}
+
+/// The metadata service of Google Cloud, and what it could not tell.
+priv struct Google { host: str, bad: Vec<str> }
+
+fn Google.ask(g: Google, path: str) -> Answer needs { Sys } {
+    ask_with("GET", "http://${g.host}/computeMetadata/v1/$path", [wire.Header { name: "Metadata-Flavor", value: "Google" }], wire.HttpClientConfig { timeout: 5_000_000_000 })
+}
+
+/// A value the service must know; empty, with an entry among the errors, when it does not.
+fn Google.get(mut g: Google, path: str) -> str needs { Sys } {
+    let a = g.ask(path)
+    if a.status == 200 { return a.text.clone() }
+    g.bad.push(if a.error != "" { a.error.clone() } else if a.status == 404 { "metadata: GCE metadata ${otelcol.conf.quote(path)} not defined" } else { "compute: Received ${a.status} `${a.text}`" })
+    ""
+}
+
+/// The same, as an attribute, with what stands before the last slash left out where `short`.
+fn Google.add(mut g: Google, mut all: Vec<Fact>, name: str, path: str, short: bool) -> str needs { Sys } {
+    let before_ = g.bad.len()
+    let v = std.text.trim(g.get(path))
+    if g.bad.len() > before_ { return "" }
+    if short { v = base_name(v) }
+    put_fact(mut all, Fact.text(name, v))
+    v
+}
+
+fn Google.add_env(mut g: Google, mut all: Vec<Fact>, name: str, keys: [str]) -> str needs { otelcol.conf.Sources } {
+    for k in keys {
+        if otelcol.conf.Sources.env(k) is .Some(v) {
+            put_fact(mut all, Fact.text(name, v))
+            return v
+        }
+    }
+    g.bad.push("environment variable not found")
+    ""
+}
+
+fn Google.add_zone(mut g: Google, mut all: Vec<Fact>) needs { Sys } {
+    let before_ = g.bad.len()
+    let zone = base_name(std.text.trim(g.get("instance/zone")))
+    if g.bad.len() > before_ { return }
+    let parts: Vec<str> = [p.clone() for p in std.text.split(zone, "-")]
+    if zone == "" {
+        g.bad.push("no zone detected from GCE metadata server")
+    } else if parts.len() < 3 {
+        g.bad.push("zone was not in the expected format: country-region-zone.  Got $zone")
+    } else {
+        put_fact(mut all, Fact.text("cloud.availability_zone", zone))
+        put_fact(mut all, Fact.text("cloud.region", "${parts[0]}-${parts[1]}"))
+    }
+}
+
+/// The region a zone is in; empty when the zone's name does not tell.
+fn region_of(zone: str) -> str {
+    let end = zone.rfind("-") ?? 0
+    if end == 0 || end + 1 == zone.len() { return "" }
+    let area = otelcol.conf.cut(zone, 0, end)
+    if !area.contains("-") || area.starts_with("-") || area.ends_with("-") || area.contains("--") { "" } else { area }
+}
+
+/// Whether the metadata service is there: it says so in a header.
+fn on_google() -> bool needs { Sys } {
+    ask_with("GET", "http://169.254.169.254", [], wire.HttpClientConfig { timeout: 2_000_000_000 }).google
+}
+
+fn set_to(name: str) -> str needs { otelcol.conf.Sources } { otelcol.conf.Sources.env(name) ?? "" }
+
+fn is_set(name: str) -> bool needs { otelcol.conf.Sources } { otelcol.conf.Sources.env(name).is_some() }
+
+fn detect_gcp(mut all: Vec<Fact>) needs { Sys, otelcol.conf.Sources } fails { Failure } {
+    let place = set_to("BMS_LOCATION")
+    if place == "" { place = set_to("BMS_REGION") }
+    if set_to("BMS_PROJECT_ID") != "" && place != "" && set_to("BMS_INSTANCE_ID") != "" {
+        for x in [("cloud.provider", "gcp"), ("cloud.platform", "gcp_bare_metal_solution"), ("cloud.account.id", set_to("BMS_PROJECT_ID")), ("host.id", set_to("BMS_INSTANCE_ID")), ("cloud.region", place)] {
+            put_fact(mut all, Fact.text(x.0, x.1))
+        }
+        return
+    }
+    let g = Google { host: set_to("GCE_METADATA_HOST"), bad: [] }
+    if g.host == "" {
+        if !on_google() { return }
+        g.host = "169.254.169.254"
+    }
+    put_fact(mut all, Fact.text("cloud.provider", "gcp"))
+    let project = g.add(mut all, "cloud.account.id", "project/project-id", false)
+    let cluster = if is_set("KUBERNETES_SERVICE_HOST") { g.ask("instance/attributes/cluster-location") } else { Answer {} }
+    let kind = if is_set("K_CONFIGURATION") { "services" } else if is_set("FUNCTION_TARGET") { "functions" } else if is_set("CLOUD_RUN_JOB") { "jobs" } else if is_set("CLOUD_RUN_WORKER_POOL") { "workerPools" } else if is_set("CLOUD_RUN_INSTANCE") { "instances" } else { "" }
+    if cluster.status == 200 {
+        put_fact(mut all, Fact.text("cloud.platform", "gcp_kubernetes_engine"))
+        let at = cluster.text.clone()
+        let parts: Vec<str> = [p.clone() for p in std.text.split(at, "-")]
+        if parts.len() == 3 {
+            put_fact(mut all, Fact.text("cloud.availability_zone", at))
+            if region_of(at) != "" { put_fact(mut all, Fact.text("cloud.region", region_of(at))) }
+        } else if parts.len() == 2 {
+            put_fact(mut all, Fact.text("cloud.region", at))
+        } else {
+            g.bad.push("unrecognized format for cluster location: $at")
+        }
+        let _ = g.add(mut all, "k8s.cluster.name", "instance/attributes/cluster-name", false)
+        let _ = g.add(mut all, "host.id", "instance/id", false)
+    } else if kind != "" {
+        put_fact(mut all, Fact.text("cloud.platform", if kind == "functions" { "gcp_cloud_functions" } else { "gcp_cloud_run" }))
+        let name = g.add_env(mut all, "faas.name", ["K_SERVICE", "CLOUD_RUN_JOB", "CLOUD_RUN_WORKER_POOL", "CLOUD_RUN_INSTANCE"])
+        if kind != "jobs" && kind != "instances" { let _ = g.add_env(mut all, "faas.version", ["CLOUD_RUN_REVISION", "K_REVISION"]) }
+        let _ = g.add(mut all, "faas.instance", "instance/id", false)
+        if kind == "jobs" {
+            let _ = g.add_env(mut all, "gcp.cloud_run.job.execution", ["CLOUD_RUN_EXECUTION"])
+            if is_set("CLOUD_RUN_TASK_INDEX") {
+                let index: Option<i64> = try std.num.parse_i64(set_to("CLOUD_RUN_TASK_INDEX"))
+                if index is .Some(n) { put_fact(mut all, Fact.whole("gcp.cloud_run.job.task_index", n)) } else {
+                    g.bad.push("strconv.Atoi: parsing ${otelcol.conf.quote(set_to("CLOUD_RUN_TASK_INDEX"))}: invalid syntax")
+                }
+            } else {
+                g.bad.push("environment variable not found")
+            }
+        }
+        let area = g.add(mut all, "cloud.region", "instance/region", true)
+        if project != "" && area != "" && name != "" {
+            put_fact(mut all, Fact.text("cloud.resource_id", "//${if kind == "functions" { "cloudfunctions" } else { "run" }}.googleapis.com/projects/$project/locations/$area/$kind/$name"))
+        }
+    } else if set_to("GAE_ENV") == "standard" || is_set("GAE_SERVICE") {
+        put_fact(mut all, Fact.text("cloud.platform", "gcp_app_engine"))
+        if set_to("GAE_ENV") == "standard" {
+            let _ = g.add(mut all, "cloud.availability_zone", "instance/zone", true)
+            let _ = g.add(mut all, "cloud.region", "instance/region", true)
+        } else {
+            g.add_zone(mut all)
+        }
+        for x in [("faas.name", "GAE_SERVICE"), ("faas.version", "GAE_VERSION"), ("faas.instance", "GAE_INSTANCE")] { let _ = g.add_env(mut all, x.0, [x.1.clone()]) }
+    } else if g.ask("instance/machine-type").status == 200 {
+        put_fact(mut all, Fact.text("cloud.platform", "gcp_compute_engine"))
+        g.add_zone(mut all)
+        for x in [
+            ("host.type", "machine-type"), ("host.id", "id"), ("host.name", "name"), ("gcp.gce.instance.name", "name"), ("gcp.gce.instance.hostname", "hostname"),
+        ] { let _ = g.add(mut all, x.0, "instance/${x.1}", x.1 == "machine-type") }
+        let by = g.ask("instance/attributes/created-by")
+        if by.status == 200 {
+            let p: Vec<str> = [x.clone() for x in std.text.split(by.text, "/")]
+            if p.len() == 6 && p[0] == "projects" && (p[2] == "zones" || p[2] == "regions") && p[4] == "instanceGroupManagers" && !p.any({ x => x == "" }) {
+                put_fact(mut all, Fact.text("gcp.gce.instance_group_manager.name", p[5]))
+                put_fact(mut all, Fact.text("gcp.gce.instance_group_manager.${if p[2] == "zones" { "zone" } else { "region" }}", p[3]))
+            }
+        } else if by.status != 404 {
+            g.bad.push(by.error.clone())
+        }
+    }
+    if g.bad.len() > 0 { fail Failure { text: "partial resource: ${std.text.join(g.bad, "\n")}" } }
+}
+
+fn detect_azure(mut all: Vec<Fact>) needs { Sys } {
+    let url = "http://169.254.169.254/metadata/instance/compute?api-version=2021-12-13&format=json"
+    let .Some(text) = ask("GET", url, [wire.Header { name: "Metadata", value: "True" }], 10_000_000_000) else { return }
+    let d = document(text)
+    for x in [("cloud.provider", "azure"), ("cloud.platform", "azure.vm")] { put_fact(mut all, Fact.text(x.0, x.1)) }
+    let host = member(d, "osProfile/computerName")
+    if host == "" { host = member(d, "name") }
+    for x in [
+        ("host.id", "vmId"), ("cloud.region", "location"), ("cloud.resource_id", "resourceId"), ("host.type", "vmSize"), ("os.type", "osType"), ("os.version", "version"),
+        ("cloud.account.id", "subscriptionId"), ("cloud.availability_zone", "zone"), ("azure.vm.name", "name"), ("azure.vm.size", "vmSize"),
+        ("azure.vm.scaleset.name", "vmScaleSetName"), ("azure.resource_group.name", "resourceGroupName"),
+    ] { if member(d, x.1) != "" { put_fact(mut all, Fact.text(x.0, member(d, x.1))) } }
+    if host != "" { put_fact(mut all, Fact.text("host.name", host)) }
+}
+
+test "container ids are found in cgroup lines" {
+    assert container_in("0::/system.slice/docker-0123abcdef.scope") == "0123abcdef"
+    assert container_in("12:pids:/docker/ab12") == "ab12"
+    assert container_in("1:name=systemd:/podruntime/docker/kubepods/crio-dc64") == "dc64"
+    assert container_in("0::/") == "" && container_in("0::/init.scope") == ""
+}
+
+test "os-release values lose their quotes and escapes" {
+    let lines: Vec<str> = ["NAME=\"A \\\"b\\\"\"", "# VERSION=9", "VERSION='1 (x)'", "X"]
+    assert release_value(lines, "NAME") == "A \"b\"" && release_value(lines, "VERSION") == "1 (x)" && release_value(lines, "X") == ""
+}

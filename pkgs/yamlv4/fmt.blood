@@ -1,0 +1,505 @@
+/// Go's `fmt` and `strconv` renderings of a [[yamlv4.Value]].
+namespace yamlv4
+
+/// What `fmt.Sprintf("%v", v)` prints. Bytes that are not UTF-8 come out as U+FFFD; see
+/// [[yamlv4.go_sprint_bytes]] for the exact bytes.
+pub fn go_sprint(v: Value) -> str { ascii_text(go_sprint_bytes(v)) }
+
+/// The bytes of `fmt.Sprintf("%v", v)`.
+pub fn go_sprint_bytes(v: Value) -> Vec<u8> { print_value(v, false) }
+
+/// What `fmt.Sprintf("%#v", v)` prints.
+priv fn go_syntax(v: Value) -> str { ascii_text(print_value(v, true)) }
+
+/// A list or map being printed; a list has no `keys`.
+@derive(Copy)
+priv struct Printing {
+    values: [Value]
+    keys: Option<[Value]>
+    i: u64 = 0
+}
+
+priv fn print_value(v: Value, syntax: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if syntax && (v is .Null) {
+        out.push_str("<nil>")
+        return out
+    }
+    if print_leaf(mut out, v, syntax) { return out }
+    let .Some(first) = v.children() else { return out }
+    let stack: Vec<Printing> = []
+    // For each open collection, the entry to print at each position; empty for a list.
+    let orders: Vec<Vec<u32>> = []
+    orders.push(open_print(mut out, v, syntax))
+    stack.push(Printing { values: first, keys: v.child_keys() })
+    while !stack.is_empty() {
+        let top = stack.len() - 1
+        let f = stack[top]
+        if f.i == f.values.len() {
+            out.push(if syntax { '}' } else { ']' })
+            stack.truncate(top)
+            orders.truncate(top)
+            continue
+        }
+        stack[top].i = f.i + 1
+        if f.i > 0 { out.push_str(if syntax { ", " } else { " " }) }
+        let at = f.i
+        if f.keys is .Some(keys) {
+            at = orders[top][at].to_u64()
+            let _ = print_leaf(mut out, keys[at], syntax)
+            out.push(':')
+        }
+        if !print_leaf(mut out, f.values[at], syntax) {
+            if f.values[at].children() is .Some(values) {
+                orders.push(open_print(mut out, f.values[at], syntax))
+                stack.push(Printing { values, keys: f.values[at].child_keys() })
+            }
+        }
+    }
+    out
+}
+
+/// Prints anything but a non-nil collection; `false` for those.
+priv fn print_leaf(mut out: Vec<u8>, v: Value, syntax: bool) -> bool {
+    match v {
+        .Null => out.push_str(if syntax { "interface {}(nil)" } else { "<nil>" })
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Int(n) | .Int64(n) => out.push_i64(n)
+        .Uint64(n) => if syntax { push_hex(mut out, n) } else { out.push_u64(n) }
+        .Float(f) => push_go_float(mut out, f)
+        .Str(s) => if syntax { push_quoted(mut out, s) } else { out.push_bytes(s) }
+        .RawStr(b) => if syntax { push_quoted(mut out, b) } else { out.push_bytes(b) }
+        .Time(t) => if syntax { push_time_syntax(mut out, t) } else { push_time_string(mut out, t) }
+        .Duration(n) => if syntax { out.push_i64(n) } else { push_duration(mut out, n) }
+        .NilList => out.push_str(if syntax { "[]interface {}(nil)" } else { "[]" })
+        .List(_) => return false
+        .Map(m) => {
+            if !m.is_nil() { return false }
+            if syntax {
+                out.push_str(go_type_name(v))
+                out.push_str("(nil)")
+            } else {
+                out.push_str("map[]")
+            }
+        }
+    }
+    true
+}
+
+/// Prints what opens a collection and gives the order of its entries, empty for a list.
+priv fn open_print(mut out: Vec<u8>, v: Value, syntax: bool) -> Vec<u32> {
+    if syntax {
+        out.push_str(go_type_name(v))
+        out.push('{')
+    }
+    if v is .Map(m) {
+        if !syntax { out.push_str("map[") }
+        let order: Vec<u32> = Vec.with_capacity(m.len())
+        for i in 0..m.len() { order.push(i.to_u32()) }
+        let keys = m.keys()
+        order.sort_by { a, b => compare_keys(keys[a.to_u64()], keys[b.to_u64()]) }
+        return order
+    }
+    if !syntax { out.push('[') }
+    []
+}
+
+/// Go orders interface keys of different types by the address of their type descriptor, which
+/// follows the order below in programs built with Go 1.26.
+priv fn type_rank(v: Value) -> u64 {
+    match v {
+        .Null => 0
+        .Str(_) | .RawStr(_) => 1
+        .Int64(_) => 2
+        .Uint64(_) => 3
+        .Int(_) => 4
+        .Float(_) => 5
+        .Bool(_) => 6
+        .Duration(_) => 7
+        .Time(_) => 8
+        .List(_) | .NilList | .Map(_) => 9
+    }
+}
+
+/// Go orders equal instants by the address of their `*time.Location`: nil for UTC, then
+/// `time.Local`, then the shared whole-hour zones, allocated in the order of their offsets. Any
+/// other zone is a fresh allocation, so between two of those Go's order is arbitrary.
+priv fn zone_rank(t: Timestamp) -> i32 {
+    match t.zone {
+        .Utc => -DAY_SECONDS * 2
+        .Local => -DAY_SECONDS
+        .Fixed => if is_shared_zone(t.offset) { t.offset } else { DAY_SECONDS * 2 }
+    }
+}
+
+priv const DAY_SECONDS: i32 = 86400
+
+/// The key order of `internal/fmtsort`.
+priv fn compare_keys(a: Value, b: Value) -> Ordering {
+    match (type_rank(a), type_rank(b)) {
+        (x, y) => if x != y { return x.cmp(y) }
+    }
+    match a {
+        .Bool(x) => if b is .Bool(y) { return (if x { 1u64 } else { 0u64 }).cmp(if y { 1u64 } else { 0u64 }) }
+        .Int(x) => if b is .Int(y) { return x.cmp(y) }
+        .Int64(x) => if b is .Int64(y) { return x.cmp(y) }
+        .Duration(x) => if b is .Duration(y) { return x.cmp(y) }
+        .Uint64(x) => if b is .Uint64(y) { return x.cmp(y) }
+        .Float(x) => if b is .Float(y) { return compare_floats(x, y) }
+        .Str(x) => return compare_to_string(x, b)
+        .RawStr(x) => return compare_to_string(x, b)
+        .Time(x) => if b is .Time(y) {
+            if x.nsec != y.nsec { return x.nsec.cmp(y.nsec) }
+            if x.sec != y.sec { return x.sec.cmp(y.sec) }
+            return zone_rank(x).cmp(zone_rank(y))
+        }
+        _ => ()
+    }
+    .Equal
+}
+
+priv fn compare_to_string(a: [u8], b: Value) -> Ordering {
+    match b {
+        .Str(s) => std.slice.cmp<u8>(a, s)
+        .RawStr(s) => std.slice.cmp<u8>(a, s)
+        _ => .Equal
+    }
+}
+
+/// `cmp.Compare` on floats: `NaN` is less than everything else.
+priv fn compare_floats(x: f64, y: f64) -> Ordering {
+    if x != x { return if y != y { .Equal } else { .Less } }
+    if y != y { return .Greater }
+    if x < y { .Less } else if x > y { .Greater } else { .Equal }
+}
+
+// ---- Numbers
+
+priv fn push_hex(mut out: Vec<u8>, n: u64) {
+    out.push_str("0x")
+    let started = false
+    for i in 0..16 {
+        let d = (n >> (60 - i * 4)) & 15
+        if d != 0 || started || i == 15 {
+            started = true
+            out.push(hex_digit(d))
+        }
+    }
+}
+
+priv fn hex_digit(d: u64) -> u8 { if d < 10 { '0' + d.to_u8() } else { 'a' + (d - 10).to_u8() } }
+
+/// `strconv.AppendFloat(out, f, 'g', -1, 64)`
+priv fn push_go_float(mut out: Vec<u8>, f: f64) {
+    if f != f {
+        out.push_str("NaN")
+        return
+    }
+    if f.is_infinite() {
+        out.push_str(if f > 0.0 { "+Inf" } else { "-Inf" })
+        return
+    }
+    if f.to_bits() >> 63 == 1 { out.push('-') }
+    let mag = f.abs()
+    if mag == 0.0 {
+        out.push('0')
+        return
+    }
+
+    // The shortest digits that read back, and where their decimal point goes.
+    let text: str = ""
+    std.text.push_f64_shortest(mut text, mag)
+    let digits: Vec<u8> = []
+    let point: i64 = 0
+    let seen_dot = false
+    let shift: i64 = 0
+    let raw: [u8] = text
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw[i]
+        i += 1
+        if c == '.' {
+            seen_dot = true
+        } else if c == 'e' || c == 'E' {
+            let negative = i < raw.len() && raw[i] == '-'
+            while i < raw.len() {
+                if is_digit(raw[i]) { shift = shift * 10 + (raw[i] - '0').to_i64() }
+                i += 1
+            }
+            if negative { shift = -shift }
+        } else {
+            if digits.is_empty() && c == '0' {
+                if seen_dot { point -= 1 }
+                continue
+            }
+            digits.push(c)
+            if !seen_dot { point += 1 }
+        }
+    }
+    point += shift
+    while digits.len() > 1 && digits[digits.len() - 1] == '0' { digits.truncate(digits.len() - 1) }
+
+    let n = digits.len().to_i64()
+    let exp = point - 1
+    if exp < -4 || exp >= 6 {
+        push_exponent_form(mut out, digits, exp)
+        return
+    }
+    if point <= 0 {
+        out.push_str("0.")
+        for _ in 0..(-point).to_u64() { out.push('0') }
+        out.push_bytes(digits)
+    } else {
+        for k in 0..std.num.max(n, point).to_u64() {
+            if k.to_i64() == point { out.push('.') }
+            out.push(if k < digits.len() { digits[k] } else { '0' })
+        }
+    }
+}
+
+priv fn push_exponent_form(mut out: Vec<u8>, digits: [u8], exp: i64) {
+    out.push(digits[0])
+    if digits.len() > 1 {
+        out.push('.')
+        out.push_bytes(digits[1..digits.len()])
+    }
+    out.push('e')
+    out.push(if exp < 0 { '-' } else { '+' })
+    let e = exp.abs()
+    if e < 10 { out.push('0') }
+    out.push_i64(e)
+}
+
+// ---- Text
+
+/// `strconv.Quote`
+priv fn go_quote(s: [u8]) -> str {
+    let out: Vec<u8> = []
+    push_quoted(mut out, s)
+    ascii_text(out)
+}
+
+priv fn push_quoted(mut out: Vec<u8>, s: [u8]) {
+    out.push('"')
+    let i: u64 = 0
+    while i < s.len() {
+        let r = decode_rune(s, i)
+        if r.width == 0 {
+            out.push_str("\\x")
+            push_hex_digits(mut out, s[i].to_u32(), 2)
+            i += 1
+            continue
+        }
+        push_escaped_rune(mut out, r.code)
+        i += r.width
+    }
+    out.push('"')
+}
+
+priv fn push_escaped_rune(mut out: Vec<u8>, c: u32) {
+    if c == '"' || c == '\\' {
+        out.push('\\')
+        out.push(c.to_u8())
+        return
+    }
+    if is_print(c) {
+        push_utf8(mut out, c)
+        return
+    }
+    let short: u8 = match c {
+        0x07 => 'a'
+        0x08 => 'b'
+        0x0C => 'f'
+        0x0A => 'n'
+        0x0D => 'r'
+        0x09 => 't'
+        0x0B => 'v'
+        _ => 0
+    }
+    out.push('\\')
+    if short != 0 {
+        out.push(short)
+    } else if c < ' ' || c == 0x7F {
+        out.push('x')
+        push_hex_digits(mut out, c, 2)
+    } else if c < 0x10000 {
+        out.push('u')
+        push_hex_digits(mut out, c, 4)
+    } else {
+        out.push('U')
+        push_hex_digits(mut out, c, 8)
+    }
+}
+
+priv fn push_hex_digits(mut out: Vec<u8>, n: u32, count: u32) {
+    for i in 0..count { out.push(hex_digit(((n >> ((count - 1 - i) * 4)) & 15).to_u64())) }
+}
+
+/// One decoded code point; `width` 0 marks a byte that starts no valid character.
+@derive(Copy)
+priv struct Rune { code: u32, width: u64 }
+
+/// `utf8.DecodeRune` at `i`, which must be in range.
+priv fn decode_rune(s: [u8], i: u64) -> Rune {
+    let c = s[i]
+    if c < 0x80 { return Rune { code: c.to_u32(), width: 1 } }
+    let bad = Rune { code: 0xFFFD, width: 0 }
+    let w = char_width(c)
+    if w < 2 || i + w > s.len() { return bad }
+    let code: u32 = match w {
+        2 => (c & 0x1F).to_u32()
+        3 => (c & 0x0F).to_u32()
+        _ => (c & 0x07).to_u32()
+    }
+    for k in 1..w {
+        if s[i + k] & 0xC0 != 0x80 { return bad }
+        code = (code << 6) | (s[i + k] & 0x3F).to_u32()
+    }
+    let least: u32 = match w {
+        2 => 0x80
+        3 => 0x800
+        _ => 0x10000
+    }
+    if code < least || code > 0x10FFFF || code >= 0xD800 && code <= 0xDFFF { return bad }
+    Rune { code, width: w }
+}
+
+// ---- Times and durations
+
+/// `time.Duration.String`
+priv fn push_duration(mut out: Vec<u8>, d: i64) {
+    let u = d.to_u64()
+    if d < 0 {
+        out.push('-')
+        u = 0u64.wrapping_sub(u)
+    }
+    if u == 0 {
+        out.push_str("0s")
+        return
+    }
+    if u < 1_000 {
+        out.push_u64(u)
+        out.push_str("ns")
+    } else if u < 1_000_000 {
+        push_scaled(mut out, u, 1_000)
+        out.push_str("\u{b5}s")
+    } else if u < 1_000_000_000 {
+        push_scaled(mut out, u, 1_000_000)
+        out.push_str("ms")
+    } else {
+        let minutes = u / 60_000_000_000
+        if minutes >= 60 {
+            out.push_u64(minutes / 60)
+            out.push('h')
+        }
+        if minutes > 0 {
+            out.push_u64(minutes % 60)
+            out.push('m')
+        }
+        push_scaled(mut out, u % 60_000_000_000, 1_000_000_000)
+        out.push('s')
+    }
+}
+
+/// `n / unit` with as many decimals as it needs.
+priv fn push_scaled(mut out: Vec<u8>, n: u64, unit: u64) {
+    out.push_u64(n / unit)
+    push_fraction(mut out, n % unit, unit)
+}
+
+/// `.` and the decimals of `rest / unit` without trailing zeros; nothing when `rest` is 0.
+priv fn push_fraction(mut out: Vec<u8>, rest: u64, unit: u64) {
+    if rest == 0 { return }
+    out.push('.')
+    let left = rest
+    let place = unit / 10
+    while left > 0 {
+        out.push('0' + (left / place).to_u8())
+        left = left % place
+        place = std.num.max(place / 10, 1)
+    }
+}
+
+priv fn push_padded(mut out: Vec<u8>, n: i64, width: u64) {
+    if n < 0 { out.push('-') }
+    let u = n.abs().to_u64()
+    let digits: u64 = 1
+    let rest = u / 10
+    while rest > 0 {
+        digits += 1
+        rest = rest / 10
+    }
+    for _ in digits..std.num.max(width, digits) { out.push('0') }
+    out.push_u64(u)
+}
+
+priv fn push_date(mut out: Vec<u8>, c: Civil) {
+    push_padded(mut out, c.year, 4)
+    out.push('-')
+    push_padded(mut out, c.month, 2)
+    out.push('-')
+    push_padded(mut out, c.day, 2)
+}
+
+/// `15:04:05.999999999`
+priv fn push_clock(mut out: Vec<u8>, c: Civil, nsec: u32) {
+    push_padded(mut out, c.hour, 2)
+    out.push(':')
+    push_padded(mut out, c.minute, 2)
+    out.push(':')
+    push_padded(mut out, c.second, 2)
+    push_fraction(mut out, nsec.to_u64(), 1_000_000_000)
+}
+
+/// `-0700`, or `-07:00` when `colon`.
+priv fn push_offset(mut out: Vec<u8>, offset: i32, colon: bool) {
+    let minutes = (offset / 60).to_i64()
+    out.push(if minutes < 0 { '-' } else { '+' })
+    push_padded(mut out, minutes.abs() / 60, 2)
+    if colon { out.push(':') }
+    push_padded(mut out, minutes.abs() % 60, 2)
+}
+
+/// `time.Time.String`
+priv fn push_time_string(mut out: Vec<u8>, t: Timestamp) {
+    let c = civil(t)
+    push_date(mut out, c)
+    out.push(' ')
+    push_clock(mut out, c, t.nsec)
+    out.push(' ')
+    push_offset(mut out, t.offset, false)
+    out.push(' ')
+    if t.zone is .Fixed { push_offset(mut out, t.offset, false) } else { out.push_str("UTC") }
+}
+
+/// `t.Format(time.RFC3339Nano)`
+priv fn push_rfc3339(mut out: Vec<u8>, t: Timestamp) {
+    let c = civil(t)
+    push_date(mut out, c)
+    out.push('T')
+    push_clock(mut out, c, t.nsec)
+    if t.offset == 0 { out.push('Z') } else { push_offset(mut out, t.offset, true) }
+}
+
+priv const MONTHS: [str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November"
+    "December"
+]
+
+/// `time.Time.GoString`
+priv fn push_time_syntax(mut out: Vec<u8>, t: Timestamp) {
+    let c = civil(t)
+    out.push_str("time.Date(")
+    out.push_i64(c.year)
+    out.push_str(", time.")
+    out.push_str(MONTHS[(c.month - 1).to_u64()])
+    for n in [c.day, c.hour, c.minute, c.second, t.nsec.to_i64()] {
+        out.push_str(", ")
+        out.push_i64(n)
+    }
+    out.push_str(match t.zone {
+        .Utc => ", time.UTC)"
+        .Local => ", time.Local)"
+        .Fixed => ", time.Location(\"\"))"
+    })
+}

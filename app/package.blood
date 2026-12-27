@@ -1,0 +1,11 @@
+Package {
+    name: "otelcol"
+    version: "0.167.0"
+    entry: "otelcol.main"
+    deps: [
+        Dep { name: "yamlv4", source: .Path { path: "../pkgs/yamlv4" } }
+        Dep { name: "otlp", source: .Path { path: "../pkgs/otlp" } }
+        Dep { name: "wire", source: .Path { path: "../pkgs/wire" }, allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["*"] }
+}

@@ -1,0 +1,296 @@
+/// Go's text for attribute values, numbers and times.
+namespace otlp
+
+priv const NONE: Field = Field { e: 0, at: 0, next: 0 }
+
+priv fn number_at(data: [u8], f: Field) -> u64 {
+    let kind = t_kind(f.e)
+    if f.e == 0 {
+        0
+    } else if kind <= K_DOUBLE {
+        std.bytes.load_u64_le(data, f.at)
+    } else if kind == K_FIX32 {
+        std.bytes.load_u32_le(data, f.at).to_u64()
+    } else if kind == K_SINT32 {
+        unzigzag32(var_at(data, f.at)).to_i64().to_u64()
+    } else {
+        var_at(data, f.at)
+    }
+}
+
+/// The elements of a packed number field, as `number_at` returns them.
+priv fn numbers_of(data: [u8], f: Field, mut out: Vec<u64>) {
+    out.clear()
+    if f.e == 0 { return }
+    let at = f.at
+    while at < f.next {
+        let next = if t_kind(f.e) <= K_DOUBLE { at + 8 } else { read_var(data, at, f.next).pos }
+        if next > f.next { return }
+        out.push(number_at(data, Field { e: f.e, at, next }))
+        at = next
+    }
+}
+
+/// The set field of the AnyValue in `f`, or none for an empty value.
+priv fn any_of(data: [u8], f: Field) -> Field {
+    if f.e == 0 || f.at >= f.next { NONE } else { field_at(data, M_ANY_VALUE, f.at, f.next) }
+}
+
+/// pcommon.ValueType's name for the AnyValue in `f`.
+priv fn type_name(data: [u8], f: Field) -> str {
+    let v = any_of(data, f)
+    if v.e == 0 { return "Empty" }
+    match num_of(v.e) {
+        1 => "Str",
+        2 => "Bool",
+        3 => "Int",
+        4 => "Double",
+        5 => "Slice",
+        6 => "Map",
+        7 => "Bytes",
+        _ => "Empty",
+    }
+}
+
+/// pcommon.Value.AsString for the AnyValue in `f`.
+priv fn push_value(mut out: std.bytes.Bytes, data: [u8], f: Field) {
+    let v = any_of(data, f)
+    let num = if v.e == 0 { 0 } else { num_of(v.e) }
+    // An unresolved string reference has no value type, like an empty value.
+    if num == 0 || num == 8 { return }
+    if num == 1 {
+        out.push_bytes(data[v.at..v.next])
+    } else if num == 7 {
+        push_base64(mut out, data[v.at..v.next])
+    } else if num == 4 {
+        let x = std.f64.from_bits(number_at(data, v))
+        if x - x == 0.0 {
+            push_json_float(mut out, x, true)
+        } else {
+            out.push_str(if x != x { "NaN" } else if x > 0.0 { "Infinity" } else { "-Infinity" })
+        }
+    } else {
+        let start = out.len()
+        // encoding/json has no NaN or infinity, and AsString drops its error with the output.
+        if !push_raw(mut out, data, f) { out.truncate(start) }
+    }
+}
+
+priv struct Entry {
+    key: Field
+    value: Field
+    index: u64
+}
+
+/// The key and the value of the KeyValue in `f`.
+priv fn entry_at(data: [u8], f: Field, index: u64) -> Entry {
+    let m = Entry { key: NONE, value: NONE, index }
+    let pos = f.at
+    while pos < f.next {
+        let x = field_at(data, M_KEY_VALUE, pos, f.next)
+        if x.e != 0 {
+            let n = num_of(x.e)
+            if n == 1 { m.key = x } else if n == 2 { m.value = x }
+        }
+        pos = x.next
+    }
+    m
+}
+
+/// encoding/json's text, without HTML escapes, for pcommon.Value.AsRaw of the AnyValue in `f`. False
+/// means that Go fails to encode the value.
+priv fn push_raw(mut out: std.bytes.Bytes, data: [u8], f: Field) -> bool {
+    let v = any_of(data, f)
+    let num = if v.e == 0 { 0 } else { num_of(v.e) }
+    if num == 1 {
+        push_go_json_string(mut out, data[v.at..v.next])
+    } else if num == 2 {
+        out.push_str(if var_at(data, v.at) != 0 { "true" } else { "false" })
+    } else if num == 3 {
+        out.push_i64(var_at(data, v.at).to_i64())
+    } else if num == 4 {
+        let x = std.f64.from_bits(number_at(data, v))
+        if x - x != 0.0 { return false }
+        push_json_float(mut out, x, true)
+    } else if num == 5 {
+        return push_raw_list(mut out, data, v)
+    } else if num == 6 {
+        return push_raw_map(mut out, data, v)
+    } else if num == 7 && v.at < v.next {
+        out.push_byte('"')
+        push_base64(mut out, data[v.at..v.next])
+        out.push_byte('"')
+    } else {
+        out.push_str("null")
+    }
+    true
+}
+
+priv fn push_raw_list(mut out: std.bytes.Bytes, data: [u8], v: Field) -> bool {
+    out.push_byte('[')
+    let pos = v.at
+    while pos < v.next {
+        if pos > v.at { out.push_byte(',') }
+        let x = field_at(data, M_ARRAY_VALUE, pos, v.next)
+        if !push_raw(mut out, data, x) { return false }
+        pos = x.next
+    }
+    out.push_byte(']')
+    true
+}
+
+/// A Go map keeps the last of equal keys, and encoding/json sorts the keys.
+priv fn push_raw_map(mut out: std.bytes.Bytes, data: [u8], v: Field) -> bool {
+    let entries: Vec<Entry> = []
+    let pos = v.at
+    while pos < v.next {
+        let x = field_at(data, M_KEY_VALUE_LIST, pos, v.next)
+        entries.push(entry_at(data, x, entries.len()))
+        pos = x.next
+    }
+    entries.sort_by(|a, b| data[a.key.at..a.key.next].cmp(data[b.key.at..b.key.next]))
+    out.push_byte('{')
+    let more = false
+    for i in 0..entries.len() {
+        let key = entries[i].key
+        if i + 1 < entries.len() {
+            let after = entries[i + 1].key
+            if data[key.at..key.next] == data[after.at..after.next] { continue }
+        }
+        if more { out.push_byte(',') }
+        more = true
+        push_go_json_string(mut out, data[key.at..key.next])
+        out.push_byte(':')
+        if !push_raw(mut out, data, entries[i].value) { return false }
+    }
+    out.push_byte('}')
+    true
+}
+
+/// A string as encoding/json writes it without HTML escapes.
+priv fn push_go_json_string(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_byte('"')
+    let i: u64 = 0
+    let run: u64 = 0
+    while i < s.len() {
+        let b = s[i]
+        if b < 0x80 {
+            if b < 0x20 || b == '"' || b == '\\' {
+                out.push_bytes(s[run..i])
+                if b == 8 { out.push_str("\\b") } else if b == 12 { out.push_str("\\f") } else { push_escape(mut out, b) }
+                run = i + 1
+            }
+            i += 1
+            continue
+        }
+        let width = std.bytes.utf8_step(s, i) ?? 0
+        if width == 0 {
+            out.push_bytes(s[run..i])
+            out.push_str("\\ufffd")
+            i += 1
+            run = i
+        } else {
+            if width == 3 && b == 0xE2 && s[i + 1] == 0x80 && s[i + 2] & 0xFE == 0xA8 {
+                out.push_bytes(s[run..i])
+                out.push_str(if s[i + 2] == 0xA8 { "\\u2028" } else { "\\u2029" })
+                run = i + 3
+            }
+            i += width
+        }
+    }
+    out.push_bytes(s[run..s.len()])
+    out.push_byte('"')
+}
+
+/// fmt's %f.
+priv fn push_fixed(mut out: std.bytes.Bytes, v: f64) {
+    if v - v != 0.0 {
+        push_v(mut out, v)
+        return
+    }
+    let text = ""
+    std.text.push_f64_ties_even(mut text, v, 6)
+    out.push_str(text)
+}
+
+/// A trace or span id in hex, or nothing when all its bytes are zero.
+priv fn push_id(mut out: std.bytes.Bytes, id: [u8]) {
+    if !is_zero(id, 0, id.len()) { push_hex(mut out, id) }
+}
+
+priv fn push_two(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((v / 10 + 48).to_u8())
+    out.push_byte((v % 10 + 48).to_u8())
+}
+
+/// pcommon.Timestamp.String: Go's time.Time.String in UTC for nanoseconds since 1970 read as an int64.
+priv fn push_time(mut out: std.bytes.Bytes, v: u64) {
+    let ns = v.to_i64()
+    let second: i64 = 1_000_000_000
+    let secs = ns.div_floor(second)
+    let frac = ns.rem_floor(second).to_u64()
+    let day = secs.div_floor(86400)
+    let rest = secs.rem_floor(86400).to_u64()
+    let date = std.time.civil_from_days(day)
+    out.push_i64(date.year.to_i64())
+    out.push_byte('-')
+    push_two(mut out, date.month.to_u64())
+    out.push_byte('-')
+    push_two(mut out, date.day.to_u64())
+    out.push_byte(' ')
+    push_two(mut out, rest / 3600)
+    out.push_byte(':')
+    push_two(mut out, rest / 60 % 60)
+    out.push_byte(':')
+    push_two(mut out, rest % 60)
+    if frac > 0 {
+        out.push_byte('.')
+        let unit: u64 = 100_000_000
+        while frac > 0 {
+            out.push_byte((frac / unit + 48).to_u8())
+            frac = frac % unit
+            unit = unit / 10
+        }
+    }
+    out.push_str(" +0000 UTC")
+}
+
+/// Go's math.Exp as its arm64 assembly computes it, so that bucket bounds print the same digits.
+priv fn go_exp(x: f64) -> f64 {
+    if x != x { return x }
+    if x > 7.09782712893383973096e+02 { return std.f64.INFINITY }
+    if x < 0.0 - 7.45133219101941108420e+02 { return 0.0 }
+    let abs = if x < 0.0 { 0.0 - x } else { x }
+    if abs < 3.725290298461914e-9 { return 1.0 + x }
+    let half = if x < 0.0 { 0.0 - 0.5 } else { 0.5 }
+    let k = std.f64.fma(1.44269504088896338700, x, half).to_i64()
+    let kf = k.to_f64()
+    let hi = std.f64.fma(0.0 - kf, 6.93147180369123816490e-01, x)
+    let lo = kf * 1.90821492927058770002e-10
+    let r = hi - lo
+    let t = r * r
+    let p = std.f64.fma(t, 4.13813679705723846039e-08, 0.0 - 1.65339022054652515390e-06)
+    p = std.f64.fma(t, p, 6.61375632143793436117e-05)
+    p = std.f64.fma(t, p, 0.0 - 2.77777777770155933842e-03)
+    p = std.f64.fma(t, p, 1.66666666666666657415e-01)
+    let c = std.f64.fma(0.0 - t, p, r)
+    let y = 1.0 - ((lo - r * c / (2.0 - c)) - hi)
+    let bits = std.f64.to_bits(y)
+    let exp = (bits >> 52).to_i64() + k
+    let scale = 1.0
+    if exp < 1 {
+        exp += 52
+        scale = std.f64.from_bits(0x3cb0_0000_0000_0000)
+    }
+    std.f64.from_bits(exp.to_u64() << 52 | bits & 0xF_FFFF_FFFF_FFFF) * scale
+}
+
+/// ln(2) * 2^-scale, the logarithm of an exponential histogram's base.
+priv fn log_base(scale: i64) -> f64 {
+    let exp = 0 - 1 - scale
+    let fraction = std.f64.to_bits(0.6931471805599453) & 0xF_FFFF_FFFF_FFFF
+    if exp < 0 - 1075 { return 0.0 }
+    if exp > 1023 { return std.f64.INFINITY }
+    if exp >= 0 - 1022 { return std.f64.from_bits((exp + 1023).to_u64() << 52 | fraction) }
+    std.f64.from_bits((exp + 53 + 1023).to_u64() << 52 | fraction) * std.f64.from_bits(970 << 52)
+}

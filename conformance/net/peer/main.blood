@@ -1,0 +1,224 @@
+/// Test peer: a server whose handler does what the request's `x-do` header says, driven by
+/// `key=value` arguments and by lines on standard input.
+namespace peer
+
+priv struct Args { items: Vec<str> }
+
+priv fn arg(a: Args, key: str) -> str {
+    let out: str = ""
+    for x in a.items {
+        if x.len() > key.len() && x.starts_with(key) && x[key.len()..key.len() + 1] == "=" { out = x[key.len() + 1..x.len()].clone() }
+    }
+    out
+}
+
+priv fn args_of(a: Args, key: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for x in a.items {
+        if x.len() > key.len() && x.starts_with(key) && x[key.len()..key.len() + 1] == "=" { out.push(x[key.len() + 1..x.len()].clone()) }
+    }
+    out
+}
+
+priv fn num(a: Args, key: str, unset: i64) -> i64 {
+    let v = arg(a, key)
+    if v.is_empty() { return unset }
+    std.text.parse_i64(v) catch { _ => unset }
+}
+
+priv fn on(a: Args, key: str) -> bool { arg(a, key) == "true" }
+
+priv fn millis(a: Args, key: str, unset: i64) -> i64 {
+    let v = num(a, key, -1)
+    if v < 0 { unset } else { v * 1_000_000 }
+}
+
+priv fn headers_of(a: Args, key: str) -> Vec<wire.Header> {
+    let out: Vec<wire.Header> = Vec.new()
+    for h in args_of(a, key) {
+        let b: [u8] = h
+        let at = b.find_byte(0, b.len(), ':')
+        if at < b.len() { out.push(wire.Header { name: h[0..at].clone(), value: h[at + 1..h.len()].clone() }) }
+    }
+    out
+}
+
+priv fn tls_common(a: Args) -> wire.TlsConfig {
+    wire.TlsConfig {
+        ca_file: arg(a, "ca_file"), cert_file: arg(a, "cert_file"), key_file: arg(a, "key_file"),
+        min_version: arg(a, "min_version"), max_version: arg(a, "max_version"), cipher_suites: args_of(a, "cipher"),
+        curve_preferences: args_of(a, "curve"), reload_interval: millis(a, "reload_interval", 0),
+    }
+}
+
+priv fn server_tls(a: Args) -> Option<wire.TlsServerConfig> {
+    if arg(a, "cert_file").is_empty() { return .None }
+    .Some(wire.TlsServerConfig { common: tls_common(a), client_ca_file: arg(a, "client_ca_file"), client_ca_file_reload: on(a, "client_ca_reload") })
+}
+
+priv fn address(a: Args) -> wire.AddrConfig {
+    let t = arg(a, "transport")
+    wire.AddrConfig { endpoint: arg(a, "endpoint"), transport: if t.is_empty() { "tcp" } else { t }, dialer_timeout: millis(a, "dialer_timeout", 0) }
+}
+
+pub struct State { cancelled: std.sync.Atomic<u64> }
+
+/// What the test asked for in `x-do`.
+priv fn act(req: wire.Request, mut rep: wire.Reply, st: State) -> wire.Verdict {
+    let grpc = req.proto == .Grpc
+    if req.fault is .Some(f) { rep.http_error(f.status, "fault: ${f.text}"); return .Done }
+    let what: str = (req.header("x-do") ?? "").to_owned()
+    let parts: Vec<str> = Vec.new()
+    for p in std.text.split_views(what, " ") { parts.push(p.to_owned()) }
+    let verb: str = if parts.is_empty() { "" } else { parts[0].clone() }
+    if !grpc { if req.headers.bytes("Content-Type") is .Some(t) { rep.headers.set("Content-Type", t) } else { rep.headers.set("Content-Type", "application/octet-stream") } }
+    if verb == "fail" {
+        let code: u64 = std.text.parse_u64(parts[1]) catch { _ => 2 }
+        let from = std.num.min<u64>(if grpc { 7 } else { 9 }, what.len())
+        if grpc { rep.fail_with(code.to_u32(), what[from..what.len()]) } else { rep.http_error(code.to_u32(), what[from..what.len()]) }
+        return .Done
+    }
+    if verb == "details" {
+        rep.fail_with(9, "with details")
+        rep.details = [8, 9, 18, 12, 119, 105, 116, 104, 32, 100, 101, 116, 97, 105, 108, 115, 26, 8, 10, 3, 116, 47, 120, 18, 1, 118]
+        return .Done
+    }
+    if verb == "mdfail" {
+        rep.fail_with(5, "with metadata")
+        rep.headers.add("x-h", "1")
+        rep.trailers.add("x-t", "3")
+        return .Done
+    }
+    if verb == "size" {
+        let n: u64 = std.text.parse_u64(parts[1]) catch { _ => 0 }
+        rep.body.resize(n, 'z')
+        return .Done
+    }
+    if verb == "md" {
+        rep.headers.add("x-h", "1")
+        rep.headers.add("x-h", "2")
+        rep.headers.add("x-raw-bin", [0, 1, 254, 255])
+        rep.trailers.add("x-t", "3")
+        rep.trailers.add("y-bin", [9, 8, 7])
+        rep.body.push_bytes(req.body)
+        return .Done
+    }
+    if verb == "see" {
+        let lines: Vec<str> = Vec.new()
+        for i in 0..req.headers.len() { lines.push("${std.text.ascii_lower_str(req.headers.name(i).to_owned())}=${std.enc.hex_str(req.headers.value(i))}") }
+        lines.sort()
+        let cn = match req.peer.tls { .Some(t) => "tls ${t.version} cn=${t.common_name} subject=${t.subject} sni=${t.server_name}", .None => "plain" }
+        rep.body.push_str("${req.method} ${req.path} q=${req.query} host=${req.host} $cn n=${req.body.len()} deadline=${req.deadline_ns is .Some(_)}\n")
+        for l in lines { rep.body.push_str(l); rep.body.push_byte('\n') }
+        return .Done
+    }
+    if verb == "cancelled" { rep.body.push_str("${st.cancelled.load(.SeqCst)}"); return .Done }
+    if verb == "sleep" || verb == "wait" {
+        if !req.may_block { return .Block }
+        let ms: u64 = if parts.len() > 1 { std.text.parse_u64(parts[1]) catch { _ => 0 } } else { 30_000 }
+        let flag = std.sync.WaitFlag.new()
+        let left = ms
+        while left > 0 {
+            let nap = if verb == "sleep" { left } else { std.num.min<u64>(left, 5) }
+            let _ = flag.wait_timeout(nap * 1_000_000)
+            left -= nap
+            if verb == "wait" && req.is_cancelled() { let _ = st.cancelled.fetch_add(1, .SeqCst); break }
+        }
+        flag.close()
+    }
+    rep.body.push_bytes(req.body)
+    .Done
+}
+
+priv fn read_line(mut pending: std.bytes.Bytes) -> Option<str> needs { std.sys.Stdio } {
+    loop {
+        let e = pending.view_of().find_byte(0, pending.len(), '\n')
+        if e < pending.len() {
+            let line = std.text.from_utf8_lossy(pending.view_range(0, e))
+            pending.consume(e + 1)
+            break .Some(line)
+        }
+        let n: u64 = std.sys.Stdio.read_in(mut pending) catch { _ => 0 }
+        if n == 0 { break Option<str>.None }
+        continue
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") catch { _ => () } }
+
+priv fn run_server(a: Args, grpc: bool) -> u8 needs { wire.Host, std.sys.Stdio } {
+    let opts = wire.ServerOptions {
+        methods: ["/test.Echo/Unary", "/test.Echo/Other"], reactors: num(a, "reactors", 0).to_u64(), workers: num(a, "workers", 0).to_u64(),
+        head_phase: on(a, "head_phase"), faults_to_handler: on(a, "faults"),
+    }
+    let opened: Result<wire.Server, wire.Error> = try {
+        if grpc {
+            let k = wire.KeepaliveServerParameters {
+                max_connection_idle: millis(a, "max_idle", 0), max_connection_age: millis(a, "max_age", 0),
+                max_connection_age_grace: millis(a, "max_age_grace", 0), time: millis(a, "ka_time", 0), timeout: millis(a, "ka_timeout", 0),
+            }
+            let e = wire.KeepaliveEnforcementPolicy { min_time: millis(a, "min_time", 0), permit_without_stream: on(a, "permit") }
+            .Ok(wire.Server.open_grpc(wire.GrpcServerConfig {
+                net: address(a), tls: server_tls(a), max_recv_msg_size_mib: num(a, "max_recv_mib", 0), max_concurrent_streams: num(a, "max_streams", 0).to_u32(),
+                include_metadata: true, keepalive: .Some(wire.KeepaliveServerConfig { server_parameters: .Some(k), enforcement_policy: .Some(e) }),
+            }, opts)?)
+        } else {
+            let cors: Option<wire.CorsConfig> = .None
+            if !args_of(a, "origin").is_empty() {
+                cors = .Some(wire.CorsConfig { allowed_origins: args_of(a, "origin"), allowed_headers: args_of(a, "allow_header"), exposed_headers: args_of(a, "expose_header"), max_age: num(a, "cors_max_age", 0) })
+            }
+            let coding: Option<Vec<str>> = .None
+            if !args_of(a, "coding").is_empty() { coding = .Some(args_of(a, "coding")) }
+            .Ok(wire.Server.open_http(wire.HttpServerConfig {
+                net: address(a), tls: server_tls(a), cors, max_request_body_size: num(a, "max_body", 0), include_metadata: true,
+                response_headers: headers_of(a, "response_header"), compression_algorithms: coding,
+                read_timeout: millis(a, "read_timeout", 0), read_header_timeout: millis(a, "read_header_timeout", 60_000_000_000),
+                write_timeout: millis(a, "write_timeout", 30_000_000_000),
+                keepalive: .Some(wire.HttpKeepaliveServerConfig { idle_timeout: millis(a, "idle_timeout", 60_000_000_000) }),
+            }, opts)?)
+        }
+    } catch { e => .Err(e) }
+    let srv = match move opened {
+        .Ok(s) => s,
+        .Err(e) => { say("ERROR ${e.text}"); return 1 },
+    }
+    let state = std.sync.Shared.new(State { cancelled: std.sync.Atomic.new<u64>(0) })
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    while srv.next_loop() is .Some(l) {
+        let t = std.sys.Thread.spawn((move l, state.share())) { move arg =>
+            let (l, st) = move arg
+            wire.serve(move l) { (req: wire.Request, mut rep: wire.Reply) -> wire.Verdict => std.sync.Shared.with(st) { s => act(req, mut rep, s) } }
+            std.sync.Shared.release(move st)
+        }
+        match move t {
+            .Ok(h) => threads.push_linear(move h),
+            .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; let (l, st) = move arg; std.sync.Shared.release(move st); wire.Loop.abandon(move l) },
+        }
+    }
+    say("ADDR ${srv.addr()}")
+    let pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    let grace: i64 = 1_000_000
+    while read_line(mut pending) is .Some(line) {
+        if line.starts_with("stop ") { grace = (std.text.parse_i64(line[5..line.len()].clone()) catch { _ => 1 }) * 1_000_000; break }
+    }
+    let ok = wire.Server.stop(move srv, grace)
+    Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+    std.sync.Shared.release(move state)
+    say("STOPPED $ok")
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Threads } {
+    let all = std.os.args()
+    if all.is_empty() { say("usage: peer serve-grpc|serve-http key=value.."); return 2 }
+    let a = Args { items: all.view_of()[1..all.len()].to_vec() }
+    provide { wire.Native } {
+        match all[0] {
+            "serve-grpc" => run_server(a, true),
+            "serve-http" => run_server(a, false),
+            "client-grpc" => run_grpc_client(a),
+            "client-http" => run_http_client(a),
+            _ => { say("unknown command"); 2 },
+        }
+    }
+}

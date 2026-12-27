@@ -1,0 +1,588 @@
+/// Queueing, batching, retries and timeouts in front of an exporter or the next pipeline stop.
+namespace otelcol.run
+
+/// Follows one request until every piece of it has been handled.
+pub struct Ticket {
+    /// Room the request takes in the queue.
+    size: i64
+    left: std.sync.Atomic<i64>
+    /// 0 in the queue, 1 with a consumer, 2 given up by the caller.
+    state: std.sync.Atomic<u32>
+    done: std.sync.WaitFlag
+    fault: std.sync.Mutex<Option<Fault>>
+}
+
+fn Ticket.new(size: i64) -> std.sync.Shared<Ticket> {
+    std.sync.Shared.new(Ticket {
+        size, left: std.sync.Atomic.new(1i64), state: std.sync.Atomic.new(0u32), done: std.sync.WaitFlag.new(), fault: std.sync.Mutex.new(.None),
+    })
+}
+
+fn Ticket.release(move t: std.sync.Shared<Ticket>) {
+    std.sync.Shared.release_with(move t) { move x =>
+        let Ticket { fault, .. } = move x
+        let _ = std.sync.Mutex.into_inner(move fault)
+    }
+}
+
+/// A request in the queue. Without a ticket its room is freed by whoever sends it.
+pub struct Job { parcel: Parcel, size: i64, ticket: Option<std.sync.Shared<Ticket>> }
+
+const LATE: str = "context deadline exceeded"
+
+/// Pieces ready to send together, with the requests they came from.
+pub struct Load { parcel: Parcel, tickets: Vec<std.sync.Shared<Ticket>> }
+
+pub struct Backoff {
+    pub initial: i64
+    pub spread: f64
+    pub factor: f64
+    pub cap: i64
+    pub total: i64
+}
+
+pub struct Batching {
+    pub flush: u64
+    pub min: u64
+    pub max: u64
+    pub bytes: bool
+    pub keys: Vec<str>
+    pub cache: u64
+    pub idle: u64
+}
+
+@derive(Copy, Eq)
+pub enum Sizer { Requests, Items, Bytes }
+
+pub struct Helper {
+    pub id: str
+    pub own: str
+    pub sig: otlp.Signal
+    /// Advice Go adds to failure messages for settings that are off.
+    pub note: str
+    pub sink: Sink
+    pub timeout: i64
+    pub retry: Option<Backoff>
+    pub queued: bool
+    pub sizer: Sizer
+    pub room: i64
+    pub block: bool
+    pub wait: bool
+    pub consumers: u64
+    pub batching: Option<Batching>
+    /// Whether sizes in bytes decide something, so that they have to be those of Go's encoding.
+    pub exact: bool
+    /// Whether an offer can make the caller wait.
+    pub waits: bool
+    pub used: std.sync.Atomic<i64>
+    pub jobs: std.sync.Channel<Job>
+    pub loads: std.sync.Channel<Load>
+    /// Wakes one caller waiting for room.
+    pub freed: std.sync.Channel<u8>
+    pub partitions: std.sync.Atomic<i64>
+    pub stop: std.sync.WaitFlag
+    pub m_flight: u64
+    pub m_sent: u64
+    pub m_failed: u64
+    pub m_lost: u64
+    pub m_enqueue: u64
+    pub m_enqueue_bytes: u64
+    pub m_batch: u64
+    pub m_batch_bytes: u64
+    pub m_size: u64
+    pub m_room: u64
+    pub m_parts: u64
+    pub m_parts_room: u64
+}
+
+pub fn Helper.close(move h: Helper) {
+    let Helper { jobs, loads, freed, .. } = move h
+    std.sync.Channel.close_drain(move jobs) { move j => drop_job(move j) }
+    std.sync.Channel.close_drain(move loads) { move l => drop_load(move l) }
+    std.sync.Channel.release(move freed)
+}
+
+fn Helper.measure(h: Helper, p: Parcel) -> i64 {
+    match h.sizer { .Requests => 1, .Items => p.items.to_i64(), .Bytes => p.data.len().to_i64() }
+}
+
+/// Takes `size` of the queue's room, waiting for it until `due` when the queue is set to block.
+/// Gives back what kept it from doing so, or an empty text.
+fn Helper.reserve(h: Helper, size: i64, due: u64) -> str {
+    let seen = h.used.load(.Acquire)
+    loop {
+        if seen + size > h.room {
+            if !h.block { return "sending queue is full" }
+            if due != 0 && std.perf.now_ns() >= due { return LATE.clone() }
+            let _ = h.freed.recv_timeout(20_000_000)
+            seen = h.used.load(.Acquire)
+            continue
+        }
+        let (now, won) = h.used.compare_exchange(seen, seen + size, .AcqRel, .Acquire)
+        if won { return "" }
+        seen = now
+    }
+}
+
+fn Helper.free(h: Helper, size: i64) {
+    let _ = h.used.fetch_sub(size, .AcqRel)
+    if h.block { let _ = h.freed.try_send(1) }
+}
+
+const HELPER_GO: str = "internal/base_exporter.go:143"
+const DROP_GO: str = "internal/queue_sender.go:57"
+
+/// Gives telemetry to a helper: into its queue, or straight to its sink.
+pub fn World.offer(w: World, i: u64, move p: Parcel) -> Option<Fault> needs { Sys } {
+    let h: view Helper = w.helpers[i]
+    let items = p.items
+    let fault = if h.queued { w.enqueue(h, move p) } else { w.send(h, p) }
+    if fault is .Some(f) {
+        let more = w.log.fields()
+        more.str("error", f.text)
+        more.uint("rejected_items", items)
+        w.log.put(ERROR, HELPER_GO, "Exporting failed. Rejecting data.${h.note}", h.own, more.done())
+    }
+    fault
+}
+
+fn World.enqueue(w: World, h: Helper, move p: Parcel) -> Option<Fault> needs { Sys } {
+    let items = p.items.to_i64()
+    let at = Place {}
+    if w.traced() {
+        at = w.span(p.at, "exporter/enqueue", 1, Origin { name: EXPORTER_SCOPE, own: h.own.clone() }, h.labels(), [])
+        p.at = at.clone()
+        p.links = []
+    }
+    let fault = w.admit_job(h, move p, items)
+    if at.is_set() {
+        w.mark_bare(at, if fault.is_some() { "Failed to enqueue item." } else { "Enqueued item." })
+        w.end_span(at, .None)
+    }
+    if fault.is_some() { w.measure(h.m_lost, items) }
+    fault
+}
+
+/// What an exporter's spans say about it.
+fn Helper.labels(h: Helper) -> Vec<(str, str)> { [("exporter", quoted_json(h.id)), ("data_type", "\"${signal_name(h.sig)}\"")] }
+
+const EXPORTER_SCOPE: str = "go.opentelemetry.io/collector/exporter/exporterhelper"
+
+fn World.admit_job(w: World, h: Helper, move p: Parcel, items: i64) -> Option<Fault> needs { Sys } {
+    if h.exact { p.data = try { otlp.canonicalize(h.sig, p.data)? } catch { otlp.Error { .. } => std.mem.replace(mut p.data, []) } }
+    w.measure(h.m_enqueue, items)
+    w.measure(h.m_enqueue_bytes, p.data.len().to_i64())
+    let size = h.measure(p)
+    if size == 0 { return .None }
+    let refused: str = if size > h.room { "element size too large" } else { h.reserve(size, p.due) }
+    if refused != "" { return .Some(Fault { cause: if refused == LATE { .Deadline } else { .Other }, text: move refused }) }
+    let due = p.due
+    if !h.wait { p.due = 0 }
+    if !h.wait && h.batching.is_none() {
+        let _ = send_job(h, Job { parcel: move p, size, ticket: .None })
+        return .None
+    }
+    let ticket = Ticket.new(size)
+    if !send_job(h, Job { parcel: move p, size, ticket: .Some(ticket.share()) }) || !h.wait {
+        Ticket.release(move ticket)
+        return .None
+    }
+    let fault = std.sync.Shared.with(ticket) { t =>
+        loop {
+            let now = std.perf.now_ns()
+            if t.done.wait_timeout(if due > now { std.num.min(due - now, 1_000_000_000) } else { 1_000_000_000 }) { break }
+            if due == 0 || std.perf.now_ns() < due { continue }
+            // Nobody took it yet, so nobody will.
+            let (_, gone) = t.state.compare_exchange(0, 2, .AcqRel, .Acquire)
+            if gone {
+                h.free(size)
+                return Option<Fault>.Some(Fault { text: LATE, cause: .Deadline })
+            }
+            due = 0
+        }
+        t.fault.with { mut f => std.mem.replace(mut f, .None) }
+    }
+    Ticket.release(move ticket)
+    fault
+}
+
+fn drop_job(move j: Job) {
+    let Job { ticket, .. } = move j
+    match move ticket { .Some(t) => Ticket.release(move t), .None => () }
+}
+
+fn drop_load(move l: Load) {
+    let Load { tickets, .. } = move l
+    Vec.drain_with(move tickets) { move t => Ticket.release(move t) }
+}
+
+fn send_job(h: Helper, move j: Job) -> bool {
+    match h.jobs.send(move j) {
+        .Ok(_) => true,
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            drop_job(move item)
+            false
+        },
+    }
+}
+
+/// Reports the fate of one piece to the requests behind it.
+fn settle(h: Helper, move tickets: Vec<std.sync.Shared<Ticket>>, fault: Option<Fault>) {
+    Vec.drain_with(move tickets) { move t =>
+        std.sync.Shared.with(t) { x =>
+            if fault is .Some(f) {
+                let copy = Fault { text: f.text.clone(), permanent: f.permanent, code: f.code, details: f.details.clone(), wait: f.wait, cause: f.cause, bare: f.bare.clone() }
+                x.fault.with { mut held =>
+                    let before_ = std.mem.replace(mut held, .None)
+                    held = join_faults(move before_, .Some(move copy))
+                }
+            }
+            if x.left.fetch_sub(1, .AcqRel) == 1 {
+                h.free(x.size)
+                x.done.notify_all()
+            }
+        }
+        Ticket.release(move t)
+    }
+}
+
+/// Takes a job for a consumer; false when its caller has given up.
+fn Job.claim(j: Job) -> bool {
+    let .Some(t) = j.ticket else { return true }
+    std.sync.Shared.with(t) { x =>
+        let (_, won) = x.state.compare_exchange(0, 1, .AcqRel, .Acquire)
+        won
+    }
+}
+
+/// A queue consumer that sends every request by itself.
+pub fn World.consume_loop(w: World, i: u64) needs { Sys } {
+    let h: view Helper = w.helpers[i]
+    let open = true
+    while open {
+        match h.jobs.recv_timeout(3_600_000_000_000) {
+            .Ok(j) => {
+                if !j.claim() {
+                    drop_job(move j)
+                    continue
+                }
+                let Job { parcel, size, ticket } = move j
+                let fault = w.send_or_drop(h, parcel)
+                match move ticket {
+                    .Some(t) => {
+                        let one = Vec.new_linear<std.sync.Shared<Ticket>>()
+                        one.push(move t)
+                        settle(h, move one, fault)
+                    },
+                    .None => h.free(size),
+                }
+            },
+            .Err(.Timeout) => (),
+            .Err(.Closed) => { open = false },
+        }
+    }
+}
+
+/// Sends the batches the gathering thread puts together.
+pub fn World.load_loop(w: World, i: u64) needs { Sys } {
+    let h: view Helper = w.helpers[i]
+    let open = true
+    while open {
+        match h.loads.recv_timeout(3_600_000_000_000) {
+            .Ok(l) => {
+                let Load { parcel, tickets } = move l
+                let fault = w.send_or_drop(h, parcel)
+                settle(h, move tickets, fault)
+            },
+            .Err(.Timeout) => (),
+            .Err(.Closed) => { open = false },
+        }
+    }
+}
+
+fn World.send_or_drop(w: World, h: Helper, p: Parcel) -> Option<Fault> needs { Sys } {
+    let fault = w.send(h, p)
+    if fault is .Some(f) {
+        let more = w.log.fields()
+        more.str("error", f.text)
+        more.uint("dropped_items", p.items)
+        w.log.put(ERROR, DROP_GO, "Exporting failed. Dropping data.${h.note}", h.own, more.done())
+    }
+    fault
+}
+
+/// The batch being filled for one combination of metadata values.
+priv struct Filling { key: str, parcel: Parcel, tickets: Vec<std.sync.Shared<Ticket>>, due: u64, touched: u64 }
+
+fn Batching.measure(b: Batching, p: Parcel) -> u64 { if b.bytes { p.data.len() } else { p.items } }
+
+/// The one consumer of a batching queue: merges requests and cuts batches to size.
+pub fn World.gather_loop(w: World, i: u64) needs { Sys } {
+    let h: view Helper = w.helpers[i]
+    let .Some(b) = h.batching else { return }
+    let parts = Vec.new_linear<Filling>()
+    let open = true
+    while open {
+        let now = std.perf.now_ns()
+        let due = now + 3_600_000_000_000
+        for p in parts { if p.due < due { due = p.due } }
+        match h.jobs.recv_timeout(if due > now { due - now } else { 1 }) {
+            .Ok(j) => if j.claim() { w.gather(h, b, mut parts, move j) } else { drop_job(move j) },
+            .Err(.Timeout) => (),
+            .Err(.Closed) => { open = false },
+        }
+        flush_due(h, b, mut parts, !open)
+    }
+    Vec.drain_with(move parts) { move f =>
+        let Filling { tickets, .. } = move f
+        Vec.drain_with(move tickets) { move t => Ticket.release(move t) }
+    }
+}
+
+fn send_load(h: Helper, move l: Load) {
+    match h.loads.send(move l) { .Ok(_) => (), .Err(.Full { item }) | .Err(.Closed { item }) => drop_load(move item) }
+}
+
+/// Sends the batches whose time has come, and forgets partitions that stayed idle.
+fn flush_due(h: Helper, b: Batching, mut parts: Vec<Filling>, all: bool) {
+    let now = std.perf.now_ns()
+    let i: u64 = 0
+    while i < parts.len() {
+        if !all && parts[i].due > now {
+            i += 1
+            continue
+        }
+        if parts[i].tickets.len() > 0 {
+            parts[i].touched = now
+            parts[i].due = if b.flush > 0 { now + b.flush } else { std.u64.MAX }
+            let parcel = std.mem.replace(mut parts[i].parcel, Parcel { sig: h.sig, data: [], items: 0 })
+            let tickets = std.mem.replace(mut parts[i].tickets, Vec.new_linear())
+            send_load(h, Load { parcel: move parcel, tickets: move tickets })
+        } else if b.keys.len() > 0 && now - parts[i].touched >= b.idle {
+            drop_part(h, mut parts, i)
+            continue
+        } else {
+            parts[i].due = if b.flush > 0 { now + b.flush } else { std.u64.MAX }
+        }
+        i += 1
+    }
+}
+
+/// Removes a partition, sending what it holds.
+fn drop_part(h: Helper, mut parts: Vec<Filling>, i: u64) {
+    match try parts.remove(i) {
+        .Ok(f) => {
+            let Filling { parcel, tickets, .. } = move f
+            let _ = h.partitions.fetch_sub(1, .Relaxed)
+            let load = Load { parcel: move parcel, tickets: move tickets }
+            if load.parcel.items > 0 { send_load(h, move load) } else { drop_load(move load) }
+        },
+        .Err(_) => (),
+    }
+}
+
+fn World.gather(w: World, h: Helper, b: Batching, mut parts: Vec<Filling>, move j: Job) needs { Sys } {
+    let Job { parcel, ticket, .. } = move j
+    let tickets = Vec.new_linear<std.sync.Shared<Ticket>>()
+    match move ticket { .Some(t) => tickets.push(move t), .None => () }
+    let (key, meta) = partition_key(b.keys, parcel.meta)
+    let now = std.perf.now_ns()
+    let at = parts.len()
+    for k in 0..parts.len() { if parts[k].key == key { at = k } }
+    if at == parts.len() {
+        if b.keys.len() > 0 && parts.len() >= b.cache {
+            // The least recently used partition makes room.
+            let old: u64 = 0
+            for k in 0..parts.len() { if parts[k].touched < parts[old].touched { old = k } }
+            drop_part(h, mut parts, old)
+        }
+        at = parts.len()
+        let due = if b.flush > 0 { now + b.flush } else { std.u64.MAX }
+        parts.push(Filling { key, parcel: Parcel { sig: h.sig, data: [], items: 0, meta }, tickets: Vec.new_linear(), due, touched: now })
+        let _ = h.partitions.fetch_add(1, .Relaxed)
+    }
+    parts[at].touched = now
+    let fresh = parts[at].tickets.len() == 0
+    let meta = parts[at].parcel.meta.clone()
+    if fresh {
+        parts[at].parcel.data = move parcel.data
+        parts[at].parcel.items = parcel.items
+        parts[at].parcel.at = parcel.at.clone()
+        parts[at].parcel.links = []
+        parts[at].parcel.due = parcel.due
+    } else if h.sig == otlp.Signal.Profiles {
+        let merged: Vec<u8> = try { otlp.merge(h.sig, parts[at].parcel.data, parcel.data)? } catch { otlp.Error { .. } => [] }
+        parts[at].parcel.data = move merged
+        parts[at].parcel.items += parcel.items
+    } else {
+        parts[at].parcel.data.append_copy(parcel.data)
+        parts[at].parcel.items += parcel.items
+    }
+    if !fresh && w.traced() {
+        // More than one request has no one span to belong to.
+        if parts[at].parcel.at.is_set() { parts[at].parcel.links = [parts[at].parcel.at.clone()] }
+        if parcel.at.is_set() { parts[at].parcel.links.push(parcel.at.clone()) }
+        parts[at].parcel.at = Place {}
+    }
+    if !fresh { parts[at].parcel.due = 0 }
+    let size = b.measure(parts[at].parcel)
+    if b.max == 0 || size <= b.max {
+        pour(mut tickets, mut parts[at].tickets)
+        if fresh { parts[at].due = if b.flush > 0 { now + b.flush } else { std.u64.MAX } }
+        if size >= b.min { send_part(h, mut parts[at], meta) }
+        Vec.drain_with(move tickets) { move t => Ticket.release(move t) }
+        return
+    }
+    let cut = otlp.split_queue_report(h.sig, parts[at].parcel.data, if b.bytes { .Bytes } else { .Items }, b.max)
+    if cut.error != "" {
+        let f = w.log.fields()
+        f.str("error", cut.error)
+        w.log.put(WARN, "queuebatch/partition_batcher.go:85", "Failed to split request.", h.own, f.done())
+    }
+    let first = std.mem.replace(mut parts[at].parcel, Parcel { sig: h.sig, data: [], items: 0, meta: meta.clone() })
+    let held = std.mem.replace(mut parts[at].tickets, Vec.new_linear())
+    let n = cut.parts.len()
+    if n == 0 {
+        // Nothing of it could be kept.
+        let f: Option<Fault> = if cut.error == "" { .None } else { .Some(Fault { text: cut.error.clone() }) }
+        settle(h, move held, .None)
+        settle(h, move tickets, f)
+        return
+    }
+    // The requests so far are in the first piece; the new one may reach into all of them.
+    for t in tickets { std.sync.Shared.with(t) { x => let _ = x.left.fetch_add(n.to_i64() - 1, .AcqRel) } }
+    for k in 0..n {
+        let piece = Parcel { sig: h.sig, data: std.mem.replace(mut cut.parts[k].data, []), items: cut.parts[k].items, meta: meta.clone() }
+        if k == 0 {
+            piece.at = first.at.clone()
+            piece.links = first.links.clone()
+            piece.due = first.due
+        } else {
+            piece.at = parcel.at.clone()
+            piece.due = parcel.due
+        }
+        let owners = Vec.new_linear<std.sync.Shared<Ticket>>()
+        for t in tickets { owners.push(t.share()) }
+        if k == 0 { pour(mut held, mut owners) }
+        if k + 1 == n && b.measure(piece) < b.min {
+            parts[at].parcel = move piece
+            pour(mut owners, mut parts[at].tickets)
+            Vec.drain_with(move owners) { move t => Ticket.release(move t) }
+            parts[at].due = if b.flush > 0 { now + b.flush } else { std.u64.MAX }
+        } else {
+            send_load(h, Load { parcel: move piece, tickets: move owners })
+        }
+    }
+    Vec.drain_with(move held) { move t => Ticket.release(move t) }
+    Vec.drain_with(move tickets) { move t => Ticket.release(move t) }
+}
+
+/// Moves every ticket of `from` to the end of `into`.
+fn pour(mut from: Vec<std.sync.Shared<Ticket>>, mut into: Vec<std.sync.Shared<Ticket>>) {
+    while from.len() > 0 {
+        match try from.pop() { .Ok(t) => into.push(move t), .Err(_) => () }
+    }
+}
+
+fn send_part(h: Helper, mut f: Filling, move meta: Vec<(str, Vec<str>)>) {
+    let parcel = std.mem.replace(mut f.parcel, Parcel { sig: h.sig, data: [], items: 0, meta })
+    let tickets = std.mem.replace(mut f.tickets, Vec.new_linear())
+    send_load(h, Load { parcel: move parcel, tickets: move tickets })
+}
+
+/// Sends once, with retries, and keeps the export metrics.
+fn World.send(w: World, h: Helper, p: Parcel) -> Option<Fault> needs { Sys } {
+    let items = p.items.to_i64()
+    w.measure(h.m_flight, 1)
+    if h.batching.is_some() {
+        w.measure(h.m_batch, items)
+        w.measure(h.m_batch_bytes, p.data.len().to_i64())
+    }
+    let at = Place {}
+    if w.traced() {
+        let scope = if h.sink is .Next(_, _) { "go.opentelemetry.io/collector/processor/queuebatchprocessor" } else { EXPORTER_SCOPE }
+        at = w.span(p.at, "exporter/${h.id}/${signal_name(h.sig)}", 1, Origin { name: scope, own: h.own.clone() }, h.labels(), p.links.clone())
+    }
+    let fault = w.persist(h, p, at)
+    if at.is_set() {
+        w.tag(at, "items.sent", if fault.is_some() { "0" } else { "$items" })
+        w.tag(at, "items.failed", if fault.is_some() { "$items" } else { "0" })
+        w.end_span(at, if fault is .Some(f) { .Some(f.text.clone()) } else { .None })
+    }
+    w.measure(h.m_flight, -1)
+    w.measure(h.m_sent, if fault.is_some() { 0 } else { items })
+    if fault is .Some(f) {
+        if items > 0 {
+            if w.meters.level > 1 {
+                let kind = match f.cause {
+                    .Shutdown => "Shutdown",
+                    .Canceled => "Canceled",
+                    .Deadline => "Deadline_Exceeded",
+                    .Other => if f.code != 0 { code_name(f.code) } else { "_OTHER" },
+                }
+                w.measure_with(h.m_failed, [("error.permanent", "${f.permanent}"), ("error.type", move kind)], items)
+            } else {
+                w.measure(h.m_failed, items)
+            }
+        }
+    }
+    fault
+}
+
+fn World.persist(w: World, h: Helper, p: Parcel, at: Place) -> Option<Fault> needs { Sys } {
+    let .Some(r) = h.retry else { return w.push(h, p, at) }
+    let tries: u64 = 0
+    let start = std.perf.now_ns()
+    let pause: i64 = 0
+    loop {
+        if at.is_set() { w.note(at, "Sending request.", [("retry_num", "$tries")]) }
+        tries += 1
+        let .Some(f) = w.push(h, p, at) else { return .None }
+        if f.permanent { return .Some(Fault.within(move f, "not retryable error: ")) }
+        if pause == 0 { pause = r.initial }
+        let delay = jitter(pause, r.spread)
+        pause = if pause.to_f64() >= r.cap.to_f64() / r.factor { r.cap } else { (pause.to_f64() * r.factor).to_i64() }
+        if f.wait != 0 { delay = std.num.max(delay, std.num.min(f.wait, r.cap)) }
+        if r.total > 0 && (std.perf.now_ns() - start).to_i64() + delay > r.total {
+            return .Some(Fault.within(move f, "no more retries left: "))
+        }
+        if p.due != 0 && (p.due < std.perf.now_ns() || p.due - std.perf.now_ns() < delay.to_u64()) {
+            return .Some(Fault.within(move f, "request will be cancelled before next retry: "))
+        }
+        if at.is_set() {
+            w.note(at, "Exporting failed. Will retry the request after interval.", [("interval", quoted_json(otelcol.conf.duration(delay))), ("error", quoted_json(f.text))])
+        }
+        let more = w.log.fields()
+        more.str("error", f.text)
+        more.str("interval", otelcol.conf.duration(delay))
+        w.log.put(INFO, "internal/retry_sender.go:138", "Exporting failed. Will retry the request after interval.", h.own, more.done())
+        if h.stop.wait_timeout(if delay > 0 { delay.to_u64() } else { 1 }) {
+            f.cause = .Shutdown
+            return .Some(Fault.within(move f, "interrupted due to shutdown: "))
+        }
+    }
+}
+
+/// A random time around `pause`, at most `spread` of it away.
+fn jitter(pause: i64, spread: f64) -> i64 {
+    if spread == 0.0 { return pause }
+    // Splitmix64 over the clock is random enough to keep clients apart.
+    let z = std.perf.now_ns().wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB)
+    let unit = ((z ^ (z >> 31)) >> 11).to_f64() / 9_007_199_254_740_992.0
+    let delta = spread * pause.to_f64()
+    (pause.to_f64() - delta + unit * (2.0 * delta + 1.0)).to_i64()
+}
+
+const CODES: [str; 17] = [
+    "OK", "Canceled", "Unknown", "InvalidArgument", "DeadlineExceeded", "NotFound", "AlreadyExists", "PermissionDenied",
+    "ResourceExhausted", "FailedPrecondition", "Aborted", "OutOfRange", "Unimplemented", "Internal", "Unavailable",
+    "DataLoss", "Unauthenticated",
+]
+
+/// `codes.Code.String`.
+pub fn code_name(code: u32) -> str {
+    let i = code.to_u64()
+    if i < CODES.len() { CODES[i].clone() } else { "Code($code)" }
+}

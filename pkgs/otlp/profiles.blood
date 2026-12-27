@@ -1,0 +1,540 @@
+/// Profiles keep attribute strings in a dictionary shared by the whole request. pdata validates the
+/// dictionary and replaces the references by strings when it parses a request, and turns the strings
+/// back into references when it marshals one. The parsed form is called resolved here.
+namespace otlp
+
+/// Where the tables of a canonical request's dictionary are, by field number.
+priv struct Dict {
+    to: u64
+    first: [u64; 8]
+    count: [u32; 8]
+    strings: Names
+}
+
+priv const T_MAPPING: u64 = 1
+priv const T_LOCATION: u64 = 2
+priv const T_FUNCTION: u64 = 3
+priv const T_LINK: u64 = 4
+priv const T_STRING: u64 = 5
+priv const T_ATTRIBUTE: u64 = 6
+priv const T_STACK: u64 = 7
+
+@inline(always)
+priv fn num_of(e: u32) -> u64 { fld(t_row(e)).num.to_u64() }
+
+/// Finds the dictionary of a canonical request and loads its string table.
+pub fn Dict.load(data: [u8]) -> Dict {
+    let d = Dict { to: 0, first: [0; 8], count: [0; 8], strings: Names.new() }
+    if data.len() == 0 { return d }
+    // The dictionary is the first field in marshal order.
+    let f = field_at(data, M_EXPORT_PROFILES_SERVICE_REQUEST, 0, data.len())
+    if f.e == 0 || t_child(f.e) != M_PROFILES_DICTIONARY { return d }
+    d.to = f.next
+    let pos = f.at
+    while pos < f.next {
+        let x = field_at(data, M_PROFILES_DICTIONARY, pos, f.next)
+        if x.e != 0 {
+            let n = num_of(x.e)
+            if d.count[n] == 0 { d.first[n] = pos }
+            d.count[n] += 1
+            if n == T_STRING { Names.push(mut d.strings, data[x.at..x.next]) }
+        }
+        pos = x.next
+    }
+    d
+}
+
+priv fn wrap_err(prefix: str, e: Error) -> Error {
+    if e.raw.len() == 0 { return err("$prefix${e.msg}") }
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(prefix)
+    raw.push_bytes(e.raw)
+    Error { msg: "$prefix${e.msg}", raw: raw.into_vec() }
+}
+
+/// The values of the singular varint fields of a small canonical message, by field number.
+priv fn small_ints(data: [u8], msg: u32, from: u64, to: u64) -> [i64; 8] {
+    let out = [0i64; 8]
+    let pos = from
+    while pos < to {
+        let f = field_at(data, msg, pos, to)
+        if f.e != 0 && t_kind(f.e) > K_FIX32 && f.e & T_REP == 0 {
+            out[num_of(f.e) & 7] = var_at(data, f.at).to_i64()
+        }
+        pos = f.next
+    }
+    out
+}
+
+/// The payload of the first field `num` of a canonical message; empty when it is absent.
+priv fn sub(data: [u8], msg: u32, num: u64, from: u64, to: u64) -> Field {
+    let pos = from
+    while pos < to {
+        let f = field_at(data, msg, pos, to)
+        if f.e != 0 && num_of(f.e) == num { return f }
+        pos = f.next
+    }
+    Field { e: 0, at: to, next: to }
+}
+
+priv fn check_index(what: str, len: u32, v: i64) fails { Error } {
+    if v < 0 || v >= len.to_i64() { fail err("${what}index $v out of bounds [0, $len)") }
+}
+
+priv fn check_indices(what: str, len: u32, data: [u8], f: Field) fails { Error } {
+    let at = f.at
+    while at < f.next {
+        let x = read_var(data, at, f.next)
+        check_index(what, len, x.v.to_i64())?
+        at = if x.pos > f.next { f.next } else { x.pos }
+    }
+}
+
+priv const TABLE_NAMES: [str; 8] = [
+    "", "mapping_table", "location_table", "function_table", "link_table", "string_table", "attribute_table",
+    "stack_table",
+]
+
+/// Checks the dictionary as pdata does: a zero first entry in every table, then every index.
+pub fn Dict.check(d: Dict, data: [u8]) fails { Error } {
+    for t in 1..8 {
+        if d.count[t] == 0 { fail err("dictionary: ${TABLE_NAMES[t]}[0] must be present") }
+        let f = field_at(data, M_PROFILES_DICTIONARY, d.first[t], d.to)
+        // A link always writes its two empty IDs and an attribute its empty value.
+        let zero: u64 = if t == T_LINK { 4 } else if t == T_ATTRIBUTE { 2 } else { 0 }
+        if f.next - f.at != zero { fail err("dictionary: ${TABLE_NAMES[t]}[0] must be the zero value") }
+    }
+    let strings = d.count[T_STRING]
+    for t in [T_ATTRIBUTE, T_FUNCTION, T_MAPPING, T_LOCATION, T_STACK] {
+        let pos = d.first[t]
+        for i in 0..d.count[t] {
+            let f = field_at(data, M_PROFILES_DICTIONARY, pos, d.to)
+            pos = f.next
+            let msg = t_child(f.e)
+            let v = small_ints(data, msg, f.at, f.next)
+            if t == T_ATTRIBUTE {
+                let what = "dictionary: attribute table $i: string "
+                check_index(what, strings, v[1])?
+                check_index(what, strings, v[3])?
+            } else if t == T_FUNCTION {
+                let what = "dictionary: function table $i: string "
+                for n in 1..4 { check_index(what, strings, v[n])? }
+            } else if t == T_MAPPING {
+                check_index("dictionary: mapping table $i: string ", strings, v[4])?
+                check_indices("dictionary: mapping table $i: attribute ", d.count[T_ATTRIBUTE], data, sub(data, msg, 5, f.at, f.next))?
+            } else if t == T_LOCATION {
+                check_index("dictionary: location table $i: mapping ", d.count[T_MAPPING], v[1])?
+                check_indices("dictionary: location table $i: attribute ", d.count[T_ATTRIBUTE], data, sub(data, msg, 4, f.at, f.next))?
+                let line = sub(data, msg, 3, f.at, f.next)
+                let j: u64 = 0
+                while line.e != 0 && num_of(line.e) == 3 {
+                    let w = small_ints(data, M_LINE, line.at, line.next)
+                    check_index("dictionary: location table $i: line $j: function ", d.count[T_FUNCTION], w[1])?
+                    j += 1
+                    if line.next >= f.next { break }
+                    line = field_at(data, msg, line.next, f.next)
+                }
+            } else {
+                check_indices("dictionary: stack table $i: location ", d.count[T_LOCATION], data, sub(data, msg, 1, f.at, f.next))?
+            }
+        }
+    }
+}
+
+priv fn check_profile(d: Dict, data: [u8], p: Field) fails { Error } {
+    let strings = d.count[T_STRING]
+    let kind = sub(data, M_PROFILE, 1, p.at, p.next)
+    let v = small_ints(data, M_VALUE_TYPE, kind.at, kind.next)
+    check_index("sample type: string ", strings, v[1])?
+    check_index("sample type: string ", strings, v[2])?
+    let period = sub(data, M_PROFILE, 5, p.at, p.next)
+    let w = small_ints(data, M_VALUE_TYPE, period.at, period.next)
+    check_index("period type: string ", strings, w[1])?
+    check_index("period type: string ", strings, w[2])?
+    check_indices("attribute ", d.count[T_ATTRIBUTE], data, sub(data, M_PROFILE, 11, p.at, p.next))?
+    let s = sub(data, M_PROFILE, 2, p.at, p.next)
+    let i: u64 = 0
+    while s.e != 0 && num_of(s.e) == 2 {
+        let x = small_ints(data, M_SAMPLE, s.at, s.next)
+        check_index("sample $i: stack ", d.count[T_STACK], x[1])?
+        check_index("sample $i: link ", d.count[T_LINK], x[3])?
+        check_indices("sample $i: attribute ", d.count[T_ATTRIBUTE], data, sub(data, M_SAMPLE, 2, s.at, s.next))?
+        i += 1
+        if s.next >= p.next { return }
+        s = field_at(data, M_PROFILE, s.next, p.next)
+    }
+}
+
+/// Checks the references of attributes. `plain` stays true while marshaling would write them back
+/// unchanged: no inline strings, and every reference to the first of equal table entries.
+priv struct RefCheck { plain: bool }
+
+pub fn RefCheck.key_values(mut c: RefCheck, d: Dict, data: [u8], msg: u32, num: u64, from: u64, to: u64) fails { Error } {
+    let f = sub(data, msg, num, from, to)
+    let i: u64 = 0
+    while f.e != 0 && num_of(f.e) == num {
+        let key = sub(data, M_KEY_VALUE, 1, f.at, f.next)
+        let index = small_ints(data, M_KEY_VALUE, f.at, f.next)[3]
+        if key.at != key.next {
+            c.plain = false
+            if index != 0 { fail err("attribute $i has both key and key_strindex set") }
+        }
+        if index < 0 || (index > 0 && index.to_u64() >= Names.len(d.strings)) {
+            fail err("attribute $i has invalid key_strindex $index")
+        }
+        if index > 0 { c.reference(d, index.to_u64()) }
+        let v = sub(data, M_KEY_VALUE, 2, f.at, f.next)
+        match try c.value(d, data, v.at, v.next) {
+            .Ok(_) => {}
+            .Err(e) => fail wrap_err("attribute $i value: ", e),
+        }
+        i += 1
+        if f.next >= to { return }
+        f = field_at(data, msg, f.next, to)
+    }
+}
+
+priv fn RefCheck.reference(mut c: RefCheck, d: Dict, index: u64) {
+    if index == 0 { return }
+    match Names.find(d.strings, Names.at(d.strings, index)) {
+        .Some(first) => if first.to_u64() != index { c.plain = false },
+        .None => {}
+    }
+}
+
+pub fn RefCheck.value(mut c: RefCheck, d: Dict, data: [u8], from: u64, to: u64) fails { Error } {
+    if from >= to { return }
+    let f = field_at(data, M_ANY_VALUE, from, to)
+    if f.e == 0 { return }
+    let n = num_of(f.e)
+    if n == 1 {
+        c.plain = false
+    } else if n == 8 {
+        let index = var_at(data, f.at).to_i64()
+        if index < 0 || index.to_u64() >= Names.len(d.strings) { fail err("invalid string_value_strindex $index") }
+        c.reference(d, index.to_u64())
+    } else if n == 6 {
+        // Go returns this error without a prefix of its own.
+        c.key_values(d, data, M_KEY_VALUE_LIST, 1, f.at, f.next)?
+    } else if n == 5 {
+        let pos = f.at
+        let i: u64 = 0
+        while pos < f.next {
+            let x = field_at(data, M_ARRAY_VALUE, pos, f.next)
+            match try c.value(d, data, x.at, x.next) {
+                .Ok(_) => {}
+                .Err(e) => fail wrap_err("array value $i: ", e),
+            }
+            i += 1
+            pos = x.next
+        }
+    }
+}
+
+/// Runs pdata's checks on a structurally canonical request. True when its references are canonical.
+priv fn check_profiles(d: Dict, data: [u8]) -> bool fails { Error } {
+    Dict.check(d, data)?
+    let pos = d.to
+    let i: u64 = 0
+    while pos < data.len() {
+        let r = field_at(data, M_EXPORT_PROFILES_SERVICE_REQUEST, pos, data.len())
+        pos = r.next
+        let s = sub(data, M_RESOURCE_PROFILES, 2, r.at, r.next)
+        let j: u64 = 0
+        while s.e != 0 && num_of(s.e) == 2 {
+            let p = sub(data, M_SCOPE_PROFILES, 2, s.at, s.next)
+            let k: u64 = 0
+            while p.e != 0 && num_of(p.e) == 2 {
+                match try check_profile(d, data, p) {
+                    .Ok(_) => {}
+                    .Err(e) => fail wrap_err("resource profiles $i scope profiles $j profile $k: ", e),
+                }
+                k += 1
+                if p.next >= s.next { break }
+                p = field_at(data, M_SCOPE_PROFILES, p.next, s.next)
+            }
+            j += 1
+            if s.next >= r.next { break }
+            s = field_at(data, M_RESOURCE_PROFILES, s.next, r.next)
+        }
+        i += 1
+    }
+    let c = RefCheck { plain: true }
+    pos = d.to
+    i = 0
+    while pos < data.len() {
+        let r = field_at(data, M_EXPORT_PROFILES_SERVICE_REQUEST, pos, data.len())
+        pos = r.next
+        let res = sub(data, M_RESOURCE_PROFILES, 1, r.at, r.next)
+        match try RefCheck.key_values(mut c, d, data, M_RESOURCE, 1, res.at, res.next) {
+            .Ok(_) => {}
+            .Err(e) => fail wrap_err("resource profiles $i resource attributes: ", e),
+        }
+        let s = sub(data, M_RESOURCE_PROFILES, 2, r.at, r.next)
+        let j: u64 = 0
+        while s.e != 0 && num_of(s.e) == 2 {
+            let scope = sub(data, M_SCOPE_PROFILES, 1, s.at, s.next)
+            match try RefCheck.key_values(mut c, d, data, M_INSTRUMENTATION_SCOPE, 3, scope.at, scope.next) {
+                .Ok(_) => {}
+                .Err(e) => fail wrap_err("resource profiles $i scope profiles $j attributes: ", e),
+            }
+            j += 1
+            if s.next >= r.next { break }
+            s = field_at(data, M_RESOURCE_PROFILES, s.next, r.next)
+        }
+        i += 1
+    }
+    pos = d.first[T_ATTRIBUTE]
+    let table = RefCheck { plain: true }
+    for a in 0..d.count[T_ATTRIBUTE] {
+        let f = field_at(data, M_PROFILES_DICTIONARY, pos, d.to)
+        pos = f.next
+        let v = sub(data, M_KEY_VALUE_AND_UNIT, 2, f.at, f.next)
+        match try RefCheck.value(mut table, d, data, v.at, v.next) {
+            .Ok(_) => {}
+            .Err(e) => fail wrap_err("attribute table $a value: ", e),
+        }
+        if has_reference(data, v.at, v.next) { c.plain = false }
+    }
+    c.plain
+}
+
+/// Whether an attribute table value refers to the string table, which pdata does not write back.
+priv fn has_reference(data: [u8], from: u64, to: u64) -> bool {
+    if from >= to { return false }
+    let f = field_at(data, M_ANY_VALUE, from, to)
+    if f.e == 0 { return false }
+    let n = num_of(f.e)
+    if n == 8 { return true }
+    if n != 5 && n != 6 { return false }
+    let pos = f.at
+    while pos < f.next {
+        let x = field_at(data, t_child(f.e), pos, f.next)
+        pos = x.next
+        if n == 5 {
+            if has_reference(data, x.at, x.next) { return true }
+        } else {
+            let v = sub(data, M_KEY_VALUE, 2, x.at, x.next)
+            if small_ints(data, M_KEY_VALUE, x.at, x.next)[3] != 0 { return true }
+            if has_reference(data, v.at, v.next) { return true }
+        }
+    }
+    false
+}
+
+/// Copies a canonical request with its attribute references resolved or its strings interned.
+priv struct Refs {
+    out: std.bytes.Bytes
+    strings: Names
+    /// The strings in the request's own table; `strings` holds the added ones after them.
+    old: u64
+    resolve: bool
+}
+
+pub fn Refs.message(mut r: Refs, data: [u8], msg: u32, from: u64, to: u64) {
+    let pos = from
+    let run = from
+    while pos < to {
+        let f = field_at(data, msg, pos, to)
+        let child = if t_kind(f.e) == K_MSG { t_child(f.e) } else { M_PROFILE }
+        if r.enters(child) {
+            r.out.push_bytes(data[run..pos])
+            push_var(mut r.out, num_of(f.e) * 8 + 2)
+            let mark = open_len(mut r.out, f.next - f.at)
+            if child == M_KEY_VALUE {
+                r.key_value(data, f.at, f.next)
+            } else if child == M_ANY_VALUE {
+                r.value(data, f.at, f.next)
+            } else if child == M_PROFILES_DICTIONARY && !r.resolve {
+                r.dictionary(data, f.at, f.next)
+            } else {
+                r.message(data, child, f.at, f.next)
+            }
+            close_len(mut r.out, mark)
+            run = f.next
+        }
+        pos = f.next
+    }
+    r.out.push_bytes(data[run..to])
+}
+
+priv fn Refs.enters(r: Refs, child: u32) -> bool {
+    match child {
+        M_RESOURCE_PROFILES | M_SCOPE_PROFILES | M_RESOURCE | M_INSTRUMENTATION_SCOPE | M_KEY_VALUE => true,
+        M_PROFILES_DICTIONARY => r.resolve || Names.len(r.strings) > r.old,
+        M_KEY_VALUE_AND_UNIT | M_ANY_VALUE => r.resolve,
+        _ => false,
+    }
+}
+
+/// Copies the dictionary and adds the new strings at the end of the string table.
+priv fn Refs.dictionary(mut r: Refs, data: [u8], from: u64, to: u64) {
+    let pos = from
+    while pos < to {
+        let f = field_at(data, M_PROFILES_DICTIONARY, pos, to)
+        if num_of(f.e) < T_STRING { break }
+        pos = f.next
+    }
+    r.out.push_bytes(data[from..pos])
+    for i in r.old..Names.len(r.strings) {
+        r.out.push_byte(0x2A)
+        let s = Names.at(r.strings, i)
+        push_var(mut r.out, s.len())
+        r.out.push_bytes(s)
+    }
+    r.out.push_bytes(data[pos..to])
+}
+
+priv fn Refs.key_value(mut r: Refs, data: [u8], from: u64, to: u64) {
+    let key = sub(data, M_KEY_VALUE, 1, from, to)
+    let value = sub(data, M_KEY_VALUE, 2, from, to)
+    let index = small_ints(data, M_KEY_VALUE, from, to)[3].to_u64()
+    if !r.resolve && key.at != key.next {
+        match Names.find(r.strings, data[key.at..key.next]) {
+            .Some(i) => index = i.to_u64(),
+            .None => {}
+        }
+        r.out.push_byte(0x18)
+        push_var(mut r.out, index)
+    }
+    r.out.push_byte(0x12)
+    let mark = open_len(mut r.out, value.next - value.at)
+    r.value(data, value.at, value.next)
+    close_len(mut r.out, mark)
+    if !r.resolve { return }
+    let s = if index > 0 && index < Names.len(r.strings) { Names.at(r.strings, index) } else { data[key.at..key.next] }
+    if s.len() > 0 {
+        r.out.push_byte(0x0A)
+        push_var(mut r.out, s.len())
+        r.out.push_bytes(s)
+    }
+}
+
+priv fn Refs.value(mut r: Refs, data: [u8], from: u64, to: u64) {
+    if from >= to { return }
+    let f = field_at(data, M_ANY_VALUE, from, to)
+    let n = num_of(f.e)
+    if n == 5 || n == 6 {
+        r.out.push_byte((n * 8 + 2).to_u8())
+        let mark = open_len(mut r.out, f.next - f.at)
+        let pos = f.at
+        while pos < f.next {
+            let x = field_at(data, t_child(f.e), pos, f.next)
+            r.out.push_byte(0x0A)
+            let inner = open_len(mut r.out, x.next - x.at)
+            if n == 5 { r.value(data, x.at, x.next) } else { r.key_value(data, x.at, x.next) }
+            close_len(mut r.out, inner)
+            pos = x.next
+        }
+        close_len(mut r.out, mark)
+    } else if n == 8 && r.resolve {
+        let index = var_at(data, f.at)
+        r.out.push_byte(0x0A)
+        if index < Names.len(r.strings) {
+            let s = Names.at(r.strings, index)
+            push_var(mut r.out, s.len())
+            r.out.push_bytes(s)
+        } else {
+            r.out.push_byte(0)
+        }
+    } else if n == 1 && !r.resolve {
+        r.out.push_byte(0x40)
+        match Names.find(r.strings, data[f.at..f.next]) {
+            .Some(i) => push_var(mut r.out, i.to_u64()),
+            .None => r.out.push_byte(0),
+        }
+    } else {
+        r.out.push_bytes(data[from..to])
+    }
+}
+
+/// Adds the attribute strings of a resolved request to the string table in pdata's order: for each
+/// resource its attributes and then those of its scopes.
+priv fn intern_attributes(mut names: Names, data: [u8], from: u64) {
+    let pos = from
+    while pos < data.len() {
+        let r = field_at(data, M_EXPORT_PROFILES_SERVICE_REQUEST, pos, data.len())
+        pos = r.next
+        let res = sub(data, M_RESOURCE_PROFILES, 1, r.at, r.next)
+        intern_key_values(mut names, data, M_RESOURCE, 1, res.at, res.next)
+        let at = r.at
+        while at < r.next {
+            let s = field_at(data, M_RESOURCE_PROFILES, at, r.next)
+            at = s.next
+            if num_of(s.e) == 2 {
+                let scope = sub(data, M_SCOPE_PROFILES, 1, s.at, s.next)
+                intern_key_values(mut names, data, M_INSTRUMENTATION_SCOPE, 3, scope.at, scope.next)
+            }
+        }
+    }
+}
+
+priv fn intern_key_values(mut names: Names, data: [u8], msg: u32, num: u64, from: u64, to: u64) {
+    let pos = from
+    while pos < to {
+        let f = field_at(data, msg, pos, to)
+        pos = f.next
+        if num_of(f.e) == num {
+            let key = sub(data, M_KEY_VALUE, 1, f.at, f.next)
+            if key.at != key.next { Names.intern(mut names, data[key.at..key.next]) }
+            let v = sub(data, M_KEY_VALUE, 2, f.at, f.next)
+            intern_value(mut names, data, v.at, v.next)
+        }
+    }
+}
+
+priv fn intern_value(mut names: Names, data: [u8], from: u64, to: u64) {
+    if from >= to { return }
+    let f = field_at(data, M_ANY_VALUE, from, to)
+    let n = num_of(f.e)
+    if n == 1 {
+        let _ = Names.intern(mut names, data[f.at..f.next])
+    } else if n == 6 {
+        intern_key_values(mut names, data, M_KEY_VALUE_LIST, 1, f.at, f.next)
+    } else if n == 5 {
+        let pos = f.at
+        while pos < f.next {
+            let x = field_at(data, M_ARRAY_VALUE, pos, f.next)
+            intern_value(mut names, data, x.at, x.next)
+            pos = x.next
+        }
+    }
+}
+
+/// Turns the strings of a resolved request into references, as marshaling does.
+priv fn convert_profiles(data: [u8]) -> Vec<u8> {
+    let d = Dict.load(data)
+    let start = d.to
+    let names = move d.strings
+    let old = Names.len(names)
+    intern_attributes(mut names, data, start)
+    let r = Refs { out: std.bytes.Bytes.with_capacity(data.len() + 64), strings: move names, old, resolve: false }
+    Refs.message(mut r, data, M_EXPORT_PROFILES_SERVICE_REQUEST, 0, data.len())
+    r.out.into_vec()
+}
+
+/// The resolved form of a structurally canonical request that passed `check_profiles`.
+priv fn resolve_profiles(move strings: Names, data: [u8]) -> Vec<u8> {
+    let r = Refs { out: std.bytes.Bytes.with_capacity(data.len() * 2), strings: move strings, old: 0, resolve: true }
+    Refs.message(mut r, data, M_EXPORT_PROFILES_SERVICE_REQUEST, 0, data.len())
+    r.out.into_vec()
+}
+
+priv fn scan_profiles(w: Walker, data: [u8]) -> Info fails { Error } {
+    let info = Walker.info(w)
+    let ordered = if info.canonical { [] } else { rewrite(Signal.Profiles, data, false) }
+    let view: [u8] = if info.canonical { data } else { ordered }
+    let plain = check_profiles(Dict.load(view), view)?
+    info.canonical = info.canonical && plain
+    info
+}
+
+/// Parses a request into its resolved form.
+priv fn parse_profiles(data: [u8], neg_zero: bool) -> Vec<u8> fails { Error } {
+    let w = Walker.new()
+    if !Walker.walk(mut w, data, M_EXPORT_PROFILES_SERVICE_REQUEST, 0, data.len(), 0, false) { fail Walker.error(w) }
+    let ordered = rewrite(Signal.Profiles, data, neg_zero)
+    let d = Dict.load(ordered)
+    check_profiles(d, ordered)?
+    resolve_profiles(move d.strings, ordered)
+}

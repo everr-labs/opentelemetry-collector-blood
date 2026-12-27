@@ -1,0 +1,99 @@
+/// Composer: events of the first document to a node graph.
+namespace yamlv4
+
+@derive(Copy, Eq)
+priv enum NodeKind { Scalar, Sequence, Mapping, Alias }
+
+priv const NO_NODE: u32 = 0xFFFF_FFFF
+
+/// Index into [[yamlv4.Doc]]'s `nodes`.
+@derive(Copy)
+priv struct Node {
+    kind: NodeKind
+    tag: Tag = Tag.None
+    // Quoted, literal or folded: never implicitly typed.
+    quoted: bool = false
+    // An alias being expanded right now.
+    active: bool = false
+    line: i64
+    value: Span = Span {}
+    target: u32 = NO_NODE
+    // Collections: a range of `children`, keys and values alternating in mappings.
+    first: u32 = 0
+    count: u32 = 0
+    // The node this one was copied from by a merge.
+    origin: u32 = NO_NODE
+}
+
+priv struct Doc {
+    nodes: Vec<Node>
+    children: Vec<u32>
+    text: Vec<u8>
+    root: u32
+}
+
+@derive(Copy)
+priv struct OpenNode { node: u32, base: u64 }
+
+/// Reads the first document; `.None` when the stream holds none.
+priv fn compose(src: [u8]) -> Option<Doc> fails { Fault } {
+    let p = new_parser(src)
+    let _ = next_event(mut p)?
+    let start = next_event(mut p)?
+    if start.kind is .StreamEnd { return .None }
+
+    let nodes: Vec<Node> = []
+    let children: Vec<u32> = []
+    let anchors: Map<str, u32> = Map.new()
+    let open: Vec<OpenNode> = []
+    let pending: Vec<u32> = []
+    while true {
+        let e = next_event(mut p)?
+        let id = nodes.len().to_u32()
+        match e.kind {
+            .StreamStart | .DocumentStart => ()
+            .DocumentEnd | .StreamEnd => break
+            .Alias => {
+                let name = ascii_text(span_bytes(p, e.anchor))
+                let target = anchors.get(name) ?? NO_NODE
+                if target == NO_NODE { fail Fault { line: e.line, msg: "unknown anchor '$name' referenced" } }
+                nodes.push(Node { kind: .Alias, line: e.line, value: e.anchor, target })
+                pending.push(id)
+            }
+            .Scalar => {
+                let tag = parse_tag(span_bytes(p, e.tag))
+                let quoted = !(e.style is .Plain)
+                if tag is .None {
+                    tag = if quoted { .Str } else { meaning_tag(plain_meaning(span_bytes(p, e.value), true)) }
+                }
+                nodes.push(Node { kind: .Scalar, tag, quoted, line: e.line, value: e.value })
+                pending.push(id)
+                if e.anchor.len > 0 { anchors.insert(ascii_text(span_bytes(p, e.anchor)), id) }
+            }
+            .SequenceStart | .MappingStart => {
+                let mapping = e.kind is .MappingStart
+                let tag = parse_tag(span_bytes(p, e.tag))
+                if tag is .None { tag = if mapping { .Map } else { .Seq } }
+                nodes.push(Node { kind: if mapping { .Mapping } else { .Sequence }, tag, line: e.line })
+                pending.push(id)
+                if e.anchor.len > 0 { anchors.insert(ascii_text(span_bytes(p, e.anchor)), id) }
+                open.push(OpenNode { node: id, base: pending.len() })
+            }
+            .SequenceEnd | .MappingEnd => {
+                let .Some(o) = open.try_pop() else { break }
+                let at = o.node.to_u64()
+                nodes[at].first = children.len().to_u32()
+                nodes[at].count = (pending.len() - o.base).to_u32()
+                for i in o.base..pending.len() { children.push(pending[i]) }
+                pending.truncate(o.base)
+            }
+        }
+    }
+    let root = if pending.is_empty() { NO_NODE } else { pending[0] }
+    .Some(Doc { nodes, children, text: std.mem.take(mut p.text), root })
+}
+
+/// Text the scanner has already decoded.
+priv fn ascii_text(b: [u8]) -> str {
+    std.text.from_utf8_lossy(b)
+}
