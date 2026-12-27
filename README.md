@@ -11,6 +11,7 @@ exporters, the `forward` connector, and the `memory_limiter` and `zpages` extens
 
 - [What is compatible, what differs, and how it was checked](docs/compatibility.md)
 - [Benchmark against the Go collector](docs/benchmark.md)
+- [Run it as a sidecar in AWS Lambda](docs/lambda.md)
 
 ## Against the Go collector
 
@@ -32,7 +33,9 @@ With gzip on both sides at full load, the p99 latency is higher than Go's: 46 ms
 ## Status
 
 Blood is a young language, and this uses its version 0.0.25. Everything was built, compared and measured
-on macOS on arm64. The Linux code has been neither compiled nor run. Do not put this in production.
+on macOS on arm64. On Linux the layers for AWS Lambda are tested on arm64 and x86_64, and the command line
+program was compared with Go on arm64; [these things differ there](docs/compatibility.md#linux). Nothing has
+run in AWS yet. Do not put this in production.
 
 ## Build and run
 
@@ -62,6 +65,9 @@ service:
 
 `otelcol validate`, `print-config`, `components`, `featuregate` and `completion` work as in Go.
 
+For AWS Lambda, `tools/lambda.sh` builds the collector as an extension and packs a layer for each
+architecture. [docs/lambda.md](docs/lambda.md) says how to use them.
+
 ## Layout
 
 | | |
@@ -70,6 +76,7 @@ service:
 | `app/graph` | Pipelines and the order in which components start and stop |
 | `app/run` | Receivers, processors, exporters, extensions and the collector's telemetry about itself |
 | `app/cli`, `app/main.blood` | The command line |
+| `app/lambda` | The extension for AWS Lambda, a second program |
 | `pkgs/yamlv4` | YAML, as `go.yaml.in/yaml/v4` reads and writes it |
 | `pkgs/otlp` | OTLP: protobuf, JSON, splitting and merging, the text of the `debug` exporter |
 | `pkgs/wire` | HTTP/1.1, HTTP/2, gRPC and TLS, servers and clients |

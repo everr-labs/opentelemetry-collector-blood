@@ -71,6 +71,15 @@ pub enum Rule {
     Parent { root: u64, remote_on: u64, remote_off: u64, local_on: u64, local_off: u64 },
 }
 
+/// A span on its way to a processor. One that is sent by itself counts as moving from here on: whoever ends
+/// a span waits for room in that lane.
+pub struct Ended { span: Span, pass: Option<Pass> }
+
+fn drop_ended(pushing: Traffic, move e: Ended) {
+    let Ended { pass, .. } = move e
+    if move pass is .Some(p) { pushing.leave(move p) }
+}
+
 pub struct Tracing {
     pub rules: Vec<Rule>
     pub first: u64
@@ -79,18 +88,18 @@ pub struct Tracing {
     /// Spans that have not ended, by id.
     pub live: std.sync.Mutex<Map<u64, Span>>
     /// One lane for every processor.
-    pub taps: Vec<std.sync.Channel<Span>>
+    pub taps: Vec<std.sync.Channel<Ended>>
     pub dice: std.sync.Atomic<u64>
     /// What the zPages show, once there are any: spans that ended, by name.
     pub watched: std.sync.Atomic<bool>
     pub board: std.sync.Mutex<Map<str, Samples>>
 }
 
-pub fn Tracing.close(move t: Tracing) {
+pub fn Tracing.close(move t: Tracing, pushing: Traffic) {
     let Tracing { live, taps, board, .. } = move t
     let _ = std.sync.Mutex.into_inner(move live)
     let _ = std.sync.Mutex.into_inner(move board)
-    Vec.drain_with(move taps) { move x => std.sync.Channel.release(move x) }
+    Vec.drain_with(move taps) { move x => std.sync.Channel.close_drain(move x) { move e => drop_ended(pushing, move e) } }
 }
 
 /// Tells the span processors that nothing more comes.
@@ -209,8 +218,12 @@ fn World.end_span(w: World, at: Place, move error: Option<str>) needs { Host } {
     if s.later != "" { s.name = s.later.clone() }
     if t.is_watched() { t.keep_sample(s) }
     for i in 0..t.taps.len() {
-        let one = s.clone()
-        if w.span_pushes[i].simple { let _ = t.taps[i].send(move one) } else { let _ = t.taps[i].try_send(move one) }
+        let simple = w.span_pushes[i].simple
+        let one = Ended { span: s.clone(), pass: if simple { .Some(w.pushing.enter()) } else { .None } }
+        match move if simple { t.taps[i].send(move one) } else { t.taps[i].try_send(move one) } {
+            .Ok(_) => (),
+            .Err(.Full { item }) | .Err(.Closed { item }) => drop_ended(w.pushing, move item),
+        }
     }
 }
 
@@ -441,14 +454,23 @@ pub fn World.span_push_loop(w: World, i: u64) needs { Sys } {
     let open = true
     while open {
         let now = std.perf.now_ns()
-        let got = w.tracing[0].taps[i].recv_timeout(if p.simple { 3_600_000_000_000 } else if due > now { due - now } else { 1 })
-        if got is .Err(.Closed) { open = false }
-        let next: Option<Span> = got.ok()
-        if move next is .Some(s) {
-            held.push(move s)
-            if !p.simple && held.len() < p.size { continue }
+        match move w.tracing[0].taps[i].recv_timeout(if p.simple { 3_600_000_000_000 } else if due > now { due - now } else { 1 }) {
+            .Ok(e) => {
+                let Ended { span, pass } = move e
+                if move pass is .Some(x) {
+                    w.push_spans(p, [move span])
+                    w.pushing.leave(move x)
+                    continue
+                }
+                held.push(move span)
+                if held.len() < p.size { continue }
+            },
+            .Err(.Timeout) => (),
+            .Err(.Closed) => { open = false },
         }
+        let pass = w.gate.enter_opened(w.pushing)
         w.push_spans(p, held)
+        w.pushing.leave(move pass)
         held = []
         due = std.perf.now_ns() + p.every.to_u64()
     }

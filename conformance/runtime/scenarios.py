@@ -24,6 +24,7 @@ import socket
 import ssl
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -1218,6 +1219,10 @@ def known(text):
 def tidy(text, side, figures):
     # On macOS, Go asks the system about a certificate and prints its words; elsewhere it says this.
     text = re.sub(r"x509: \u201c[^\u201d]*\u201d certificate is not trusted", "x509: certificate signed by unknown authority", text)
+    # When a call runs out of time, Go says one or the other, whichever it notices first.
+    text = text.replace("stream terminated by RST_STREAM with error code: CANCEL", "context deadline exceeded")
+    # Go puts a space here or not, by a checksum of the program.
+    text = re.sub(r'(\{\\*"code\\*":\d+), (\\*"message)', r"\1,\2", text)
     for i, name in enumerate(["GRPC", "HTTP", "METRICS", "ZPAGES", "SINKG", "SINKH"]):
         text = re.sub(rf"\b{side.base + i}\b", name, text)
     text = text.replace(side.path, "CONFIG").replace(side.out, "OUT")
@@ -1236,8 +1241,10 @@ FRAME = r"\S[^\n\t]*\n\t\S+(?::\d+|\+0x[0-9a-f]+)"
 def hide_stacks(text):
     """Puts STACK for the calls below a log entry. Each program shows its own, so only their form is compared."""
     text = re.sub(rf"^(?:(?!TIME|\d{{4}}-\d\d){FRAME}\n?)+", "STACK\n", text, flags=re.M).replace("\nSTACK\n", " STACK\n")
-    return re.sub(r'("(?:stacktrace|code.stacktrace|exception.stacktrace)": ?)("(?:\\.|[^"\\])*")',
+    text = re.sub(r'("(?:stacktrace|code.stacktrace|exception.stacktrace)": ?)("(?:\\.|[^"\\])*")',
                   lambda m: m[1] + ("STACK" if re.fullmatch(rf"{FRAME}(?:\n{FRAME})*", json.loads(m[2])) else m[2]), text)
+    # The port has none on Linux.
+    return text if sys.platform == "darwin" else re.sub(r'(?:,? ?"(?:stacktrace|code.stacktrace|exception.stacktrace)": ?| )STACK\b', "", text)
 
 
 def log_lines(side, figures, order):

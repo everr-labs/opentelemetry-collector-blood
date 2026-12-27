@@ -1,0 +1,8 @@
+#!/bin/sh
+# The same for the images without a runtime.
+api="http://$AWS_LAMBDA_RUNTIME_API/2018-06-01/runtime/invocation"
+span='{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"5b8efff798038103d269b633813fc60c","spanId":"eee19b7ec3c1b174","name":"test"}]}]}]}'
+while request=$(curl -sS -D - -o /dev/null "$api/next" | tr -d '\r' | sed -n 's/^lambda-runtime-aws-request-id: *//Ip') && [ "$request" ]; do
+    status=$(curl -sS -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d "$span" http://localhost:4318/v1/traces)
+    curl -sS -o /dev/null -d "{\"status\":$status}" "$api/$request/response"
+done

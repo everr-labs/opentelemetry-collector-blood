@@ -643,7 +643,7 @@ fn OwnHttp.send(x: OwnHttp, sig: otlp.Signal, body: [u8], left: i64, why: str) -
 }
 
 /// Sends a request, trying again for as long as `timeout` and the exporter's own allow, or until
-/// `stop`. Gives back the error it ended with.
+/// `stop`. Gives back the error it ended with. The caller has entered `pushing`.
 fn World.ship(w: World, outlet: Outlet, sig: otlp.Signal, body: [u8], timeout: i64, stop: std.sync.WaitFlag) -> Option<str> needs { Sys } {
     let start = std.perf.now_ns()
     let own = match outlet { .Grpc(i) => w.own_grpc[i].timeout, .Http(i) => w.own_http[i].timeout, .Console => return .None }
@@ -664,7 +664,7 @@ fn World.ship(w: World, outlet: Outlet, sig: otlp.Signal, body: [u8], timeout: i
         pause = std.num.min(pause * 3 / 2, 30_000_000_000)
         if delay > 60_000_000_000 - spent { return .Some("max retry time would elapse: $text") }
         let rest = limit - spent
-        if stop.wait_timeout(std.num.max(std.num.min(delay, rest), 1).to_u64()) { return .Some("context canceled: $text") }
+        if w.gate.rest(w.pushing, stop, std.num.max(std.num.min(delay, rest), 1).to_u64()) { return .Some("context canceled: $text") }
         if delay >= rest { return .Some("$why: $text") }
     }
 }
@@ -704,10 +704,14 @@ pub fn World.metric_push_loop(w: World, i: u64) needs { Sys } {
         let now = std.perf.now_ns()
         if p.stop.wait_timeout(if due > now { due - now } else { 1 }) { break }
         due += every
+        let pass = w.gate.enter_opened(w.pushing)
         w.push_metrics(p, false)
+        w.pushing.leave(move pass)
         while due + every <= std.perf.now_ns() { due += every }
     }
+    let pass = w.pushing.enter()
     w.push_metrics(p, true)
+    w.pushing.leave(move pass)
 }
 
 fn World.push_logs(w: World, p: LogPush, entries: [Entry], last: bool) needs { Sys } {
@@ -734,7 +738,9 @@ pub fn World.log_push_loop(w: World, i: u64) needs { Sys } {
             held.push(move e)
             if !p.simple && held.len() < p.size { continue }
         }
+        let pass = w.gate.enter_opened(w.pushing)
         w.push_logs(p, held, !open)
+        w.pushing.leave(move pass)
         held = []
         due = std.perf.now_ns() + p.every.to_u64()
     }
@@ -862,12 +868,12 @@ fn World.open_outlet(mut w: World, s: otelcol.conf.Schema, e: otelcol.conf.Cfg, 
                 endpoint: bare, verbatim: true, compression: if packing == "gzip" { "gzip" } else { "" }, headers, tls, balancer_name: "pick_first", keepalive: .None,
                 user_agent: if kind == "traces" { SPAN_AGENT } else { "OTel Go OTLP over gRPC $kind exporter/$sdk" },
             }
-            w.own_grpc.push(OwnGrpc { client: std.sync.Mutex.new(wire.GrpcClient.open(g)?), timeout: limit })
+            w.own_grpc.push(OwnGrpc { client: std.sync.Mutex.new(w.open_grpc(g)?), timeout: limit })
             return .Grpc(w.own_grpc.len() - 1)
         }
         let h = wire.HttpClientConfig { tls, timeout: limit, headers, compression: if packing == "gzip" { "gzip" } else { "" } }
         let agent = if kind == "traces" { SPAN_AGENT } else { "OTel Go OTLP over HTTP/protobuf $kind exporter/${if kind == "metrics" { "1.43.0" } else { "0.14.0" }}" }
-        w.own_http.push(OwnHttp { client: std.sync.Mutex.new(wire.HttpClient.open(h)?), url: "${if secure { "https" } else { "http" }}://$bare$path", agent, timeout: limit })
+        w.own_http.push(OwnHttp { client: std.sync.Mutex.new(w.open_http(h)?), url: "${if secure { "https" } else { "http" }}://$bare$path", agent, timeout: limit })
         .Http(w.own_http.len() - 1)
     } catch { wire.Error { text, .. } => fail Failure { text } }
 }

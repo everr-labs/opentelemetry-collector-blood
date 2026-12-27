@@ -39,3 +39,50 @@ test "listen, dial, refuse" {
         Listener.close(w)
     }
 }
+
+test "the environment says where root certificates are" {
+    assert root_files("")[1] == "/etc/pki/tls/certs/ca-bundle.crt" && root_files("/a:b") == ["/a:b"]
+    assert root_dirs("")[0] == "/etc/ssl/certs" && root_dirs("/a:/b") == ["/a", "/b"]
+}
+
+test "the phase after an answer waits for its last byte" {
+    provide { Native, std.sys.Threads.Live } {
+        let s = Server.open_http(HttpServerConfig { net: AddrConfig { endpoint: "127.0.0.1:0" } }, ServerOptions { reactors: 1, workers: 1, sent_phase: true })?
+        let sent = std.sync.Shared.new(std.sync.WaitFlag.new())
+        let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
+        loop {
+            let next = s.next_loop()
+            let .Some(l) = move next else { break }
+            let t = std.sys.Thread.spawn((sent.share(), move l)) { move a =>
+                let (sent, l) = move a
+                serve(move l) { (req: Request, mut reply: Reply) -> Verdict =>
+                    if req.phase == .Sent { std.sync.Shared.with(sent) { f => f.notify_all() } } else { reply.body = std.bytes.Bytes.zeroed(16_000_000) }
+                    .Done
+                }
+                std.sync.Shared.release(move sent)
+            }
+            match move t {
+                .Ok(t) => threads.push(move t),
+                .Err(f) => {
+                    let std.sys.Thread.SpawnError { arg, .. } = move f
+                    let (sent, l) = move arg
+                    Loop.abandon(move l)
+                    std.sync.Shared.release(move sent)
+                },
+            }
+        }
+        let fd: i32 = try { dial("tcp", s.addr(), now_ns() + 1_000_000_000)?.fd } catch { Error { .. } => -1 }
+        let _ = sock_write(fd, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        let begun = wait_fd(fd, false, now_ns() + 5_000_000_000)
+        let early = std.sync.Shared.with(sent, { f => f.wait_timeout(50_000_000) })
+        let room: Vec<u8> = Vec.filled(1_048_576, 0u8)
+        let got: u64 = 0
+        while got < 16_000_000 && wait_fd(fd, false, now_ns() + 5_000_000_000) { if sock_read(fd, mut room) is .Moved { n } { got += n } else { break } }
+        let told = std.sync.Shared.with(sent, { f => f.wait_timeout(5_000_000_000) })
+        let _ = Sys.close(fd)
+        let _ = Server.stop(move s, 0)
+        Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+        std.sync.Shared.release(move sent)
+        assert begun && !early && got >= 16_000_000 && told
+    }
+}

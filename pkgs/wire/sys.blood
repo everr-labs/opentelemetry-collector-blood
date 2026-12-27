@@ -69,6 +69,14 @@ pub shareable extern service Sys {
     fn errno_darwin() -> u64 = "__error";
     @target(os: "linux")
     fn errno_linux() -> u64 = "__errno_location";
+    @target(os: "linux")
+    fn opendir(@ptr path: [u8]) -> u64 = "opendir";
+    @target(os: "linux")
+    fn readdir(dir: u64) -> u64 = "readdir";
+    @target(os: "linux")
+    fn closedir(dir: u64) -> i32 = "closedir";
+    @target(os: "linux")
+    fn readlink(@ptr path: [u8], mut out: [u8]) -> i64 = "readlink";
     /// Copies out of memory the C libraries own.
     fn peek(@ptr mut dst: [u8], src: u64, n: u64) = "memcpy";
     fn peek_addrinfo(mut dst: std.sys.CAddrInfo, src: u64, n: u64) = "memcpy";
@@ -486,5 +494,30 @@ priv fn read_file(path: str) -> Vec<u8> needs { Sys } fails { Error } {
         continue
     }
     let _ = Sys.close(fd)
+    out
+}
+
+/// The files of a directory, without links to others of them. Nothing when it cannot be read.
+priv fn files_in(dir: str) -> Vec<str> needs { Sys } {
+    let out: Vec<str> = Vec.new()
+    if !(std.os.target() is .Linux) { return out }
+    let d = Sys.opendir(c_text(dir))
+    if d == 0 { return out }
+    loop {
+        // `struct dirent`: 16 bytes, the length of the whole in two, the kind in one, the name.
+        let at = Sys.readdir(d)
+        if at == 0 { break }
+        let head: [u8; 19] = [0; 19]
+        Sys.peek(mut head, at, 19)
+        let room = std.bytes.load_u16_le(head, 16).to_u64() - 19
+        let name: Vec<u8> = Vec.zeroed_u8(room)
+        Sys.peek(mut name, at + 19, room)
+        let path = "$dir/${owned(name[0..std.bytes.find_byte(name, 0, room, 0)])}"
+        let target: [u8; 4096] = [0; 4096]
+        let n = if head[18] == 10 { Sys.readlink(c_text(path), mut target) } else { 0 }
+        if n > 0 && std.bytes.find_byte_opt(target[..n.to_u64()], '/') is .None { continue }
+        out.push(path)
+    }
+    let _ = Sys.closedir(d)
     out
 }

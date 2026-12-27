@@ -36,7 +36,7 @@ priv struct Work { rx: std.bytes.Bytes, tx: std.bytes.Bytes, acc: std.bytes.Byte
 priv struct HttpCore {
     cfg: HttpClientConfig, headers: Vec<Header>, host: str, coding: Option<Coding>,
     proxy: Option<Url>, rules: ProxyRules, h2: bool, reuse: bool, idle_ns: i64, per_host: u64,
-    tls: std.sync.Mutex<Vec<ClientTls>>, pool: std.sync.Mutex<HttpPool>, gate: std.sync.Semaphore, q: Queue,
+    tls: std.sync.Mutex<Vec<ClientTls>>, roots: std.sync.Mutex<Roots>, pool: std.sync.Mutex<HttpPool>, gate: std.sync.Semaphore, q: Queue,
     jar: std.sync.Mutex<CookieJar>, scratch: std.sync.Mutex<Vec<Scratch>>, work: std.sync.Mutex<Vec<Work>>,
     handles: std.sync.Atomic<u32>, threads: std.sync.Mutex<Vec<std.sys.Thread<()>>>,
 }
@@ -213,7 +213,8 @@ priv fn http_shake(c: HttpCore, mut s: Sock, name: str, peer: str, bare_text: bo
         try {
             if v.is_empty() {
                 let alpn: [u8] = if c.h2 { b"\x02h2\x08http/1.1" } else { b"" }
-                if client_tls_open(TlsClientConfig {}, alpn.to_vec())? is .Some(t) { v.push(t) }
+                let made = std.sync.Mutex.with(c.roots) { mut r => try client_tls_open(TlsClientConfig {}, alpn.to_vec(), .Some(r)) }
+                if move made? is .Some(t) { v.push(move t) }
             }
             shown = tls_server_name(v[0].cfg, name)
             .Ok(client_tls_session(mut v[0], fd, s.ssl, shown)?)
@@ -440,7 +441,7 @@ priv const IDLE_TOKEN: u64 = 1 << 63
 
 priv fn http_io(c: HttpCore) needs { Sys, Ossl } {
     let keep = Keep { time: c.cfg.http2_read_idle_timeout, timeout: or_default(c.cfg.http2_ping_timeout, 15 * SECOND), without_stream: true }
-    let hub = hub_new(c.q, false, keep, Vec.new(), 1_048_896, steps_of(0, 0, 16))
+    let hub = hub_new(c.q, false, keep, Vec.new_linear(), 1_048_896, steps_of(0, 0, 16))
     let quiet: Vec<u64> = []
     loop {
         let closed = false

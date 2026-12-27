@@ -195,7 +195,12 @@ class Side:
                 pass
             r = c.getresponse()
             kept = sorted((k, v) for k, v in r.getheaders() if k != "Date")
-            answer = [r.status, r.reason, kept, r.read().decode("latin-1")]
+            text = r.read().decode("latin-1")
+            # Go puts a space here or not, by a checksum of the program.
+            if re.match(r'\{"code":\d+, "message"', text):
+                text = text.replace(", ", ",", 1)
+                kept = [(k, str(int(v) - 1) if k == "Content-Length" else v) for k, v in kept]
+            answer = [r.status, r.reason, kept, text]
             if c.sock is not None:
                 self.line = c
             return answer

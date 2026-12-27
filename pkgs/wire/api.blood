@@ -4,7 +4,9 @@ namespace wire
 @derive(Copy, Eq, Show) pub enum Proto { Grpc, Http1, Http2 }
 /// `Shake`: a TLS handshake with an HTTP server failed, `fault` says why. There is no request then, and
 /// nobody reads the reply. Only with `faults_to_handler`.
-@derive(Copy, Eq, Show) pub enum Phase { Head, Call, Shake }
+/// `Sent`: every answer this thread gave before has been written, or its connection is gone. There is no
+/// request then either. Only with `sent_phase`.
+@derive(Copy, Eq, Show) pub enum Phase { Head, Call, Shake, Sent }
 @derive(Copy, Eq, Show) pub enum FaultStage { Decoder, Body }
 
 /// `Done`: the reply is the answer. `Block`: call again on a worker thread, where it may block.

@@ -236,13 +236,14 @@ priv fn use_key_pair(ctx: SslCtx, p: Pems) needs { Ossl } fails { Error } {
     if !used { fail config_error("tls: private key does not match public key") }
 }
 
-/// Adds every certificate of a PEM bundle to the trust store. False when there is none.
-priv fn add_roots(ctx: SslCtx, pem: [u8], as_client_ca: bool) -> bool needs { Ossl } {
+/// Adds every certificate of a PEM bundle to a trust store, and to what the server `to` tells its
+/// clients to have. False when there is none.
+priv fn add_roots(store: SslHandle, pem: [u8], to: Option<SslCtx>) -> bool needs { Ossl } {
     let any = false
     if Ossl.bio_from(pem, pem.len().to_i32()) is .Some(bio) {
         while Ossl.read_x509(bio, 0, 0, 0) is .Some(x) {
-            let _ = Ossl.store_add(Ossl.ctx_store(ctx), x)
-            if as_client_ca { let _ = Ossl.ctx_add_client_ca(ctx, x) }
+            let _ = Ossl.store_add(store, x)
+            if to is .Some(ctx) { let _ = Ossl.ctx_add_client_ca(ctx, x) }
             Ossl.x509_free(x)
             any = true
         }
@@ -252,10 +253,71 @@ priv fn add_roots(ctx: SslCtx, pem: [u8], as_client_ca: bool) -> bool needs { Os
     any
 }
 
-priv fn add_system_roots(ctx: SslCtx) needs { Ossl } {
-    let _ = Ossl.ctx_default_roots(ctx)
-    if DARWIN { let _ = Ossl.store_load_file(Ossl.ctx_store(ctx), c_text("/etc/ssl/cert.pem")) }
-    Ossl.err_clear()
+/// Where Go's `crypto/x509` looks on Linux: the first of the files that can be read, and all directories.
+priv const ROOT_FILES: [str; 6] = [
+    "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem",
+    "/etc/pki/tls/cacert.pem", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/ssl/cert.pem",
+]
+priv const ROOT_DIRS: [str; 2] = ["/etc/ssl/certs", "/etc/pki/tls/certs"]
+
+/// The files to try and the directories to read; what the environment sets replaces the usual ones.
+priv fn root_files(set: str) -> Vec<str> { if set.is_empty() { ROOT_FILES.to_vec() } else { [set.clone()] } }
+priv fn root_dirs(set: str) -> Vec<str> { if set.is_empty() { ROOT_DIRS.to_vec() } else { std.text.split(set, ":") } }
+
+priv fn add_system_roots(store: SslHandle) needs { Sys, Ossl } {
+    if DARWIN {
+        let _ = Ossl.store_default_roots(store)
+        let _ = Ossl.store_load_file(store, c_text("/etc/ssl/cert.pem"))
+        Ossl.err_clear()
+        return
+    }
+    let used: str = ""
+    for path in root_files(env_any(["SSL_CERT_FILE"])) {
+        let pem = read_file(path) catch { Error { .. } => continue }
+        let _ = add_roots(store, pem, .None)
+        used = path.clone()
+        break
+    }
+    for dir in root_dirs(env_any(["SSL_CERT_DIR"])) {
+        for path in files_in(dir) {
+            if path == used { continue }
+            let pem = read_file(path) catch { Error { .. } => continue }
+            let _ = add_roots(store, pem, .None)
+        }
+    }
+}
+
+/// Go trusts every certificate in a pool, roots or not.
+priv const PARTIAL_CHAIN: u64 = 0x80000
+
+/// The system's root certificates for any number of clients. Reading them takes longer than all else a
+/// client does to start, so they are read once, by the first TLS session.
+pub linear struct Roots { priv store: std.sync.Shared<std.sync.Mutex<Option<SslHandle>>> }
+
+pub fn Roots.new() -> Roots { Roots { store: std.sync.Shared.new(std.sync.Mutex.new(.None)) } }
+
+pub fn Roots.share(r: Roots) -> Roots { Roots { store: r.store.share() } }
+
+/// The roots a client was given, or its own.
+priv fn roots_of(given: Option<view Roots>) -> Roots { match given { .Some(r) => r.share(), .None => Roots.new() } }
+
+pub fn Roots.close(move r: Roots) needs { Ossl } {
+    let Roots { store } = move r
+    std.sync.Shared.release_with(move store) { move m => if std.sync.Mutex.into_inner(move m) is .Some(s) { Ossl.store_free(s) } }
+}
+
+/// Has a context trust them.
+priv fn roots_lend(r: Roots, ctx: SslCtx) needs { Sys, Ossl } {
+    std.sync.Shared.with(r.store) { m => std.sync.Mutex.with(m) { mut held =>
+        if held is .None {
+            held = Ossl.store_new()
+            if held is .Some(s) {
+                let _ = Ossl.store_set_flags(s, PARTIAL_CHAIN)
+                add_system_roots(s)
+            }
+        }
+        if held is .Some(s) { Ossl.ctx_share_store(ctx, s) }
+    } }
 }
 
 priv struct Settings { versions: VersionRange, ciphers: str, groups: str }
@@ -283,7 +345,7 @@ priv fn new_context(server: bool, s: Settings) -> SslCtx needs { Ossl } fails { 
     // Server cipher order but ChaCha20 for clients that lead with it, no compression, no
     // renegotiation, a missing close_notify is an EOF.
     let _ = Ossl.ctx_set_options(ctx, (1u64 << 22) | (1u64 << 21) | (1u64 << 17) | (1u64 << 30) | (1u64 << 7))
-    let _ = Ossl.store_set_flags(Ossl.ctx_store(ctx), 0x80000)
+    let _ = Ossl.store_set_flags(Ossl.ctx_store(ctx), PARTIAL_CHAIN)
     Ossl.err_clear()
     ctx
 }
@@ -366,7 +428,7 @@ priv fn build_server_context(s: Settings, p: Pems, ca: Vec<u8>, alpn: u64) -> Ss
     }
     Ossl.ctx_set_alpn_select(ctx, Ossl.alpn_select_ptr(), alpn)
     if !ca.is_empty() {
-        if !add_roots(ctx, ca, true) {
+        if !add_roots(Ossl.ctx_store(ctx), ca, .Some(ctx)) {
             Ossl.ctx_free(ctx)
             fail config_error("failed to load client CA CertPool: failed to parse CA")
         }
@@ -417,11 +479,28 @@ priv const ALERT_INTERNAL: [u8; 7] = [0x15, 3, 1, 0, 2, 2, 80]
 // ---- client side ----
 
 priv struct ClientTls {
-    cfg: TlsClientConfig, settings: Settings, alpn: Vec<u8>, ctx: SslCtx, pems: Pems, next_reload: u64,
+    cfg: TlsClientConfig, settings: Settings, alpn: Vec<u8>, ctx: SslCtx, pems: Pems, next_reload: u64, roots: Roots,
+    /// The context still lacks the system's roots.
+    bare: bool,
+}
+
+/// What `client_tls_open` made, as clients keep it.
+priv fn client_tls_list(move made: Option<ClientTls>) -> Vec<ClientTls> {
+    let out: Vec<ClientTls> = Vec.new_linear()
+    if move made is .Some(t) { out.push(move t) }
+    out
+}
+
+priv fn client_tls_close(move all: Vec<ClientTls>) needs { Ossl } {
+    Vec.drain_with(move all) { move t =>
+        let ClientTls { ctx, roots, .. } = move t
+        Ossl.ctx_free(ctx)
+        Roots.close(move roots)
+    }
 }
 
 /// `.None` when the configuration means plain text (`insecure` without a CA).
-priv fn client_tls_open(cfg: TlsClientConfig, alpn: Vec<u8>) -> Option<ClientTls> needs { Sys, Ossl } fails { Error } {
+priv fn client_tls_open(cfg: TlsClientConfig, alpn: Vec<u8>, roots: Option<view Roots>) -> Option<ClientTls> needs { Sys, Ossl } fails { Error } {
     if cfg.insecure && !has_ca(cfg.common) { return .None }
     try {
         let c: view TlsConfig = cfg.common
@@ -434,15 +513,16 @@ priv fn client_tls_open(cfg: TlsClientConfig, alpn: Vec<u8>) -> Option<ClientTls
             pems = load_pems(c) catch { Error { text, .. } => fail config_error("failed to load TLS cert and key: $text") }
         }
         let settings = tls_settings(c, alpn.len() == 3)?
-        let ctx = build_client_context(cfg, settings, pems, alpn)?
+        let (ctx, bare) = build_client_context(cfg, settings, pems, alpn)?
         Option.Some(ClientTls {
             cfg: cfg.clone(), settings: move settings, alpn: alpn.clone(), ctx, pems: move pems,
-            next_reload: after(now_ns(), c.reload_interval),
+            next_reload: after(now_ns(), c.reload_interval), roots: roots_of(roots), bare,
         })
     } catch { Error { kind, text } => fail Error { kind, text: "failed to load TLS config: $text" } }
 }
 
-priv fn build_client_context(cfg: TlsClientConfig, s: Settings, p: Pems, alpn: Vec<u8>) -> SslCtx needs { Sys, Ossl } fails { Error } {
+/// A context, and whether it is without roots because it is to trust the system's and no others.
+priv fn build_client_context(cfg: TlsClientConfig, s: Settings, p: Pems, alpn: Vec<u8>) -> (SslCtx, bool) needs { Sys, Ossl } fails { Error } {
     let ctx = new_context(false, s)?
     if !p.cert.is_empty() {
         try { use_key_pair(ctx, p)? } catch {
@@ -454,11 +534,13 @@ priv fn build_client_context(cfg: TlsClientConfig, s: Settings, p: Pems, alpn: V
     }
     let ca: Vec<u8> = std.bytes.of_str(cfg.common.ca_pem)
     if !cfg.common.ca_file.is_empty() { ca = read_file(cfg.common.ca_file) catch { Error { .. } => Vec.new() } }
-    if ca.is_empty() || cfg.common.include_system_ca_certs_pool { add_system_roots(ctx) }
-    if !ca.is_empty() { let _ = add_roots(ctx, ca, false) }
+    if !ca.is_empty() {
+        if cfg.common.include_system_ca_certs_pool { add_system_roots(Ossl.ctx_store(ctx)) }
+        let _ = add_roots(Ossl.ctx_store(ctx), ca, .None)
+    }
     if alpn.len() > 0 { let _ = Ossl.ctx_set_alpn(ctx, alpn, alpn.len().to_u32()) }
     Ossl.ctx_set_verify(ctx, if cfg.insecure_skip_verify { 0 } else { 1 }, .Some(Ossl.verify_reject_ptr()))
-    ctx
+    (ctx, ca.is_empty())
 }
 
 /// The name a client checks the certificate against and sends as SNI.
@@ -472,10 +554,15 @@ priv fn client_tls_session(mut t: ClientTls, fd: i32, over: Option<Ssl>, name: s
     let files = !c.cert_file.is_empty() || !c.key_file.is_empty()
     if c.reload_interval != 0 && files && now_ns() > t.next_reload {
         let pems = load_pems(c) catch { Error { text, .. } => fail Error { kind: .Tls, text: "failed to load TLS cert and key: $text" } }
-        let ctx = build_client_context(t.cfg, t.settings, pems, t.alpn) catch { Error { text, .. } => fail Error { kind: .Tls, text: text.clone() } }
+        let (ctx, bare) = build_client_context(t.cfg, t.settings, pems, t.alpn) catch { Error { text, .. } => fail Error { kind: .Tls, text: text.clone() } }
         Ossl.ctx_free(t.ctx)
         t.ctx = ctx
+        t.bare = bare
         t.next_reload = after(now_ns(), t.cfg.common.reload_interval)
+    }
+    if t.bare {
+        roots_lend(t.roots, t.ctx)
+        t.bare = false
     }
     let .Some(ssl) = Ossl.ssl_new(t.ctx) else { fail Error { kind: .Tls, text: "tls: out of memory" } }
     if over is .Some(outer) {

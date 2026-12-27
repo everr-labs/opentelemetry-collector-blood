@@ -1,0 +1,36 @@
+/// What Lambda tells an extension.
+namespace otelcol.lambda
+
+/// The answer to `event/next`. A deadline is Unix time in milliseconds.
+@derive(Eq, Show)
+enum Event { Invoke { request: str, deadline_ms: i64 }, Shutdown { reason: str, deadline_ms: i64 } }
+
+fn Event.parse(body: [u8]) -> Event fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    let deadline_ms = c.field("deadlineMs")?.as_i64()?
+    if c.field("eventType")?.as_str()? == "SHUTDOWN" { return .Shutdown { reason: c.str_or("shutdownReason", "")?, deadline_ms } }
+    .Invoke { request: c.field("requestId")?.as_str()?, deadline_ms }
+}
+
+/// The requests whose function has ended, out of one delivery of the Telemetry API.
+fn ended(body: [u8]) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let list = std.json.Cursor.new(body)
+    while list.next_elem()? is .Some(e) {
+        if e.str_or("type", "")? == "platform.runtimeDone" { out.push(e.field("record")?.field("requestId")?.as_str()?) }
+    }
+    out
+}
+
+test "events are read" {
+    assert Event.parse("{\"eventType\":\"INVOKE\",\"deadlineMs\":676051,\"requestId\":\"3da1\",\"invokedFunctionArn\":\"arn:x\",\"tracing\":{\"type\":\"X-Amzn-Trace-Id\",\"value\":\"Root=1\"}}")? == Event.Invoke { request: "3da1", deadline_ms: 676051 }
+    assert Event.parse("{\"eventType\":\"SHUTDOWN\",\"shutdownReason\":\"spindown\",\"deadlineMs\":676051}")? == Event.Shutdown { reason: "spindown", deadline_ms: 676051 }
+    assert (try Event.parse("{\"message\":\"no\"}")) is .Err(_)
+}
+
+test "a delivery names the requests that ended" {
+    let mixed = "[{\"time\":\"t\",\"type\":\"platform.start\",\"record\":{\"requestId\":\"a\"}},{\"time\":\"t\",\"type\":\"function\",\"record\":\"platform.runtimeDone\"},{\"time\":\"t\",\"type\":\"platform.runtimeDone\",\"record\":{\"requestId\":\"b\",\"status\":\"success\",\"metrics\":{\"durationMs\":1.5}}},{\"type\":\"platform.runtimeDone\",\"record\":{\"status\":\"timeout\",\"requestId\":\"c\"}}]"
+    assert ended(mixed)? == ["b", "c"]
+    assert ended("[]")? == []
+    assert (try ended("{}")) is .Err(_)
+}

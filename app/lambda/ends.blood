@@ -1,0 +1,79 @@
+/// The Telemetry API, which tells when the function has ended.
+namespace otelcol.lambda
+
+/// The listener for deliveries. `done` has the requests that ended, and a `.None` once Lambda has its answer
+/// to all deliveries before it.
+struct Ends { server: wire.Server, threads: Vec<std.sys.Thread<()>>, done: std.sync.Shared<std.sync.Channel<Option<str>>> }
+
+/// Listens and has Lambda deliver.
+fn Ends.open(x: Extension) -> Ends needs { otelcol.run.Sys } fails { otelcol.Failed } {
+    // No time limits: the clock runs on while the environment is frozen.
+    let config = wire.HttpServerConfig { net: wire.AddrConfig { endpoint: "0.0.0.0:0" }, read_header_timeout: 0, write_timeout: 0, keepalive: .None }
+    let server = try { wire.Server.open_http(config, wire.ServerOptions { reactors: 1, workers: 1, sent_phase: true })? } catch { wire.Error { text, .. } => fail otelcol.Failed { msg: text } }
+    let port = server.addr()
+    port = otelcol.conf.cut(port, (port.rfind(":") ?? 0) + 1, port.len())
+    let e = Ends { server: move server, threads: Vec.new_linear(), done: std.sync.Shared.new(std.sync.Channel.unbounded()) }
+    e.serve()
+    let wish = "{\"schemaVersion\":\"2025-01-29\",\"types\":[\"platform\"],\"buffering\":{\"maxItems\":1000,\"maxBytes\":262144,\"timeoutMs\":25},\"destination\":{\"protocol\":\"HTTP\",\"URI\":\"http://sandbox.localdomain:$port\"}}"
+    let answer = try x.call("PUT", "/2022-07-01/telemetry", [], wish)
+    let why: str = match answer { .Ok(a) => if a.status == 200 { "" } else { "it answered ${a.status}" }, .Err(f) => f.msg.clone() }
+    if why != "" {
+        Ends.close(move e)
+        fail otelcol.Failed { msg: why }
+    }
+    e
+}
+
+fn Ends.serve(mut e: Ends) needs { otelcol.run.Sys } {
+    loop {
+        let next = e.server.next_loop()
+        let .Some(l) = move next else { break }
+        let started = std.sys.Thread.spawn((e.done.share(), move l)) { move a =>
+            let (done, l) = move a
+            wire.serve(move l) { (req: wire.Request, mut reply: wire.Reply) -> wire.Verdict => note(done, req) }
+            release(move done)
+        }
+        match move started {
+            .Ok(t) => e.threads.push(move t),
+            .Err(f) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move f
+                let (done, l) = move arg
+                wire.Loop.abandon(move l)
+                release(move done)
+            },
+        }
+    }
+}
+
+fn note(done: std.sync.Shared<std.sync.Channel<Option<str>>>, req: wire.Request) -> wire.Verdict {
+    if req.phase == .Sent { std.sync.Shared.with(done) { c => let _ = c.send(.None) } }
+    // Whatever it was, it does not get better when Lambda sends it again.
+    for id in ended(req.body) ?? [] { std.sync.Shared.with(done) { c => let _ = c.send(.Some(id.clone())) } }
+    .Done
+}
+
+fn release(move done: std.sync.Shared<std.sync.Channel<Option<str>>>) { std.sync.Shared.release_with(move done) { move c => std.sync.Channel.release(move c) } }
+
+/// Waits for the function to end with `request`, or for the time `until`. A delivery whose answer the freeze
+/// holds back would come again.
+fn Ends.wait(e: Ends, request: str, until: u64) {
+    let ended = false
+    std.sync.Shared.with(e.done) { c =>
+        loop {
+            let now = std.perf.now_ns()
+            if now >= until { break }
+            match c.recv_timeout(until - now) {
+                .Ok(.Some(id)) => { if id == request { ended = true } },
+                .Ok(.None) => { if ended { break } },
+                .Err(_) => (),
+            }
+        }
+    }
+}
+
+fn Ends.close(move e: Ends) needs { otelcol.run.Sys } {
+    let Ends { server, threads, done } = move e
+    let _ = wire.Server.stop(move server, 0)
+    Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+    release(move done)
+}

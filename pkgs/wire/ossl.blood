@@ -28,10 +28,13 @@ pub shareable extern service Ossl {
     fn store_ctx_get_error(c: u64) -> i32 = "X509_STORE_CTX_get_error";
     fn ctx_set_verify(c: SslCtx, mode: i32, cb: Option<std.ffi.CFn<fn(i32, u64) -> i32>>) = "SSL_CTX_set_verify";
     fn ctx_store(c: SslCtx) -> SslHandle = "SSL_CTX_get_cert_store";
-    fn ctx_default_roots(c: SslCtx) -> i32 = "SSL_CTX_set_default_verify_paths";
+    fn ctx_share_store(c: SslCtx, s: SslHandle) = "SSL_CTX_set1_cert_store";
     fn ctx_add_client_ca(c: SslCtx, x: X509) -> i32 = "SSL_CTX_add_client_CA";
     fn ctx_set_alpn(c: SslCtx, @ptr protos: [u8], n: u32) -> i32 = "SSL_CTX_set_alpn_protos";
     fn ctx_set_alpn_select(c: SslCtx, cb: std.ffi.CFn<fn(u64, std.ffi.MutPtr<u64>, std.ffi.MutPtr<u8>, std.ffi.Ptr<u8>, u32, u64) -> i32>, arg: u64) = "SSL_CTX_set_alpn_select_cb";
+    fn store_new() -> Option<SslHandle> = "X509_STORE_new";
+    fn store_free(s: SslHandle) = "X509_STORE_free";
+    fn store_default_roots(s: SslHandle) -> i32 = "X509_STORE_set_default_paths";
     fn store_add(s: SslHandle, x: X509) -> i32 = "X509_STORE_add_cert";
     fn store_set_flags(s: SslHandle, flags: u64) -> i32 = "X509_STORE_set_flags";
     fn store_load_file(s: SslHandle, @ptr path: [u8]) -> i32 = "X509_STORE_load_file";

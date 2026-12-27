@@ -46,7 +46,8 @@ pub fn HttpClientConfig.validate(c: HttpClientConfig) -> Option<str> {
     .None
 }
 
-pub fn HttpClient.open(cfg: HttpClientConfig) -> HttpClient needs { Host } fails { Error } {
+/// Clients given the same `roots` share them.
+pub fn HttpClient.open(cfg: HttpClientConfig, roots: Option<view Roots> = .None) -> HttpClient needs { Host } fails { Error } {
     quiet_pipes()
     let coding: Option<Coding> = .None
     if !cfg.compression.is_empty() && cfg.compression != "none" {
@@ -55,14 +56,13 @@ pub fn HttpClient.open(cfg: HttpClientConfig) -> HttpClient needs { Host } fails
     }
     let h2 = cfg.force_attempt_http2 || cfg.http2_read_idle_timeout > 0
     let alpn: [u8] = if h2 { b"\x02h2\x08http/1.1" } else { b"" }
-    let tls: Vec<ClientTls> = Vec.new()
-    if client_tls_open(cfg.tls, alpn.to_vec())? is .Some(t) { tls.push(t) }
+    let tls = client_tls_list(client_tls_open(cfg.tls, alpn.to_vec(), roots)?)
     let proxy: Option<Url> = .None
     if !cfg.proxy_url.is_empty() {
-        proxy = try { .Some(parse_url(cfg.proxy_url, true)?) } catch { Error { kind, text } => { for t in tls { Ossl.ctx_free(t.ctx) }; fail Error { kind, text } } }
+        proxy = try { .Some(parse_url(cfg.proxy_url, true)?) } catch { Error { kind, text } => { client_tls_close(move tls); fail Error { kind, text } } }
     }
     let q: Queue = Queue.open() catch { std.os.Errno { code } => {
-        for t in tls { Ossl.ctx_free(t.ctx) }
+        client_tls_close(move tls)
         fail Error { kind: .Io, text: sys_error_text(code) }
     } }
     let host: str = ""
@@ -82,7 +82,7 @@ pub fn HttpClient.open(cfg: HttpClientConfig) -> HttpClient needs { Host } fails
     }
     let core = std.sync.Shared.new(HttpCore {
         cfg: cfg.clone(), headers: move headers, host: move host, coding, proxy: move proxy, rules: proxy_rules(), h2, reuse, idle_ns, per_host,
-        tls: std.sync.Mutex.new(move tls),
+        tls: std.sync.Mutex.new(move tls), roots: std.sync.Mutex.new(roots_of(roots)),
         pool: std.sync.Mutex.new(HttpPool { hosts: Vec.new_linear(), idle: [], newborn: Vec.new_linear(), waiting: 0, next_id: 0, closed: false, wake_at: 0 }),
         gate: std.sync.Semaphore.new(0), q, jar: std.sync.Mutex.new(jar_new()), scratch: std.sync.Mutex.new(Vec.new<Scratch>()),
         work: std.sync.Mutex.new(Vec.new<Work>()), handles: std.sync.Atomic.new<u32>(1), threads: std.sync.Mutex.new(Vec.new_linear<std.sys.Thread<()>>()),
@@ -110,8 +110,9 @@ pub fn HttpClient.open(cfg: HttpClientConfig) -> HttpClient needs { Host } fails
 
 priv fn http_release(move core: std.sync.Shared<HttpCore>) needs { Sys, Ossl } {
     std.sync.Shared.release_with(move core) { move c =>
-        let HttpCore { tls, pool, threads, scratch, work, jar, q, .. } = move c
-        for t in std.sync.Mutex.into_inner(move tls) { Ossl.ctx_free(t.ctx) }
+        let HttpCore { tls, roots, pool, threads, scratch, work, jar, q, .. } = move c
+        client_tls_close(std.sync.Mutex.into_inner(move tls))
+        Roots.close(std.sync.Mutex.into_inner(move roots))
         let HttpPool { hosts, idle, newborn, .. } = std.sync.Mutex.into_inner(move pool)
         for i in idle { sock_close(i.conn.sock) }
         Vec.drain_with(move newborn) { move b => let H2Conn { link, .. } = move b; link_release(move link) }

@@ -26,12 +26,12 @@ fn Ticket.release(move t: std.sync.Shared<Ticket>) {
 }
 
 /// A request in the queue. Without a ticket its room is freed by whoever sends it.
-pub struct Job { parcel: Parcel, size: i64, ticket: Option<std.sync.Shared<Ticket>> }
+pub struct Job { parcel: Parcel, size: i64, ticket: Option<std.sync.Shared<Ticket>>, pass: Pass }
 
 const LATE: str = "context deadline exceeded"
 
 /// Pieces ready to send together, with the requests they came from.
-pub struct Load { parcel: Parcel, tickets: Vec<std.sync.Shared<Ticket>> }
+pub struct Load { parcel: Parcel, tickets: Vec<std.sync.Shared<Ticket>>, pass: Pass }
 
 pub struct Backoff {
     pub initial: i64
@@ -79,6 +79,7 @@ pub struct Helper {
     pub loads: std.sync.Channel<Load>
     /// Wakes one caller waiting for room.
     pub freed: std.sync.Channel<u8>
+    pub traffic: Traffic
     pub partitions: std.sync.Atomic<i64>
     pub stop: std.sync.WaitFlag
     pub m_flight: u64
@@ -96,9 +97,9 @@ pub struct Helper {
 }
 
 pub fn Helper.close(move h: Helper) {
-    let Helper { jobs, loads, freed, .. } = move h
-    std.sync.Channel.close_drain(move jobs) { move j => drop_job(move j) }
-    std.sync.Channel.close_drain(move loads) { move l => drop_load(move l) }
+    let Helper { jobs, loads, freed, traffic, .. } = move h
+    std.sync.Channel.close_drain(move jobs) { move j => drop_job(traffic, move j) }
+    std.sync.Channel.close_drain(move loads) { move l => drop_load(traffic, move l) }
     std.sync.Channel.release(move freed)
 }
 
@@ -108,13 +109,13 @@ fn Helper.measure(h: Helper, p: Parcel) -> i64 {
 
 /// Takes `size` of the queue's room, waiting for it until `due` when the queue is set to block.
 /// Gives back what kept it from doing so, or an empty text.
-fn Helper.reserve(h: Helper, size: i64, due: u64) -> str {
+fn World.reserve(w: World, h: Helper, size: i64, due: u64, by: Stop) -> str {
     let seen = h.used.load(.Acquire)
     loop {
         if seen + size > h.room {
             if !h.block { return "sending queue is full" }
             if due != 0 && std.perf.now_ns() >= due { return LATE.clone() }
-            let _ = h.freed.recv_timeout(20_000_000)
+            let _ = w.wait_out(by) { h.freed.recv_timeout(20_000_000) }
             seen = h.used.load(.Acquire)
             continue
         }
@@ -174,45 +175,53 @@ fn World.admit_job(w: World, h: Helper, move p: Parcel, items: i64) -> Option<Fa
     w.measure(h.m_enqueue_bytes, p.data.len().to_i64())
     let size = h.measure(p)
     if size == 0 { return .None }
-    let refused: str = if size > h.room { "element size too large" } else { h.reserve(size, p.due) }
+    let refused: str = if size > h.room { "element size too large" } else { w.reserve(h, size, p.due, p.by) }
     if refused != "" { return .Some(Fault { cause: if refused == LATE { .Deadline } else { .Other }, text: move refused }) }
-    let due = p.due
+    let (due, by) = (p.due, p.by)
     if !h.wait { p.due = 0 }
     if !h.wait && h.batching.is_none() {
-        let _ = send_job(h, Job { parcel: move p, size, ticket: .None })
+        let _ = send_job(h, Job { parcel: move p, size, ticket: .None, pass: h.traffic.enter() })
         return .None
     }
     let ticket = Ticket.new(size)
-    if !send_job(h, Job { parcel: move p, size, ticket: .Some(ticket.share()) }) || !h.wait {
+    if !send_job(h, Job { parcel: move p, size, ticket: .Some(ticket.share()), pass: h.traffic.enter() }) || !h.wait {
         Ticket.release(move ticket)
         return .None
     }
-    let fault = std.sync.Shared.with(ticket) { t =>
+    let fault = w.wait_out(by) { h.outcome(ticket, size, due) }
+    Ticket.release(move ticket)
+    fault
+}
+
+/// Waits until a request was handled, or until `due` when nobody has taken it by then.
+fn Helper.outcome(h: Helper, ticket: std.sync.Shared<Ticket>, size: i64, due: u64) -> Option<Fault> {
+    let last = due
+    std.sync.Shared.with(ticket) { t =>
         loop {
             let now = std.perf.now_ns()
-            if t.done.wait_timeout(if due > now { std.num.min(due - now, 1_000_000_000) } else { 1_000_000_000 }) { break }
-            if due == 0 || std.perf.now_ns() < due { continue }
+            if t.done.wait_timeout(if last > now { std.num.min(last - now, 1_000_000_000) } else { 1_000_000_000 }) { break }
+            if last == 0 || std.perf.now_ns() < last { continue }
             // Nobody took it yet, so nobody will.
             let (_, gone) = t.state.compare_exchange(0, 2, .AcqRel, .Acquire)
             if gone {
                 h.free(size)
                 return Option<Fault>.Some(Fault { text: LATE, cause: .Deadline })
             }
-            due = 0
+            last = 0
         }
         t.fault.with { mut f => std.mem.replace(mut f, .None) }
     }
-    Ticket.release(move ticket)
-    fault
 }
 
-fn drop_job(move j: Job) {
-    let Job { ticket, .. } = move j
+fn drop_job(t: Traffic, move j: Job) {
+    let Job { ticket, pass, .. } = move j
+    t.leave(move pass)
     match move ticket { .Some(t) => Ticket.release(move t), .None => () }
 }
 
-fn drop_load(move l: Load) {
-    let Load { tickets, .. } = move l
+fn drop_load(t: Traffic, move l: Load) {
+    let Load { tickets, pass, .. } = move l
+    t.leave(move pass)
     Vec.drain_with(move tickets) { move t => Ticket.release(move t) }
 }
 
@@ -220,7 +229,7 @@ fn send_job(h: Helper, move j: Job) -> bool {
     match h.jobs.send(move j) {
         .Ok(_) => true,
         .Err(.Full { item }) | .Err(.Closed { item }) => {
-            drop_job(move item)
+            drop_job(h.traffic, move item)
             false
         },
     }
@@ -263,10 +272,11 @@ pub fn World.consume_loop(w: World, i: u64) needs { Sys } {
         match h.jobs.recv_timeout(3_600_000_000_000) {
             .Ok(j) => {
                 if !j.claim() {
-                    drop_job(move j)
+                    drop_job(h.traffic, move j)
                     continue
                 }
-                let Job { parcel, size, ticket } = move j
+                let Job { parcel, size, ticket, pass } = move j
+                parcel.by = .Queue(i)
                 let fault = w.send_or_drop(h, parcel)
                 match move ticket {
                     .Some(t) => {
@@ -276,6 +286,7 @@ pub fn World.consume_loop(w: World, i: u64) needs { Sys } {
                     },
                     .None => h.free(size),
                 }
+                h.traffic.leave(move pass)
             },
             .Err(.Timeout) => (),
             .Err(.Closed) => { open = false },
@@ -290,9 +301,11 @@ pub fn World.load_loop(w: World, i: u64) needs { Sys } {
     while open {
         match h.loads.recv_timeout(3_600_000_000_000) {
             .Ok(l) => {
-                let Load { parcel, tickets } = move l
+                let Load { parcel, tickets, pass } = move l
+                parcel.by = .Queue(i)
                 let fault = w.send_or_drop(h, parcel)
                 settle(h, move tickets, fault)
+                h.traffic.leave(move pass)
             },
             .Err(.Timeout) => (),
             .Err(.Closed) => { open = false },
@@ -322,16 +335,21 @@ pub fn World.gather_loop(w: World, i: u64) needs { Sys } {
     let .Some(b) = h.batching else { return }
     let parts = Vec.new_linear<Filling>()
     let open = true
+    let held = false
     while open {
         let now = std.perf.now_ns()
         let due = now + 3_600_000_000_000
         for p in parts { if p.due < due { due = p.due } }
-        match h.jobs.recv_timeout(if due > now { due - now } else { 1 }) {
-            .Ok(j) => if j.claim() { w.gather(h, b, mut parts, move j) } else { drop_job(move j) },
+        match h.jobs.recv_timeout(if held { NAP } else if due > now { due - now } else { 1 }) {
+            .Ok(j) => if j.claim() {
+                let Job { parcel, ticket, pass, .. } = move j
+                w.gather(h, b, mut parts, move parcel, move ticket)
+                h.traffic.leave(move pass)
+            } else { drop_job(h.traffic, move j) },
             .Err(.Timeout) => (),
             .Err(.Closed) => { open = false },
         }
-        flush_due(h, b, mut parts, !open)
+        held = !w.flush_due(h, b, mut parts, !open)
     }
     Vec.drain_with(move parts) { move f =>
         let Filling { tickets, .. } = move f
@@ -339,13 +357,17 @@ pub fn World.gather_loop(w: World, i: u64) needs { Sys } {
     }
 }
 
-fn send_load(h: Helper, move l: Load) {
-    match h.loads.send(move l) { .Ok(_) => (), .Err(.Full { item }) | .Err(.Closed { item }) => drop_load(move item) }
+fn send_load(h: Helper, move parcel: Parcel, move tickets: Vec<std.sync.Shared<Ticket>>) {
+    match h.loads.send(Load { parcel, tickets, pass: h.traffic.enter() }) { .Ok(_) => (), .Err(.Full { item }) | .Err(.Closed { item }) => drop_load(h.traffic, move item) }
 }
 
-/// Sends the batches whose time has come, and forgets partitions that stayed idle.
-fn flush_due(h: Helper, b: Batching, mut parts: Vec<Filling>, all: bool) {
+/// Sends the batches whose time has come, and forgets partitions that stayed idle. False when it has to
+/// wait for the gate.
+fn World.flush_due(w: World, h: Helper, b: Batching, mut parts: Vec<Filling>, all: bool) -> bool {
     let now = std.perf.now_ns()
+    if !all && !parts.any({ p => p.due <= now }) { return true }
+    let entered: Option<Pass> = if all { .Some(h.traffic.enter()) } else { w.gate.enter_timed(h.traffic) }
+    let .Some(pass) = move entered else { return false }
     let i: u64 = 0
     while i < parts.len() {
         if !all && parts[i].due > now {
@@ -357,7 +379,7 @@ fn flush_due(h: Helper, b: Batching, mut parts: Vec<Filling>, all: bool) {
             parts[i].due = if b.flush > 0 { now + b.flush } else { std.u64.MAX }
             let parcel = std.mem.replace(mut parts[i].parcel, Parcel { sig: h.sig, data: [], items: 0 })
             let tickets = std.mem.replace(mut parts[i].tickets, Vec.new_linear())
-            send_load(h, Load { parcel: move parcel, tickets: move tickets })
+            send_load(h, move parcel, move tickets)
         } else if b.keys.len() > 0 && now - parts[i].touched >= b.idle {
             drop_part(h, mut parts, i)
             continue
@@ -366,6 +388,8 @@ fn flush_due(h: Helper, b: Batching, mut parts: Vec<Filling>, all: bool) {
         }
         i += 1
     }
+    h.traffic.leave(move pass)
+    true
 }
 
 /// Removes a partition, sending what it holds.
@@ -374,15 +398,13 @@ fn drop_part(h: Helper, mut parts: Vec<Filling>, i: u64) {
         .Ok(f) => {
             let Filling { parcel, tickets, .. } = move f
             let _ = h.partitions.fetch_sub(1, .Relaxed)
-            let load = Load { parcel: move parcel, tickets: move tickets }
-            if load.parcel.items > 0 { send_load(h, move load) } else { drop_load(move load) }
+            if parcel.items > 0 { send_load(h, move parcel, move tickets) } else { Vec.drain_with(move tickets) { move t => Ticket.release(move t) } }
         },
         .Err(_) => (),
     }
 }
 
-fn World.gather(w: World, h: Helper, b: Batching, mut parts: Vec<Filling>, move j: Job) needs { Sys } {
-    let Job { parcel, ticket, .. } = move j
+fn World.gather(w: World, h: Helper, b: Batching, mut parts: Vec<Filling>, move parcel: Parcel, move ticket: Option<std.sync.Shared<Ticket>>) needs { Sys } {
     let tickets = Vec.new_linear<std.sync.Shared<Ticket>>()
     match move ticket { .Some(t) => tickets.push(move t), .None => () }
     let (key, meta) = partition_key(b.keys, parcel.meta)
@@ -470,7 +492,7 @@ fn World.gather(w: World, h: Helper, b: Batching, mut parts: Vec<Filling>, move 
             Vec.drain_with(move owners) { move t => Ticket.release(move t) }
             parts[at].due = if b.flush > 0 { now + b.flush } else { std.u64.MAX }
         } else {
-            send_load(h, Load { parcel: move piece, tickets: move owners })
+            send_load(h, move piece, move owners)
         }
     }
     Vec.drain_with(move held) { move t => Ticket.release(move t) }
@@ -487,7 +509,7 @@ fn pour(mut from: Vec<std.sync.Shared<Ticket>>, mut into: Vec<std.sync.Shared<Ti
 fn send_part(h: Helper, mut f: Filling, move meta: Vec<(str, Vec<str>)>) {
     let parcel = std.mem.replace(mut f.parcel, Parcel { sig: h.sig, data: [], items: 0, meta })
     let tickets = std.mem.replace(mut f.tickets, Vec.new_linear())
-    send_load(h, Load { parcel: move parcel, tickets: move tickets })
+    send_load(h, move parcel, move tickets)
 }
 
 /// Sends once, with retries, and keeps the export metrics.
@@ -556,7 +578,7 @@ fn World.persist(w: World, h: Helper, p: Parcel, at: Place) -> Option<Fault> nee
         more.str("error", f.text)
         more.str("interval", otelcol.conf.duration(delay))
         w.log.put(INFO, "internal/retry_sender.go:138", "Exporting failed. Will retry the request after interval.", h.own, more.done())
-        if h.stop.wait_timeout(if delay > 0 { delay.to_u64() } else { 1 }) {
+        if w.gate.rest(w.traffic(p.by), h.stop, if delay > 0 { delay.to_u64() } else { 1 }) {
             f.cause = .Shutdown
             return .Some(Fault.within(move f, "interrupted due to shutdown: "))
         }
