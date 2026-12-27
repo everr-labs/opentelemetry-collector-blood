@@ -13,6 +13,8 @@ pub struct ServerOptions {
     pub head_phase: bool = false,
     /// HTTP: hand decoder and body-read failures to the handler as `req.fault`.
     pub faults_to_handler: bool = false,
+    /// Call the handler with phase `.Sent` once its answers have been written.
+    pub sent_phase: bool = false,
 }
 
 /// Limits and times in the form the connections use. Zero or negative is off, unless noted.
@@ -39,7 +41,7 @@ priv struct NewConn { fd: i32, addr: str, ip: str, port: u16 }
 priv struct Inbox { conns: Vec<NewConn>, done: Vec<Done> }
 
 priv struct Core {
-    grpc: bool, limit: u64, params: Params, methods: Vec<str>, head_phase: bool, faults_to_handler: bool,
+    grpc: bool, limit: u64, params: Params, methods: Vec<str>, head_phase: bool, faults_to_handler: bool, sent_phase: bool,
     include_metadata: bool, response_headers: Vec<Header>, codings: Vec<NamedCoding>, decode: bool, cors: Cors, unix: bool,
     has_tls: bool, tls: std.sync.Mutex<Vec<ServerTls>>, reactors: u64,
     inboxes: Vec<std.sync.Mutex<Inbox>>, wakers: Vec<Waker>, queues: Vec<Queue>,
@@ -52,6 +54,8 @@ priv struct Core {
 priv struct Cx {
     now: u64, scratch: Scratch, plain: Vec<u8>, packed: Vec<u8>, reply: Reply, date: str, date_at: i64,
     key: JobTo, free_cancel: Vec<u32>, last_cancel: u32, stopping: bool,
+    /// Something was written since the last `.Sent`.
+    wrote: bool,
 }
 
 pub linear struct Server { priv core: std.sync.Shared<Core>, priv loops: Vec<Loop>, priv address: str, priv broken: str }
@@ -161,7 +165,7 @@ priv fn open_server(
     let broken = listener.broken.clone()
     let unix = !listener.unix_path.is_empty()
     let core = std.sync.Shared.new(Core {
-        grpc, limit, params, methods: opts.methods.clone(), head_phase: opts.head_phase, faults_to_handler: opts.faults_to_handler,
+        grpc, limit, params, methods: opts.methods.clone(), head_phase: opts.head_phase, faults_to_handler: opts.faults_to_handler, sent_phase: opts.sent_phase,
         include_metadata, response_headers: move response_headers, codings: move codings, decode, cors: move cors, unix,
         has_tls, tls: std.sync.Mutex.new(move tls), reactors, inboxes: move inboxes, wakers: move wakers, queues: move queues,
         jobs: std.sync.Channel.unbounded<Job>(), cancels: Vec.zeroed_atomic_u32(CANCELS * reactors),
@@ -336,7 +340,7 @@ priv fn reactor(core: Core, index: u64, listener: Option<Listener>, handle: (Req
     let cx = Cx {
         now: now_ns(), scratch: scratch_new(), plain: [], packed: [], reply: reply_new(), date: "", date_at: 0,
         key: JobTo { reactor: index.to_u32(), conn: 0, gen: 0, stream: 0 }, free_cancel: [], last_cancel: 0,
-        stopping: false,
+        stopping: false, wrote: false,
     }
     for i in 1..CANCELS { cx.free_cancel.push((index * CANCELS + i).to_u32()) }
     loop {
@@ -390,6 +394,11 @@ priv fn reactor(core: Core, index: u64, listener: Option<Listener>, handle: (Req
             conns[i].timer_at = NEVER
             conn_timer(mut conns[i], i, mut cx, core, handle)
             conn_settle(mut conns, i, mut free, mut timers, mut ready, mut live, mut cx, core)
+        }
+        if core.sent_phase && cx.wrote && !conns_owe(conns) {
+            cx.wrote = false
+            let none = Peer { network: "", addr: "", ip: "", port: 0, local_addr: "", tls: .None }
+            let _ = call_handler(CallAt { proto: .Http1, phase: .Sent, deadline: NEVER }, head_new(), "", none, .None, core, mut cx.reply, handle)
         }
         continue
     }
@@ -573,9 +582,18 @@ priv fn conn_flush(mut c: Conn, core: Core) needs { Sys, Ossl } {
     c.tx_at = 0
 }
 
+/// Whether an answer still waits to be written.
+priv fn conns_owe(conns: Vec<Conn>) -> bool {
+    for c in conns {
+        if c.used && (c.tx.len() > c.tx_at || c.h1.later is .Some(_) || (c.h2.len() > 0 && c.h2[0].waiting.len() > 0)) { return true }
+    }
+    false
+}
+
 /// Writes, refills from streams that waited for room, and closes when a goodbye is out.
 priv fn conn_push(mut c: Conn, mut cx: Cx, core: Core) needs { Sys, Ossl } {
     loop {
+        if c.tx.len() > c.tx_at { cx.wrote = true }
         conn_flush(mut c, core)
         if c.dead || c.blocked { return }
         if c.stage == .H2 && c.h2[0].waiting.len() > 0 {

@@ -181,6 +181,8 @@ pub struct ServerOptions {
     /// HTTP: give decoder and body-read failures to the handler (`req.fault`) instead of
     /// answering `text/plain` 400 the way confighttp does by default.
     pub faults_to_handler: bool = false,
+    /// Call the handler with `req.phase == .Sent` once its answers have been written.
+    pub sent_phase: bool = false,
 }
 
 pub fn Server.open_grpc(cfg: GrpcServerConfig, opts: ServerOptions) -> Server needs { Host } fails { Error }
@@ -235,7 +237,7 @@ meanwhile. On a worker `.Block` is not allowed and answers an internal error.
 
 ```blood
 pub struct Request {                 // valid only during the call
-    pub phase: Phase,                // .Call, .Head with `head_phase`, .Shake with `faults_to_handler`
+    pub phase: Phase,                // .Call, .Head with `head_phase`, .Shake with `faults_to_handler`, .Sent with `sent_phase`
     pub proto: Proto,                // .Grpc .Http1 .Http2
     pub method: view str,
     pub path: view str,              // gRPC: the full method name. HTTP: the decoded URL path
@@ -316,7 +318,7 @@ pub fn HeaderList.add_canonical(mut h: HeaderList, name: [u8], value: [u8]) -> b
 ## gRPC client
 
 ```blood
-pub fn GrpcClient.open(cfg: GrpcClientConfig) -> GrpcClient needs { Host } fails { Error }
+pub fn GrpcClient.open(cfg: GrpcClientConfig, roots: Option<view Roots> = .None) -> GrpcClient needs { Host } fails { Error }
 pub fn GrpcClient.share(c: GrpcClient) -> GrpcClient
 pub fn GrpcClient.close(move c: GrpcClient) needs { Host }     // the last handle closes the channel
 /// Ends every call with Canceled "grpc: the client connection is closing" and refuses new ones.
@@ -347,7 +349,7 @@ bad configuration.
 ## HTTP client
 
 ```blood
-pub fn HttpClient.open(cfg: HttpClientConfig) -> HttpClient needs { Host } fails { Error }
+pub fn HttpClient.open(cfg: HttpClientConfig, roots: Option<view Roots> = .None) -> HttpClient needs { Host } fails { Error }
 pub fn HttpClient.share(c: HttpClient) -> HttpClient
 pub fn HttpClient.close(move c: HttpClient) needs { Host }
 pub fn HttpClient.send(c: HttpClient, req: HttpRequest, mut out: HttpResponse) needs { Host } fails { Error }

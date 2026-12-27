@@ -179,18 +179,17 @@ priv fn bare_endpoint(e: str) -> str {
     if u.path.starts_with("/") { u.path[1..u.path.len()].clone() } else { u.path.clone() }
 }
 
-pub fn GrpcClient.open(cfg: GrpcClientConfig) -> GrpcClient needs { Host } fails { Error } {
+/// Clients given the same `roots` share them.
+pub fn GrpcClient.open(cfg: GrpcClientConfig, roots: Option<view Roots> = .None) -> GrpcClient needs { Host } fails { Error } {
     quiet_pipes()
     if !cfg.compression.is_empty() && cfg.compression != "none" && grpc_coding(cfg.compression) is .None {
         fail config_error("unsupported compression type ${quote(cfg.compression)}")
     }
     let alpn: Vec<u8> = b"\x02h2".to_vec()
-    let tls: Vec<ClientTls> = Vec.new()
-    if client_tls_open(cfg.tls, alpn)? is .Some(t) { tls.push(t) } else if cfg.endpoint.starts_with("https://") {
-        if client_tls_open(TlsClientConfig {}, alpn)? is .Some(t) { tls.push(t) }
-    }
+    let plain = cfg.tls.insecure && !has_ca(cfg.tls.common)
+    let tls = client_tls_list(client_tls_open(if plain && cfg.endpoint.starts_with("https://") { TlsClientConfig {} } else { cfg.tls.clone() }, alpn, roots)?)
     let q: Queue = Queue.open() catch { std.os.Errno { code } => {
-        for t in tls { Ossl.ctx_free(t.ctx) }
+        client_tls_close(move tls)
         fail Error { kind: .Io, text: sys_error_text(code) }
     } }
     let agent = if cfg.user_agent.is_empty() { "grpc-go/1.85.0" } else { "${cfg.user_agent} grpc-go/1.85.0" }
@@ -210,7 +209,7 @@ pub fn GrpcClient.open(cfg: GrpcClientConfig) -> GrpcClient needs { Host } fails
         .Ok(both) => move both,
         .Err(e) => {
             Queue.close(q)
-            for t in tls { Ossl.ctx_free(t.ctx) }
+            client_tls_close(move tls)
             fail move e
         },
     }
@@ -242,13 +241,14 @@ priv fn grpc_spawn(core: std.sync.Shared<GrpcCore>, move tls: Vec<ClientTls>, lo
     let io = std.sys.Thread.spawn((core.share(), move tls)) { move a =>
         let (core, tls) = move a
         std.sync.Shared.with(core) { c => grpc_io(c, mut tls) }
+        client_tls_close(move tls)
         grpc_release(move core)
     }
     let ok = match move io {
         .Ok(t) => { grpc_keep(core, move t); true },
         .Err(e) => {
             let (core, tls) = move e.arg
-            for t in tls { Ossl.ctx_free(t.ctx) }
+            client_tls_close(move tls)
             grpc_release(move core)
             false
         },
@@ -426,7 +426,7 @@ priv fn child_new(move addrs: Vec<Addr>) -> Child {
 priv struct Balance { kids: Vec<Child>, each: bool, resolved: bool, error: str, dirty: bool, asks: u64 }
 
 priv fn grpc_io(c: GrpcCore, mut tls: Vec<ClientTls>) needs { Sys, Ossl } {
-    let hub = hub_new(c.q, true, c.keep, std.mem.replace(mut tls, []), 16 * 1_048_576, steps_of(c.cfg.read_buffer_size, c.cfg.write_buffer_size, 16))
+    let hub = hub_new(c.q, true, c.keep, std.mem.replace(mut tls, Vec.new_linear()), 16 * 1_048_576, steps_of(c.cfg.read_buffer_size, c.cfg.write_buffer_size, 16))
     let b = Balance { kids: [], each: c.cfg.balancer_name == "round_robin", resolved: false, error: "", dirty: false, asks: 0 }
     let t: view Target = c.target
     if !t.error.is_empty() { b.error = t.error.clone(); b.resolved = true; b.dirty = true } else if t.unix {

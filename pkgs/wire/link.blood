@@ -345,7 +345,7 @@ priv fn hub_close(move h: Hub) needs { Sys, Ossl } {
     while tries < 200 && hub_busy(mut h) { Queue.wait(mut h.q, mut h.events, now_ns() + 5_000_000); tries += 1 }
     let Hub { links, tls, .. } = move h
     Vec.drain_with(move links) { move l => link_release(move l) }
-    for t in tls { Ossl.ctx_free(t.ctx) }
+    client_tls_close(move tls)
 }
 
 /// Frees connections whose last writer has left. True while some are left.

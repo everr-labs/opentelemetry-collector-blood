@@ -113,8 +113,9 @@ Both sides:
   query and host: `GET /%ff` reaches a handler as `/\u{fffd}`. The harness compares such texts in this
   form. Header values and bodies keep their bytes.
 - `strconv.Quote` escapes characters Go regards as unprintable; `quote` here does so for ASCII only.
-- System roots are OpenSSL's default paths and `/etc/ssl/cert.pem`. With only TLS 1.3 suites named the
-  minimum version becomes 1.3. A server without a certificate for a handshake sends the alert
+- System roots are read where Go reads them on Linux, and on macOS from OpenSSL's default paths and
+  `/etc/ssl/cert.pem`. They are read once, when the first TLS session needs them. With only TLS 1.3 suites
+  named the minimum version becomes 1.3. A server without a certificate for a handshake sends the alert
   `internal_error`. In rare failures OpenSSL picks another alert than Go. The hint "possibly because
   of ..." is left out of certificate errors.
 - `read_buffer_size` and `write_buffer_size` cap each read and write of a socket, as in Go. A server reads
