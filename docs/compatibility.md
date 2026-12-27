@@ -36,7 +36,7 @@ Some do the same with other means:
 |---|---|
 | `compression_params::level` | gzip and zlib have Go's levels, -2 (Huffman codes alone) included, zstd Go's four. Output of the same level is at most 10% larger than Go's, and for zstd smaller. |
 | `read_buffer_size`, `write_buffer_size` | The most that one read or write of a socket moves, as in Go. Go sends HTTP bodies in pieces of 32 KiB whatever is set; the port keeps to the setting. |
-| `service::telemetry::logs::disable_stacktrace` | The stack of an entry shows the port's own functions, with addresses in place of source lines. They have names when the program was built with `--symbols`. |
+| `service::telemetry::logs::disable_stacktrace` | The stack of an entry shows the port's own functions, with addresses in place of source lines. They have names when the program was built with `--symbols`. Linux builds leave the stack out. |
 | `zpages::support_bundle::gatherers::pprof` | Both files are there and open in `go tool pprof`. `heap` counts what is in use by allocator zone, not by caller. `goroutine` has the stacks of the threads; Linux builds leave it out. |
 | `tls::tpm` | An error, as in Go on macOS. Go supports it on Linux and Windows, the port nowhere. |
 
@@ -81,7 +81,7 @@ Traces about the collector:
 Memory limiter:
 
 - It measures what the allocator holds, or the resident size on Linux. A forced collection asks the
-  allocator to return free pages. The numbers in its log lines differ from Go's.
+  allocator to return free pages; Linux builds do nothing there. The numbers in its log lines differ from Go's.
 
 Other:
 
@@ -96,16 +96,34 @@ Other:
 The packages list their own differences: [wire](../pkgs/wire/README.md), [otlp](../pkgs/otlp/README.md),
 [yamlv4](../pkgs/yamlv4/README.md).
 
+## Linux
+
+The results in the table below are from macOS on arm64. The same comparisons ran on Linux on arm64, except
+`buffers.py` and the three that check a package. These things differ there and not on macOS:
+
+- Log entries have no stack, and a support bundle has no `goroutine` profile.
+- The memory limiter's forced collection does nothing.
+- An error for an unknown host does not name the DNS server. Go says `lookup x on 10.0.0.2:53: no such host`,
+  the port says `lookup x: no such host`.
+- A host name that is only a number, such as `3`, is an address for musl and an unknown host for Go.
+- `transport: vsock` is refused, and `transport: unix` without an endpoint is an error. Go listens on both.
+- An error of a transport that cannot take connections says `accept`, where Go says `accept4`.
+- The metrics and spans about requests can show one byte more for an error answered in JSON. Go's library puts a
+  space into it or not, by a checksum of the program, and the port always does.
+
+193 of the 1,561 files in `failures.py` show one of these, `tls::tpm`, or a random port number.
+
 ## Not verified
 
-- Linux. All results are from macOS on arm64. The code for Linux (epoll, control groups, resident size)
-  was written but neither compiled nor run.
+- AWS Lambda itself, see [how the extension was checked](lambda.md#how-this-was-checked).
+- Linux programs that link with glibc. All Linux builds were static, with musl.
 - The `aws.eks` resource detector inside a cluster, and the `azure.vm` one on a real machine. The others
   ran against a stand-in for the metadata services.
 
 ## Checks
 
-Each check runs both programs and compares everything they do. `conformance/check.sh` runs the first ten.
+Each check runs both programs and compares everything they do. `conformance/check.sh` runs the first ten
+and the tests of the [extension for AWS Lambda](lambda.md).
 
 | Check | What is compared | Cases | Differences |
 |---|---|---:|---:|
