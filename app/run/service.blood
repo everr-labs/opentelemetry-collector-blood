@@ -52,12 +52,15 @@ fn World.answer(w: World, face: Face, req: wire.Request, mut reply: wire.Reply) 
         if own != "" { w.log.put(ERROR, "http/server.go:3648", "http: TLS handshake error from ${req.peer.addr}: $why", own, "") }
         return .Done
     }
-    match face {
+    let pass = w.intake.value.enter()
+    let verdict = match face {
         .Grpc(i) => w.serve_grpc(i, req, mut reply),
         .Http(i) => w.serve_http(i, req, mut reply),
         .Metrics(i) => w.serve_metrics(i, req, mut reply),
         .Pages(i) => w.serve_pages(i, req, mut reply),
     }
+    w.intake.value.leave(move pass)
+    verdict
 }
 
 /// Starts a thread for `task` and keeps it in `workers`.
@@ -589,6 +592,7 @@ fn World.leave_pages(w: World) needs { Host, std.os.Libc } {
 
 /// Stops everything, sources first, and waits for data on its way to leave. Gives back what failed.
 pub fn Service.stop(move v: Service) -> str needs { Sys } {
+    v.wake()
     v.say(INFO, "$SERVICE_GO:313", "Starting shutdown...", "")
     v.close_servers(0)
     for line in v.order {

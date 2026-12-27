@@ -4,6 +4,9 @@ namespace otelcol.run
 /// Telemetry gathered for one combination of metadata values.
 priv struct Shard { key: str, data: Vec<u8>, items: u64, due: u64, meta: Vec<(str, Vec<str>)> }
 
+/// A full batch on its way to the batcher's thread.
+pub struct Full { parcel: Parcel, pass: Pass }
+
 pub struct Batcher {
     pub own: str
     pub line: u64
@@ -19,7 +22,8 @@ pub struct Batcher {
     pub inline: bool
     pub room: u64
     /// Full batches for the batcher's thread. Closing it ends the thread.
-    pub lane: std.sync.Channel<Parcel>
+    pub lane: std.sync.Channel<Full>
+    pub traffic: Traffic
     pub shards: std.sync.Mutex<Vec<Shard>>
     pub m_size: u64
     pub m_bytes: u64
@@ -29,9 +33,14 @@ pub struct Batcher {
 }
 
 pub fn Batcher.close(move b: Batcher) {
-    let Batcher { lane, shards, .. } = move b
-    std.sync.Channel.release(move lane)
+    let Batcher { lane, shards, traffic, .. } = move b
+    std.sync.Channel.close_drain(move lane) { move x => drop_full(traffic, move x) }
     let _ = std.sync.Mutex.into_inner(move shards)
+}
+
+fn drop_full(t: Traffic, move x: Full) {
+    let Full { pass, .. } = move x
+    t.leave(move pass)
 }
 
 fn Batcher.new_shard(b: Batcher, move key: str, move meta: Vec<(str, Vec<str>)>) -> Shard {
@@ -102,6 +111,7 @@ fn Batcher.put(b: Batcher, key: str, meta: Vec<(str, Vec<str>)>, move p: Parcel)
 fn World.batch_take(w: World, i: u64, move p: Parcel) -> Option<Fault> needs { Sys } {
     let b: view Batcher = w.batchers[i]
     let (key, meta) = partition_key(b.keys, p.meta)
+    let by = p.by
     let (taken, full) = b.put(key, meta, move p)
     if !taken {
         return .Some(Fault { text: "Permanent error: too many batcher metadata-value combinations", permanent: true })
@@ -110,7 +120,14 @@ fn World.batch_take(w: World, i: u64, move p: Parcel) -> Option<Fault> needs { S
         if b.inline {
             w.batch_send(b, move one, b.m_full)
         } else {
-            match b.lane.send(move one) { .Ok(_) => (), .Err(_) => () }
+            let next = Full { parcel: move one, pass: b.traffic.enter() }
+            w.traffic(by).pause()
+            let sent = b.lane.send(move next)
+            w.traffic(by).resume()
+            match move sent {
+                .Ok(_) => (),
+                .Err(.Full { item }) | .Err(.Closed { item }) => drop_full(b.traffic, move item),
+            }
         }
     }
     .None
@@ -137,6 +154,7 @@ fn World.batch_send(w: World, b: Batcher, move p: Parcel, trigger: u64) needs { 
 pub fn World.batch_loop(w: World, i: u64) needs { Sys } {
     let b: view Batcher = w.batchers[i]
     let timed = b.timeout > 0 && b.size > 0
+    let held = false
     loop {
         let now = std.perf.now_ns()
         let due = b.shards.with { mut shards =>
@@ -144,19 +162,25 @@ pub fn World.batch_loop(w: World, i: u64) needs { Sys } {
             if timed { for s in shards { if s.due < first { first = s.due } } }
             first
         }
-        let got = b.lane.recv_timeout(if due > now { due - now } else { 1 })
-        if got is .Err(.Closed) { break }
-        if got is .Err(_) {
-            w.batch_flush(b, false)
-            continue
+        let got = b.lane.recv_timeout(if held { NAP } else if due > now { due - now } else { 1 })
+        match move got {
+            .Ok(x) => {
+                let Full { parcel, pass } = move x
+                parcel.by = .Batch(i)
+                w.batch_send(b, move parcel, b.m_full)
+                b.traffic.leave(move pass)
+            },
+            .Err(.Timeout) => { held = !w.batch_flush(b, i, false) },
+            .Err(.Closed) => break,
         }
-        let next: Option<Parcel> = got.ok()
-        if move next is .Some(p) { w.batch_send(b, move p, b.m_full) }
     }
-    w.batch_flush(b, true)
+    let _ = w.batch_flush(b, i, true)
 }
 
-fn World.batch_flush(w: World, b: Batcher, last: bool) needs { Sys } {
+/// Sends what is due, or all at the `last` call. False when it has to wait for the gate.
+fn World.batch_flush(w: World, b: Batcher, i: u64, last: bool) -> bool needs { Sys } {
+    let entered: Option<Pass> = if last { .Some(b.traffic.enter()) } else { w.gate.enter_timed(b.traffic) }
+    let .Some(pass) = move entered else { return false }
     let due = b.shards.with { mut shards =>
         let now = std.perf.now_ns()
         let out: Vec<Parcel> = []
@@ -165,5 +189,10 @@ fn World.batch_flush(w: World, b: Batcher, last: bool) needs { Sys } {
         }
         out
     }
-    for one in move due { w.batch_send(b, move one, b.m_timeout) }
+    for one in move due {
+        one.by = .Batch(i)
+        w.batch_send(b, move one, b.m_timeout)
+    }
+    b.traffic.leave(move pass)
+    true
 }

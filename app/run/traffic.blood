@@ -1,0 +1,165 @@
+/// Whether a collector is at rest, so that its process can be frozen without cutting off a transfer.
+namespace otelcol.run
+
+/// Telemetry on its way through one part of a collector: the servers, a batcher, a queue, or the pushes
+/// of own telemetry.
+///
+/// `moving` counts what the part has in hand: from before it gets it until it was handed on, sent or
+/// dropped. What it keeps for a timer that the configuration asked for does not count. `waiting`
+/// counts those of its `threads` that have some of it but wait, for a timer or for another part. When
+/// all of them wait, so does everything behind them.
+///
+/// Telemetry enters the next part before it leaves the last. So parts looked at in the order of the
+/// pipelines, and all found empty, were empty together.
+pub struct Traffic { priv moving: std.sync.Atomic<i64>, priv waiting: std.sync.Atomic<i64>, priv threads: i64 }
+
+/// The proof of having entered, to be given back once.
+pub linear struct Pass {}
+
+@derive(Copy, Eq, Ord)
+enum Motion { Empty, Waiting, Moving }
+
+/// Shut, it keeps timers from starting a transfer; what moves goes on. Whoever a timer wakes says first that
+/// it moves and looks at the gate then. `settle` shuts the gate first and reads the counts then. All four
+/// are `SeqCst`, so one of the two always sees the other: either the timer finds the gate shut, or
+/// `settle` finds the part moving. `AcqRel` would let both miss.
+pub struct Gate { priv shut: std.sync.Atomic<u32> }
+
+fn Gate.new() -> Gate { Gate { shut: std.sync.Atomic.new(0u32) } }
+
+fn Gate.is_shut(g: Gate) -> bool { g.shut.load(.SeqCst) != 0 }
+
+/// How long to wait before looking at a shut gate again.
+const NAP: u64 = 1_000_000
+
+/// Enters because a timer ended; none while the gate is shut.
+fn Gate.enter_timed(g: Gate, t: Traffic) -> Option<Pass> {
+    let pass = t.enter()
+    if !g.is_shut() { return .Some(move pass) }
+    t.leave(move pass)
+    .None
+}
+
+/// The same, but waits for the gate.
+fn Gate.enter_opened(g: Gate, t: Traffic) -> Pass {
+    loop {
+        if move g.enter_timed(t) is .Some(pass) { return pass }
+        let _ = std.sync.WaitFlag.new().wait_timeout(NAP)
+    }
+}
+
+/// A pause of a thread that has entered `t`, ended early by `stop`; then it gives back true.
+fn Gate.rest(g: Gate, t: Traffic, stop: std.sync.WaitFlag, time: u64) -> bool {
+    loop (left: u64 = time) {
+        t.pause()
+        let stopped = stop.wait_timeout(left)
+        t.resume()
+        if stopped || !g.is_shut() { break stopped }
+        continue(NAP)
+    }
+}
+
+/// For parts whose threads are not counted: none of them keeps another from going on.
+const MANY: i64 = std.i64.MAX
+
+fn Traffic.new(threads: i64) -> Traffic { Traffic { moving: std.sync.Atomic.new(0i64), waiting: std.sync.Atomic.new(0i64), threads } }
+
+fn Traffic.enter(t: Traffic) -> Pass {
+    let _ = t.moving.fetch_add(1, .SeqCst)
+    Pass {}
+}
+
+fn Traffic.leave(t: Traffic, move p: Pass) {
+    let Pass {} = move p
+    let _ = t.moving.fetch_sub(1, .AcqRel)
+}
+
+fn Traffic.motion(t: Traffic) -> Motion {
+    let n = t.moving.load(.SeqCst)
+    let waiting = t.waiting.load(.SeqCst)
+    if n == 0 { .Empty } else if waiting == t.threads || waiting >= n { .Waiting } else { .Moving }
+}
+
+/// The part whose thread has a parcel.
+fn World.traffic(w: World, by: Stop) -> view Traffic {
+    match by { .Batch(i) => w.batchers[i].traffic, .Queue(i) => w.helpers[i].traffic, _ => w.intake.value }
+}
+
+/// Says that one of the part's threads waits from here on, for a timer or for another part.
+fn Traffic.pause(t: Traffic) { let _ = t.waiting.fetch_add(1, .AcqRel) }
+
+fn Traffic.resume(t: Traffic) { let _ = t.waiting.fetch_sub(1, .SeqCst) }
+
+/// Runs `wait`, in which the thread of `by` waits.
+fn World.wait_out<T>(w: World, by: Stop, wait: () -> T) -> T {
+    let t = w.traffic(by)
+    t.pause()
+    let got = wait()
+    t.resume()
+    got
+}
+
+/// How much moves in all parts, those of the pipelines in `order` first.
+fn World.motion(w: World, order: [u64]) -> Motion {
+    let most = w.intake.value.motion()
+    for line in order { for x in w.lines[line].stops { most = std.num.max(most, w.traffic(x).motion()) } }
+    for i in 0..w.helpers.len() { most = std.num.max(most, w.helpers[i].traffic.motion()) }
+    std.num.max(most, w.pushing.motion())
+}
+
+/// Waits until nothing moves, or until the time `until`. False when something still does. From here to
+/// `wake` no timer starts a transfer.
+pub fn Service.settle(v: Service, until: u64) -> bool {
+    std.sync.Shared.with(v.world) { w => w.gate.shut.store(1, .SeqCst) }
+    let calm = false
+    loop {
+        let most = std.sync.Shared.with(v.world) { w => w.motion(v.order) }
+        match most {
+            .Empty => return true,
+            // Who waits for another part may have been woken a moment ago and not have said so yet.
+            .Waiting => {
+                if calm { return true }
+                calm = true
+            },
+            .Moving => {
+                if std.perf.now_ns() >= until { return false }
+                calm = false
+            },
+        }
+        let _ = std.sync.WaitFlag.new().wait_timeout(1_000_000)
+    }
+}
+
+/// Lets timers start transfers again.
+pub fn Service.wake(v: Service) { std.sync.Shared.with(v.world) { w => w.gate.shut.store(0, .SeqCst) } }
+
+test "a part moves unless it is empty or all its threads wait" {
+    let t = Traffic.new(2)
+    assert t.motion() == .Empty
+    let a = t.enter()
+    let b = t.enter()
+    let c = t.enter()
+    t.pause()
+    assert t.motion() == .Moving
+    t.pause()
+    assert t.motion() == .Waiting
+    t.resume()
+    t.leave(move a)
+    t.leave(move b)
+    assert t.motion() == .Waiting
+    t.resume()
+    t.leave(move c)
+    assert t.motion() == .Empty
+}
+
+test "a shut gate holds timers back" {
+    let (g, t, stop) = (Gate.new(), Traffic.new(1), std.sync.WaitFlag.new())
+    let first = g.enter_timed(t)
+    if move first is .Some(p) { t.leave(move p) } else { assert false }
+    g.shut.store(1, .SeqCst)
+    let second = g.enter_timed(t)
+    if move second is .Some(p) { t.leave(move p); assert false }
+    assert t.motion() == .Empty
+    stop.notify_all()
+    assert g.rest(t, stop, NAP)
+}

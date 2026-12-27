@@ -37,15 +37,15 @@ pub fn World.blank(move log: Log, move meters: Meters, facts: [Fact], move schem
     let typed: Vec<(str, str)> = [(f.name.clone(), f.json.clone()) for f in facts]
     World {
         log, meters, resource, facts: move typed, schema_url, gauges, semantic, memory: 0, lines: [], joints: [], batchers: Vec.new_linear(), limiters: [], helpers: Vec.new_linear(),
-        receivers: [], keys: [], debugs: Vec.new_linear(), grpcs: Vec.new_linear(), https: Vec.new_linear(), proms: [], pages: Pages {}, page_owners: [], bundles: [],
+        receivers: [], keys: [], debugs: Vec.new_linear(), roots: std.sync.Mutex.new(wire.Roots.new()), grpcs: Vec.new_linear(), https: Vec.new_linear(), proms: [], pages: Pages {}, page_owners: [], bundles: [],
         own_grpc: Vec.new_linear(), own_http: Vec.new_linear(), metric_pushes: Vec.new_linear(), log_pushes: [], span_pushes: [], tracing: Vec.new_linear(), complaints: std.sync.Mutex.new([]),
-        started: std.perf.now_ns(),
+        started: std.perf.now_ns(), intake: std.sync.CachePadded.new(Traffic.new(MANY)), pushing: Traffic.new(MANY), gate: Gate.new(),
     }
 }
 
 pub fn World.close(move w: World) needs { Sys } {
-    let World { log, meters, batchers, helpers, debugs, grpcs, https, own_grpc, own_http, metric_pushes, tracing, complaints, .. } = move w
-    Vec.drain_with(move tracing) { move x => Tracing.close(move x) }
+    let World { log, meters, batchers, helpers, debugs, roots, grpcs, https, own_grpc, own_http, metric_pushes, tracing, complaints, pushing, .. } = move w
+    Vec.drain_with(move tracing) { move x => Tracing.close(move x, pushing) }
     let _ = std.sync.Mutex.into_inner(move complaints)
     Vec.drain_with(move own_grpc) { move x => OwnGrpc.close(move x) }
     Vec.drain_with(move own_http) { move x => OwnHttp.close(move x) }
@@ -55,6 +55,7 @@ pub fn World.close(move w: World) needs { Sys } {
     Vec.drain_with(move debugs) { move d => DebugOut.close(move d) }
     Vec.drain_with(move grpcs) { move g => GrpcOut.close(move g) }
     Vec.drain_with(move https) { move h => HttpOut.close(move h) }
+    wire.Roots.close(std.sync.Mutex.into_inner(move roots))
     Meters.close(move meters)
     Log.close(move log)
 }
@@ -79,7 +80,7 @@ fn World.add_helper(
     let h = Helper {
         id: id.clone(), own, sig, note: note.clone(), sink, timeout, retry, queued: false, sizer: .Requests, room: 0, block: false,
         wait: false, consumers: 1, batching: .None, exact: false, waits: false, used: std.sync.Atomic.new(0i64), jobs: std.sync.Channel.unbounded(),
-        loads: std.sync.Channel.new(1), freed: std.sync.Channel.new(1), partitions: std.sync.Atomic.new(0i64), stop: std.sync.WaitFlag.new(),
+        loads: std.sync.Channel.new(1), freed: std.sync.Channel.new(1), traffic: Traffic.new(MANY), partitions: std.sync.Atomic.new(0i64), stop: std.sync.WaitFlag.new(),
         m_flight, m_sent, m_failed, m_lost: NO_METER, m_enqueue: NO_METER, m_enqueue_bytes: NO_METER, m_batch: NO_METER,
         m_batch_bytes: NO_METER, m_size: NO_METER, m_room: NO_METER, m_parts: NO_METER, m_parts_room: NO_METER,
     }
@@ -91,6 +92,7 @@ fn World.add_helper(
         h.wait = x.wait
         h.waits = x.wait || x.block
         h.consumers = x.consumers
+        h.traffic = Traffic.new(x.consumers.to_i64())
         h.exact = x.sizer == .Bytes || (if x.batching is .Some(b) { b.bytes } else { false })
         h.m_lost = w.meters.named(if processor { "${base}_enqueue_failed_items" } else { "${base}_enqueue_failed_$word" }, plain.clone())
         h.m_enqueue = w.meters.named("${base}_enqueue_size", plain.clone())
@@ -219,7 +221,7 @@ fn World.add_batcher(mut w: World, s: otelcol.conf.Schema, c: otelcol.conf.Cfg, 
     w.batchers.push(Batcher {
         own, line, next, sig, timeout: if every > 0 { every.to_u64() } else { 0 }, size: s.uint(c, "SendBatchSize"),
         max: s.uint(c, "SendBatchMaxSize"), keys, key_limit: s.uint(c, "MetadataCardinalityLimit"), inline: false, room: 4,
-        lane: std.sync.Channel.new(4), shards: std.sync.Mutex.new([]), m_size, m_bytes, m_full, m_timeout, m_keys,
+        lane: std.sync.Channel.new(4), traffic: Traffic.new(1), shards: std.sync.Mutex.new([]), m_size, m_bytes, m_full, m_timeout, m_keys,
     })
     w.batchers.len() - 1
 }
@@ -381,6 +383,16 @@ fn signal_url(s: otelcol.conf.Schema, c: otelcol.conf.Cfg, signal: str) -> str {
     "$base${if base.ends_with("/") { "" } else { "/" }}$version/$signal"
 }
 
+fn World.open_grpc(w: World, c: wire.GrpcClientConfig) -> wire.GrpcClient needs { Sys } fails { wire.Error } {
+    let made = w.roots.with { mut r => try wire.GrpcClient.open(c, .Some(r)) }
+    move made?
+}
+
+fn World.open_http(w: World, c: wire.HttpClientConfig) -> wire.HttpClient needs { Sys } fails { wire.Error } {
+    let made = w.roots.with { mut r => try wire.HttpClient.open(c, .Some(r)) }
+    move made?
+}
+
 /// Connects one exporter.
 fn World.open_exporter(mut w: World, s: otelcol.conf.Schema, c: otelcol.conf.Cfg, id: str, signal: str, extensions: Vec<str>) needs { Sys } fails { Failure } {
     match otelcol.conf.id_type(id) {
@@ -397,7 +409,7 @@ fn World.open_exporter(mut w: World, s: otelcol.conf.Schema, c: otelcol.conf.Cfg
         },
         "otlp" | "otlp_grpc" => {
             let body = s.at(c, "ClientConfig")
-            let client = try { wire.GrpcClient.open(grpc_client_of(s, body))? } catch { wire.Error { text, .. } => fail Failure { text } }
+            let client = try { w.open_grpc(grpc_client_of(s, body))? } catch { wire.Error { text, .. } => fail Failure { text } }
             if (try helpers_of(s, body, .GrpcClient, extensions)) is .Err(e) {
                 wire.GrpcClient.close(move client)
                 fail e
@@ -406,7 +418,7 @@ fn World.open_exporter(mut w: World, s: otelcol.conf.Schema, c: otelcol.conf.Cfg
         },
         _ => {
             let body = s.at(c, "ClientConfig")
-            let client = try { wire.HttpClient.open(http_client_of(s, body))? } catch { wire.Error { text, .. } => fail Failure { text } }
+            let client = try { w.open_http(http_client_of(s, body))? } catch { wire.Error { text, .. } => fail Failure { text } }
             if (try helpers_of(s, body, .HttpClient, extensions)) is .Err(e) {
                 wire.HttpClient.close(move client)
                 fail e

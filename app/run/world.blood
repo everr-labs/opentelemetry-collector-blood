@@ -16,10 +16,12 @@ pub struct Parcel {
     pub links: Vec<Place> = []
     /// When whoever sent it stops waiting; 0 for never.
     pub due: u64 = 0
+    /// Whose thread has it: a batcher's, a queue's, or else that of a server.
+    pub by: Stop = .Nothing
 }
 
 pub fn Parcel.duplicate(p: Parcel) -> Parcel {
-    Parcel { sig: p.sig, data: p.data.clone(), items: p.items, meta: p.meta.clone(), at: p.at.clone(), links: p.links.clone(), due: p.due }
+    Parcel { sig: p.sig, data: p.data.clone(), items: p.items, meta: p.meta.clone(), at: p.at.clone(), links: p.links.clone(), due: p.due, by: p.by }
 }
 
 @derive(Copy, Eq)
@@ -93,6 +95,8 @@ pub struct World {
     /// Metadata names that some batch is split by, in lower case.
     pub keys: Vec<str>
     pub debugs: Vec<DebugOut>
+    /// The system's root certificates, for all clients.
+    pub roots: std.sync.Mutex<wire.Roots>
     pub grpcs: Vec<GrpcOut>
     pub https: Vec<HttpOut>
     /// The resource as metric labels, and with its values as JSON.
@@ -119,6 +123,10 @@ pub struct World {
     /// What each of them may put into a support bundle; nothing when it serves none.
     pub bundles: Vec<Option<BundleRules>>
     pub started: u64
+    /// What the servers and the pushes of own telemetry have in hand.
+    pub intake: std.sync.CachePadded<Traffic>
+    pub pushing: Traffic
+    pub gate: Gate
 }
 
 /// Adds a measurement to one of the collector's own metrics.
