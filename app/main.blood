@@ -225,12 +225,17 @@ const COLLECTOR_GO: str = "otelcol@v0.167.0/collector.go"
 /// Runs until a signal says to stop. SIGHUP reads the configuration again and restarts the service.
 fn run_service(o: otelcol.cli.Options, s: otelcol.conf.Schema) needs { otelcol.conf.Sources, otelcol.run.Sys, std.sys.Signals } fails { Failed } {
     let uris = sources_of(o)?
-    let service = set_up(uris, s)?
+    // Before any thread starts: on Linux a signal ends the process unless every thread leaves it to the watch.
     let watch = try { std.sys.Signals.open([.Int, .Term, .Hup])? } catch {
-        std.sys.IoError { kind, .. } => {
-            let _ = otelcol.run.Service.stop(move service)
-            fail Failed { msg: "cannot watch for signals: ${errno_text(kind)}" }
-        }
+        std.sys.IoError { kind, .. } => fail Failed { msg: "cannot watch for signals: ${errno_text(kind)}" }
+    }
+    let started = try set_up(uris, s)
+    let service = match move started {
+        .Ok(v) => move v,
+        .Err(e) => {
+            let _ = try std.sys.Signals.close(move watch)
+            fail e
+        },
     }
     loop {
         if service.fault() is .Some(why) {

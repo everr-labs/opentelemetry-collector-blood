@@ -12,6 +12,7 @@ import re
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -224,8 +225,10 @@ FRAME = r"\S[^\n\t]*\n\t\S+(?::\d+|\+0x[0-9a-f]+)"
 def hide_stacks(text):
     """Puts STACK for the calls below a log entry. Each program shows its own, so only their form is compared."""
     text = re.sub(rf"^(?:(?!TIME|\d{{4}}-\d\d){FRAME}\n?)+", "STACK\n", text, flags=re.M).replace("\nSTACK\n", " STACK\n")
-    return re.sub(r'("(?:stacktrace|code.stacktrace|exception.stacktrace)": ?)("(?:\\.|[^"\\])*")',
+    text = re.sub(r'("(?:stacktrace|code.stacktrace|exception.stacktrace)": ?)("(?:\\.|[^"\\])*")',
                   lambda m: m[1] + ("STACK" if re.fullmatch(rf"{FRAME}(?:\n{FRAME})*", json.loads(m[2])) else m[2]), text)
+    # The port has none on Linux.
+    return text if sys.platform == "darwin" else re.sub(r'(?:,? ?"(?:stacktrace|code.stacktrace|exception.stacktrace)": ?| )STACK\b', "", text)
 
 
 def tidy(text):

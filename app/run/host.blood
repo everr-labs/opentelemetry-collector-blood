@@ -76,8 +76,7 @@ pub shareable extern service Host {
     fn mach_vm_read_overwrite(task: u32, at: u64, n: u64, mut out: CPair, mut done: CWord) -> i32 = "mach_vm_read_overwrite";
     @target(os: "macos")
     fn mach_vm_deallocate(task: u32, at: u64, n: u64) -> i32 = "mach_vm_deallocate";
-    @target(os: "linux")
-    fn malloc_trim(pad: u64) -> i32 = "malloc_trim";
+    @target(os: "macos")
     fn backtrace(mut out: CFrames, most: i32) -> i32 = "backtrace";
     fn dladdr(at: u64, mut out: CPlace) -> i32 = "dladdr";
     fn strnlen(text: u64, most: u64) -> u64 = "strnlen";
@@ -150,10 +149,9 @@ pub fn heap() -> (u64, u64) needs { Host } {
     (rss, rss)
 }
 
-/// Asks the allocator to give unused pages back.
+/// Asks the allocator to give unused pages back. musl has no call for it.
 pub fn trim_heap() needs { Host } {
     if std.os.target() is .MacOs { let _ = Host.malloc_zone_pressure_relief(0, 0) }
-    if std.os.target() is .Linux { let _ = Host.malloc_trim(0) }
 }
 
 fn hex_text(n: u64) -> str {
@@ -195,8 +193,10 @@ fn function_name(symbol: str) -> Option<str> {
 }
 
 /// The calls that led to a log entry, innermost first, laid out as in Go: a function, and below it where
-/// it is. A program built with `--symbols` knows its functions, any other only their addresses.
+/// it is. A program built with `--symbols` knows its functions, any other only their addresses. Empty on
+/// Linux, where a static program can look up neither.
 pub fn stack_text() -> str needs { Host } {
+    if !(std.os.target() is .MacOs) { return "" }
     let frames = CFrames { at: [0; 64] }
     let n = std.num.clamp<i32>(Host.backtrace(mut frames, 64), 0, 64).to_u64()
     let own: u64 = 0
